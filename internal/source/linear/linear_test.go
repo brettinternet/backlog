@@ -447,14 +447,14 @@ func TestRefreshBudgetAndRetainedRows(t *testing.T) {
 	}
 	wrapped = remote.New(restarted, store, s.o.Secrets)
 	d, err = wrapped.Load(ctx, source.Cursor{})
-	if err != nil || f.requests-requests != 2 || len(d.Items) != 1000 || len(d.Stale) != 0 || d.Items[0].Version != before.Version {
+	if err != nil || f.requests-requests != 1 || len(d.Items) != 1000 || len(d.Stale) != 0 || d.Items[0].Version != before.Version {
 		t.Fatalf("unchanged window: rows=%d requests=%d stale=%d err=%v", len(d.Items), f.requests-requests, len(d.Stale), err)
 	}
 	f.changed = true
 	now = now.Add(time.Minute)
 	requests = f.requests
 	d, err = wrapped.Load(ctx, source.Cursor{})
-	if err != nil || f.requests-requests != 3 || len(d.Items) != 1000 || len(d.Stale) != 0 || d.Items[0].Updated == before.Updated {
+	if err != nil || f.requests-requests != 2 || len(d.Items) != 1000 || len(d.Stale) != 0 || d.Items[0].Updated == before.Updated {
 		t.Fatalf("one changed issue: requests=%d stale=%d err=%v", f.requests-requests, len(d.Stale), err)
 	}
 	f.changed = false
@@ -462,7 +462,7 @@ func TestRefreshBudgetAndRetainedRows(t *testing.T) {
 	now = now.Add(reconcileInterval - 2*time.Minute)
 	requests = f.requests
 	d, err = wrapped.Load(ctx, source.Cursor{})
-	if err != nil || f.requests-requests != 106 || len(d.Items) != 1000 || len(d.Stale) != 0 || len(d.Items[0].BlockedBy) != 0 || d.Items[0].Version != before.Version {
+	if err != nil || f.requests-requests != 105 || len(d.Items) != 1000 || len(d.Stale) != 0 || len(d.Items[0].BlockedBy) != 0 || d.Items[0].Version != before.Version {
 		t.Fatalf("relation-only reconciliation: requests=%d stale=%d err=%v", f.requests-requests, len(d.Stale), err)
 	}
 	// A failed reconciliation must not advance its schedule or poison cached rows.
@@ -475,7 +475,7 @@ func TestRefreshBudgetAndRetainedRows(t *testing.T) {
 	f.block = true
 	requests = f.requests
 	d, err = wrapped.Load(ctx, source.Cursor{})
-	if err != nil || f.requests-requests != 106 || len(d.Stale) != 0 || len(d.Items[0].BlockedBy) != 1 || d.Items[0].Version == before.Version {
+	if err != nil || f.requests-requests != 105 || len(d.Stale) != 0 || len(d.Items[0].BlockedBy) != 1 || d.Items[0].Version == before.Version {
 		t.Fatalf("failed reconciliation advanced cursor: requests=%d stale=%d err=%v", f.requests-requests, len(d.Stale), err)
 	}
 	// A relation edit is invisible to the change window. A fresh read (show,
@@ -484,7 +484,7 @@ func TestRefreshBudgetAndRetainedRows(t *testing.T) {
 	f.block = false
 	now = now.Add(time.Minute)
 	requests = f.requests
-	if d, err = wrapped.Load(ctx, source.Cursor{}); err != nil || f.requests-requests != 2 || len(d.Items[0].BlockedBy) != 1 {
+	if d, err = wrapped.Load(ctx, source.Cursor{}); err != nil || f.requests-requests != 1 || len(d.Items[0].BlockedBy) != 1 {
 		t.Fatalf("window saw relation edit: requests=%d err=%v", f.requests-requests, err)
 	}
 	if fresh, err := wrapped.Read(ctx, d.Items[0].Ref.ID); err != nil || len(fresh.BlockedBy) != 0 {
@@ -495,10 +495,10 @@ func TestRefreshBudgetAndRetainedRows(t *testing.T) {
 	}
 	f.block = true
 	requests = f.requests
-	if d, err = wrapped.Load(ctx, source.Cursor{Reconcile: true}); err != nil || f.requests-requests != 106 || len(d.Items[0].BlockedBy) != 1 {
+	if d, err = wrapped.Load(ctx, source.Cursor{Reconcile: true}); err != nil || f.requests-requests != 105 || len(d.Items[0].BlockedBy) != 1 {
 		t.Fatalf("requested reconciliation: requests=%d err=%v", f.requests-requests, err)
 	}
-	t.Log("1000 issues: unchanged refresh=2 requests; one change=3; hourly or requested reconciliation=106; no stale retained rows")
+	t.Log("1000 issues: unchanged refresh=1 request; one change=2; hourly or requested reconciliation=105; no stale retained rows")
 }
 
 // One issue in a state type bl doesn't map must not take the source down:
@@ -1015,7 +1015,7 @@ func TestCycleCatalogRefreshesWithoutIssueUpdate(t *testing.T) {
 	requests := f.requests
 	// A process without sprint demand shares the cache; demand stays sticky.
 	d, err = wrapped.Load(ctx, source.Cursor{})
-	if err != nil || f.requests-requests != 2 { // same as an unchanged window without cycles
+	if err != nil || f.requests-requests != 1 { // same as an unchanged window without cycles
 		t.Fatalf("incremental load: requests=%d %v", f.requests-requests, err)
 	}
 	item = d.Items[slices.IndexFunc(d.Items, func(i model.Item) bool { return i.Ref.ID == "TEST-1" })]

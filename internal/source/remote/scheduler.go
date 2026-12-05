@@ -30,6 +30,8 @@ func (e ScheduleDiagnostic) Error() string { return e.Code }
 // renewing that credential fixes.
 var errUnauthorized = errors.New("remote HTTP: provider rejected the credential")
 
+const maxETagEntries = 128
+
 type accountQueue struct {
 	slot    chan struct{}
 	pending chan struct{}
@@ -184,13 +186,16 @@ func (c Client) Do(ctx context.Context, request *http.Request, credential Creden
 	}
 	refused := response.StatusCode >= 300 && response.StatusCode != http.StatusNotModified
 	if refused && (!c.Refusals || response.StatusCode == http.StatusUnauthorized) {
+		if response.StatusCode == http.StatusUnauthorized && credential.source != nil {
+			credential.source.invalidateToken(credential.token)
+		}
 		return Response{}, c.Refusal(response.StatusCode, raw)
 	}
 	if cacheable && response.StatusCode == http.StatusOK {
-		if len(q.etags) >= 128 {
-			clear(q.etags)
-		}
 		if etag := response.Header.Get("ETag"); etag != "" && c.Secrets.Redact(etag) == etag {
+			if _, exists := q.etags[key]; !exists && len(q.etags) >= maxETagEntries {
+				clear(q.etags)
+			}
 			q.etags[key] = etag
 		} else {
 			delete(q.etags, key)

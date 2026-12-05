@@ -101,7 +101,7 @@ func stringsValue(value any) ([]string, bool) {
 func (s *Source) StatusChoices(ctx context.Context, _ model.Item) ([]model.StatusChoice, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return nil, false, err
 	}

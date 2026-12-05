@@ -112,19 +112,25 @@ func (f *Forge) query(ctx context.Context, c remote.Credential, q string, vars m
 	return nil
 }
 
+func (f *Forge) verifyCredential(ctx context.Context, c remote.Credential) (string, error) {
+	var data struct{ CurrentUser *struct{ Username string } }
+	if err := f.query(ctx, c, `query{currentUser{username}}`, nil, &data); err != nil {
+		return "", err
+	}
+	if data.CurrentUser == nil || data.CurrentUser.Username == "" {
+		return "", source.Refuse("unavailable", "invalid principal")
+	}
+	return data.CurrentUser.Username, nil
+}
+
 // authenticate resolves the account's token and checks it belongs to the
 // configured user.
 func (f *Forge) authenticate(ctx context.Context) (remote.Credential, error) {
-	return f.o.Credentials.Resolve(ctx, f.o.Account, func(ctx context.Context, c remote.Credential) (string, error) {
-		var data struct{ CurrentUser *struct{ Username string } }
-		if err := f.query(ctx, c, `query{currentUser{username}}`, nil, &data); err != nil {
-			return "", err
-		}
-		if data.CurrentUser == nil || data.CurrentUser.Username == "" {
-			return "", source.Refuse("unavailable", "invalid principal")
-		}
-		return data.CurrentUser.Username, nil
-	})
+	return f.o.Credentials.Resolve(ctx, f.o.Account, f.verifyCredential)
+}
+
+func (f *Forge) authenticateRead(ctx context.Context) (remote.Credential, error) {
+	return f.o.Credentials.ResolveRead(ctx, f.o.Account, "gitlab\x00"+f.o.Host, f.verifyCredential)
 }
 
 // Verdicts reads nothing: the list carries each merge request's merge state,
@@ -142,7 +148,7 @@ func (f *Forge) PullRequests(ctx context.Context) ([]changes.PullRequest, error)
 	var c remote.Credential
 	open := func() ([]changes.PullRequest, error) {
 		var err error
-		if c, err = f.authenticate(ctx); err != nil {
+		if c, err = f.authenticateRead(ctx); err != nil {
 			return nil, err
 		}
 		open, _, err := f.fetch(ctx, c, "opened", time.Time{})
@@ -326,7 +332,7 @@ const (
 // request queue with each file's patch, redacted like the merge request list,
 // newest commit first.
 func (f *Forge) Pull(ctx context.Context, number int) (changes.Detail, error) {
-	c, err := f.authenticate(ctx)
+	c, err := f.authenticateRead(ctx)
 	if err != nil {
 		return changes.Detail{}, err
 	}

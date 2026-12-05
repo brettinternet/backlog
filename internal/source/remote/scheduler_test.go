@@ -255,3 +255,55 @@ func TestHeaderlessRateLimitBackoff(t *testing.T) {
 		clock.Store(now.Unix())
 	}
 }
+
+// Catches accountQueue.etags growing unboundedly across distinct GET URLs or
+// rotated tokens, and updates to existing entries clearing the cache early.
+func TestSchedulerETagsBounded(t *testing.T) {
+	t.Parallel()
+	scheduler := NewScheduler()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/no-etag" {
+			fmt.Fprint(w, "ok")
+			return
+		}
+		w.Header().Set("ETag", fmt.Sprintf("%q", r.URL.Path))
+		fmt.Fprint(w, "ok")
+	}))
+	defer server.Close()
+	parsed, _ := url.Parse(server.URL)
+	client := Client{Host: parsed.Host, Account: "alice", HTTP: server.Client(), Scheduler: scheduler, Secrets: &Secrets{}}
+	q := scheduler.queue(parsed.Host, "alice")
+
+	// Fill exactly to maxETagEntries with distinct URLs.
+	for i := range maxETagEntries {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/item/%d", server.URL, i), nil)
+		if _, err := client.Do(context.Background(), req, Credential{token: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(q.etags); got != maxETagEntries {
+		t.Fatalf("filled etags = %d, want %d", got, maxETagEntries)
+	}
+	// Updating an existing URL or getting a response without an ETag must not wipe the cache.
+	req, _ := http.NewRequest(http.MethodGet, server.URL+"/item/0", nil)
+	if _, err := client.Do(context.Background(), req, Credential{token: "tok-1"}); err != nil {
+		t.Fatal(err)
+	}
+	noETag, _ := http.NewRequest(http.MethodGet, server.URL+"/no-etag", nil)
+	if _, err := client.Do(context.Background(), noETag, Credential{token: "tok-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(q.etags); got != maxETagEntries {
+		t.Fatalf("etags after existing update/no-etag = %d, want %d", got, maxETagEntries)
+	}
+	// Additional distinct URLs and rotated tokens must never exceed maxETagEntries.
+	for i := range maxETagEntries + 25 {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/rotated/%d", server.URL, i), nil)
+		if _, err := client.Do(context.Background(), req, Credential{token: fmt.Sprintf("tok-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(q.etags); got > maxETagEntries {
+			t.Fatalf("etags grew to %d > %d", got, maxETagEntries)
+		}
+	}
+}

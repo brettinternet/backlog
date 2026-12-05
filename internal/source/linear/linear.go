@@ -115,31 +115,40 @@ func (s *Source) Initialize(ctx context.Context) error {
 	return err
 }
 
+func (s *Source) verifyCredential(ctx context.Context, c remote.Credential) (string, error) {
+	var r struct {
+		Viewer *struct {
+			ID           string
+			Active       bool
+			Organization *struct{ ID string }
+		}
+		Team *struct{ ID string }
+	}
+	if err := s.query(ctx, c, identityQuery, map[string]any{"team": s.o.Team}, &r); err != nil {
+		return "", err
+	}
+	if r.Viewer == nil || r.Viewer.Organization == nil || r.Viewer.Organization.ID != s.o.Organization || r.Team == nil || r.Team.ID != s.o.Team {
+		if s.o.Account.OAuth {
+			return "", oauth.Failure(oauth.CodePrincipalMismatch, time.Time{})
+		}
+		return "", source.Refuse("unavailable", "Linear identity or scope changed")
+	}
+	s.active = r.Viewer.Active
+	s.writeScope.Store(s.active && c.HasScope("write"))
+	return r.Viewer.ID, nil
+}
+
 func (s *Source) authenticate(ctx context.Context) (remote.Credential, error) {
 	s.active = false
 	s.writeScope.Store(false)
-	return s.o.Credentials.Resolve(ctx, s.o.Account, func(ctx context.Context, c remote.Credential) (string, error) {
-		var r struct {
-			Viewer *struct {
-				ID           string
-				Active       bool
-				Organization *struct{ ID string }
-			}
-			Team *struct{ ID string }
-		}
-		if err := s.query(ctx, c, identityQuery, map[string]any{"team": s.o.Team}, &r); err != nil {
-			return "", err
-		}
-		if r.Viewer == nil || r.Viewer.Organization == nil || r.Viewer.Organization.ID != s.o.Organization || r.Team == nil || r.Team.ID != s.o.Team {
-			if s.o.Account.OAuth {
-				return "", oauth.Failure(oauth.CodePrincipalMismatch, time.Time{})
-			}
-			return "", source.Refuse("unavailable", "Linear identity or scope changed")
-		}
-		s.active = r.Viewer.Active
-		s.writeScope.Store(s.active && c.HasScope("write"))
-		return r.Viewer.ID, nil
-	})
+	return s.o.Credentials.Resolve(ctx, s.o.Account, s.verifyCredential)
+}
+
+func (s *Source) authenticateRead(ctx context.Context) (remote.Credential, error) {
+	if s.o.Account.OAuth {
+		return s.authenticate(ctx)
+	}
+	return s.o.Credentials.ResolveRead(ctx, s.o.Account, "linear\x00"+s.o.Organization+"\x00"+s.o.Team, s.verifyCredential)
 }
 
 type pageInfo struct {
@@ -295,7 +304,7 @@ func (s *Source) Load(ctx context.Context, cursor source.Cursor) (source.Delta, 
 		}
 		since = c.Watermark
 	}
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return source.Delta{}, err
 	}
@@ -523,7 +532,7 @@ func (s *Source) ReadSprints() { s.sprints.Store(true) }
 func (s *Source) Read(ctx context.Context, id string) (model.Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return model.Item{}, err
 	}

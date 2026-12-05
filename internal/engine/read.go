@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/brettinternet/backlog/internal/cache"
@@ -190,9 +191,36 @@ func readSource(cfg project.Config, c project.SourceConfig) (source.Source, erro
 
 var providerSecrets = remote.ProcessSecrets
 
+type credentialsKey struct {
+	stateDir, cacheDir string
+}
+
+var (
+	providerCredentialsMu sync.Mutex
+	providerCredentials   = map[credentialsKey]*remote.Credentials{}
+)
+
 func providerCredentialsFor(cfg project.Config) *remote.Credentials {
+	key := credentialsKey{
+		stateDir: cleanCredentialsPath(cfg.Paths.StateDir),
+		cacheDir: cleanCredentialsPath(cfg.Paths.CacheDir),
+	}
+	providerCredentialsMu.Lock()
+	defer providerCredentialsMu.Unlock()
+	if creds := providerCredentials[key]; creds != nil {
+		return creds
+	}
 	manager := oauth.NewManager(oauth.Store{StateDir: cfg.Paths.StateDir}, cfg.Paths.CacheDir, oauth.DefaultRegistry(), providerSecrets)
-	return &remote.Credentials{Secrets: providerSecrets, OAuth: manager}
+	creds := &remote.Credentials{Secrets: providerSecrets, OAuth: manager}
+	providerCredentials[key] = creds
+	return creds
+}
+
+func cleanCredentialsPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
 }
 
 func providerCache(cfg project.Config, sourceID, identity string, account project.AccountConfig) cache.Store {

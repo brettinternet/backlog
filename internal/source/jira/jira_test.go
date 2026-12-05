@@ -271,13 +271,14 @@ func TestActivityChangelog(t *testing.T) {
 
 // A scoped token gateway must not silently bind the wrong site to claim keys.
 func TestScopedGatewaySiteBinding(t *testing.T) {
-	s, f, _ := setup(t, "cloud-1")
+	s, _, _ := setup(t, "cloud-1")
 	item := read(t, s)
 	if item.Fields["site"] != "https://example.atlassian.net" {
 		t.Fatal("gateway replaced stable site identity")
 	}
-	f.wrongSite = true
-	if _, err := s.Read(context.Background(), "10001"); err == nil {
+	s2, f2, _ := setup(t, "cloud-1")
+	f2.wrongSite = true
+	if _, err := s2.Read(context.Background(), "10001"); err == nil {
 		t.Fatal("wrong cloudId/site binding accepted")
 	}
 }

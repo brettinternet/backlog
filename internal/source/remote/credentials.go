@@ -149,6 +149,7 @@ type Credential struct {
 	token  string
 	oauth  bool
 	scopes []string
+	source *Credentials
 }
 
 // HasScope preserves helper behavior; OAuth permissions come only from the
@@ -168,20 +169,125 @@ func (c Credential) HasScope(scope string) bool {
 func (Credential) String() string   { return "[REDACTED]" }
 func (Credential) GoString() string { return "[REDACTED]" }
 
+const (
+	defaultReadCacheTTL  = 5 * time.Minute
+	maxCachedCredentials = 256
+)
+
+type cachedCredential struct {
+	credential Credential
+	expiresAt  time.Time
+}
+
 // Credentials is the bounded helper/principal-verification path ported from
 // Worklease v1.9.3 internal/queue/credential_helper.go, without its journals.
 // Share it across adapters: identical helper commands cannot refresh in parallel.
 type Credentials struct {
 	Secrets *Secrets
 	OAuth   *oauth.Manager
+	// ReadTTL bounds in-memory caching of verified read credentials for
+	// helper/environment accounts. Zero uses defaultReadCacheTTL (5 minutes).
+	ReadTTL time.Duration
+	now     func() time.Time // nil uses time.Now
 	mu      sync.Mutex
 	locks   map[[32]byte]chan struct{}
+	cache   map[[32]byte]cachedCredential
+}
+
+func (h *Credentials) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
+func (h *Credentials) readTTL() time.Duration {
+	if h.ReadTTL > 0 {
+		return h.ReadTTL
+	}
+	return defaultReadCacheTTL
+}
+
+func readCacheKey(account project.AccountConfig, scope string) [32]byte {
+	raw, _ := json.Marshal(struct {
+		Provider, Name, Host, User, Email, Env, Scope string
+		Credential                                    []string
+	}{
+		Provider:   account.Provider,
+		Name:       account.Name,
+		Host:       account.Host,
+		User:       account.User,
+		Email:      account.Email,
+		Env:        account.Env,
+		Scope:      scope,
+		Credential: account.Credential,
+	})
+	return sha256.Sum256(raw)
+}
+
+func (h *Credentials) cached(key [32]byte) (Credential, bool) {
+	now := h.clock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, ok := h.cache[key]
+	if !ok {
+		return Credential{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(h.cache, key)
+		return Credential{}, false
+	}
+	return entry.credential, true
+}
+
+func (h *Credentials) storeCached(key [32]byte, cred Credential) {
+	now := h.clock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cache == nil {
+		h.cache = make(map[[32]byte]cachedCredential)
+	}
+	if _, exists := h.cache[key]; !exists && len(h.cache) >= maxCachedCredentials {
+		for k, entry := range h.cache {
+			if !now.Before(entry.expiresAt) {
+				delete(h.cache, k)
+			}
+		}
+		if len(h.cache) >= maxCachedCredentials {
+			clear(h.cache)
+		}
+	}
+	h.cache[key] = cachedCredential{credential: cred, expiresAt: now.Add(h.readTTL())}
+}
+
+func (h *Credentials) invalidateToken(token string) {
+	if h == nil || token == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for k, entry := range h.cache {
+		if entry.credential.token == token {
+			delete(h.cache, k)
+		}
+	}
 }
 
 // Resolve uses only an explicitly selected user account, never ambient provider
 // credentials. The provider must verify the supplied token's principal. Resolve
 // again immediately before writes. Neither helper nor verifier errors escape.
 func (h *Credentials) Resolve(ctx context.Context, account project.AccountConfig, verify func(context.Context, Credential) (string, error)) (Credential, error) {
+	return h.resolve(ctx, account, "", false, verify)
+}
+
+// ResolveRead caches verified helper/environment credentials in memory per
+// account and verifier scope for a bounded TTL, evicting immediately on 401.
+// OAuth accounts always resolve through the OAuth manager without read caching.
+func (h *Credentials) ResolveRead(ctx context.Context, account project.AccountConfig, scope string, verify func(context.Context, Credential) (string, error)) (Credential, error) {
+	return h.resolve(ctx, account, scope, true, verify)
+}
+
+func (h *Credentials) resolve(ctx context.Context, account project.AccountConfig, scope string, useCache bool, verify func(context.Context, Credential) (string, error)) (Credential, error) {
 	// Messages are fixed, so they cross the source boundary to name the cause.
 	fail := func(message string) (Credential, error) {
 		return Credential{}, source.Refuse("unavailable", "credentials: "+message)
@@ -213,6 +319,14 @@ func (h *Credentials) Resolve(ctx context.Context, account project.AccountConfig
 	if (len(account.Credential) == 0) == (account.Env == "") {
 		return fail("one helper or environment variable required")
 	}
+	var cacheKey [32]byte
+	if useCache {
+		cacheKey = readCacheKey(account, scope)
+		if cred, ok := h.cached(cacheKey); ok {
+			h.Secrets.add(cred.token)
+			return cred, nil
+		}
+	}
 	key := sha256.Sum256([]byte(strings.Join(account.Credential, "\x00") + "\x00" + account.Env))
 	h.mu.Lock()
 	if h.locks == nil {
@@ -230,6 +344,12 @@ func (h *Credentials) Resolve(ctx context.Context, account project.AccountConfig
 		return fail("canceled waiting for refresh")
 	}
 	defer func() { <-lock }()
+	if useCache {
+		if cred, ok := h.cached(cacheKey); ok {
+			h.Secrets.add(cred.token)
+			return cred, nil
+		}
+	}
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	token := os.Getenv(account.Env)
@@ -269,13 +389,15 @@ func (h *Credentials) Resolve(ctx context.Context, account project.AccountConfig
 		return fail("expected one non-empty token line, at most 4KiB")
 	}
 	h.Secrets.add(token) // before the verifier can reflect it in any response
-	principal, err := verify(bounded, Credential{token: token})
+	cred := Credential{token: token, source: h}
+	principal, err := verify(bounded, cred)
 	if err != nil {
 		var diagnostic ScheduleDiagnostic
 		if errors.As(err, &diagnostic) {
 			return Credential{}, diagnostic
 		}
 		if errors.Is(err, errUnauthorized) {
+			h.invalidateToken(token)
 			return fail("the provider rejected the token; renew it")
 		}
 		return fail("cannot verify authenticated principal")
@@ -283,7 +405,10 @@ func (h *Credentials) Resolve(ctx context.Context, account project.AccountConfig
 	if principal != account.User {
 		return fail("authenticated principal differs from configured user")
 	}
-	return Credential{token: token}, nil
+	if useCache {
+		h.storeCached(cacheKey, cred)
+	}
+	return cred, nil
 }
 func helperEnvironment() []string {
 	var env []string

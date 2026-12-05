@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/testkit"
@@ -215,4 +217,128 @@ func TestSecretsRedactEscapingAndCut(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// Catches read-cache misses spawning helpers on every read, concurrent cold
+// reads racing instead of coalescing, stale tokens surviving a 401 or TTL
+// expiry, and writes (Resolve) reusing a cached credential instead of
+// verifying fresh per D17.
+func TestCredentialsReadCacheTTLInvalidationAndFreshWrites(t *testing.T) {
+	testkit.Isolate(t)
+	now := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(now.Unix())
+
+	var reject atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reject.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	defer server.Close()
+	parsed, _ := url.Parse(server.URL)
+
+	secrets := &Secrets{}
+	resolver := &Credentials{
+		Secrets: secrets,
+		ReadTTL: 5 * time.Minute,
+		now:     func() time.Time { return time.Unix(clock.Load(), 0) },
+	}
+	client := Client{Host: parsed.Host, Account: "alice", HTTP: server.Client(), Scheduler: NewScheduler(), Secrets: secrets}
+
+	counterFile := filepath.Join(t.TempDir(), "count")
+	account := project.AccountConfig{
+		Host: "github.com",
+		User: "alice",
+		Credential: helper(t, fmt.Sprintf(
+			"printf 'x' >> %q\nprintf 'cached-token-1\\n'\n", counterFile,
+		)),
+	}
+	var verifies atomic.Int32
+	verify := func(_ context.Context, _ Credential) (string, error) {
+		verifies.Add(1)
+		return "alice", nil
+	}
+	helperRuns := func() int {
+		data, err := os.ReadFile(counterFile)
+		if err != nil {
+			return 0
+		}
+		return len(data)
+	}
+
+	const primaryScope = "github\x00github.com"
+	const otherScope = "github\x00ghe.internal"
+
+	// Concurrent cold reads serialize on Credentials.locks and coalesce onto one helper/verify call.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := resolver.ResolveRead(context.Background(), account, primaryScope, verify)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent ResolveRead: %v", err)
+		}
+	}
+	if runs, v := helperRuns(), verifies.Load(); runs != 1 || v != 1 {
+		t.Fatalf("cold concurrent reads ran helper=%d verify=%d, want 1/1", runs, v)
+	}
+
+	// Subsequent read within TTL hits the cache without running helper or verifier.
+	cred, err := resolver.ResolveRead(context.Background(), account, primaryScope, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs, v := helperRuns(), verifies.Load(); runs != 1 || v != 1 {
+		t.Fatalf("warm read ran helper=%d verify=%d, want 1/1", runs, v)
+	}
+
+	// Distinct verifier scope does not reuse the cached entry.
+	if _, err := resolver.ResolveRead(context.Background(), account, otherScope, verify); err != nil {
+		t.Fatal(err)
+	}
+	if runs, v := helperRuns(), verifies.Load(); runs != 2 || v != 2 {
+		t.Fatalf("distinct scope ran helper=%d verify=%d, want 2/2", runs, v)
+	}
+
+	// Write path (Resolve) must always resolve and verify fresh per D17.
+	if _, err := resolver.Resolve(context.Background(), account, verify); err != nil {
+		t.Fatal(err)
+	}
+	if runs, v := helperRuns(), verifies.Load(); runs != 3 || v != 3 {
+		t.Fatalf("fresh Resolve ran helper=%d verify=%d, want 3/3", runs, v)
+	}
+
+	// A 401 from Client.Do evicts the cached credential immediately across scopes sharing the token.
+	reject.Store(true)
+	req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	if _, err := client.Do(context.Background(), req, cred); err == nil {
+		t.Fatal("expected 401 refusal")
+	}
+	reject.Store(false)
+	if _, err := resolver.ResolveRead(context.Background(), account, primaryScope, verify); err != nil {
+		t.Fatal(err)
+	}
+	if runs, v := helperRuns(), verifies.Load(); runs != 4 || v != 4 {
+		t.Fatalf("post-401 read did not re-resolve: helper=%d verify=%d, want 4/4", runs, v)
+	}
+
+	// Advancing past ReadTTL expires the cached entry.
+	clock.Store(now.Add(5 * time.Minute).Unix())
+	if _, err := resolver.ResolveRead(context.Background(), account, primaryScope, verify); err != nil {
+		t.Fatal(err)
+	}
+	if runs, v := helperRuns(), verifies.Load(); runs != 5 || v != 5 {
+		t.Fatalf("expired read did not re-resolve: helper=%d verify=%d, want 5/5", runs, v)
+	}
 }

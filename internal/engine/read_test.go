@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,5 +103,40 @@ func TestItemSessionsFold(t *testing.T) {
 	sessions, message := ItemSessions(context.Background(), cfg, model.Item{Ref: model.Ref{Source: "tasks", ID: "BL-1"}}, claims)
 	if len(sessions) != 2 || !strings.HasPrefix(message, "event history unavailable: ") {
 		t.Fatalf("failed read: %+v %q", sessions, message)
+	}
+}
+
+// Catches providerCredentialsFor allocating a fresh Credentials per source or
+// forge, which defeats helper serialization and read-token caching across them.
+func TestProviderCredentialsForSharesByPaths(t *testing.T) {
+	t.Parallel()
+	stateA, cacheA := t.TempDir(), t.TempDir()
+	stateB, cacheB := t.TempDir(), t.TempDir()
+	cfgA1 := project.Config{Paths: project.Paths{StateDir: stateA, CacheDir: cacheA}}
+	cfgA2 := project.Config{Paths: project.Paths{StateDir: filepath.Join(stateA, "."), CacheDir: filepath.Join(cacheA, ".")}}
+	cfgB := project.Config{Paths: project.Paths{StateDir: stateB, CacheDir: cacheB}}
+
+	const workers = 8
+	got := make([]any, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				got[idx] = providerCredentialsFor(cfgA1)
+			} else {
+				got[idx] = providerCredentialsFor(cfgA2)
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < workers; i++ {
+		if got[i] != got[0] {
+			t.Fatalf("worker %d received distinct Credentials for same StateDir/CacheDir", i)
+		}
+	}
+	if other := providerCredentialsFor(cfgB); other == got[0] {
+		t.Fatal("distinct StateDir/CacheDir shared the same Credentials")
 	}
 }

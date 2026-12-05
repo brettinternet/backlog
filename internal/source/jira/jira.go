@@ -103,30 +103,34 @@ func (s *Source) request(ctx context.Context, c remote.Credential, method, path 
 	}
 	return nil
 }
-func (s *Source) authenticate(ctx context.Context) (remote.Credential, error) {
-	return s.o.Credentials.Resolve(ctx, s.o.Account, func(ctx context.Context, c remote.Credential) (string, error) {
-		if s.o.CloudID != "" {
-			var info struct{ BaseURL string }
-			if err := s.request(ctx, c, http.MethodGet, "serverInfo", nil, &info); err != nil {
-				return "", err
-			}
-			site, err := CanonicalSite(info.BaseURL)
-			if err != nil || site != s.o.Site {
-				return "", source.Refuse("unavailable", "Jira cloudId does not match configured site")
-			}
-		}
-		var r struct {
-			AccountID string
-			Active    bool
-		}
-		if err := s.request(ctx, c, http.MethodGet, "myself", nil, &r); err != nil {
+func (s *Source) verifyCredential(ctx context.Context, c remote.Credential) (string, error) {
+	if s.o.CloudID != "" {
+		var info struct{ BaseURL string }
+		if err := s.request(ctx, c, http.MethodGet, "serverInfo", nil, &info); err != nil {
 			return "", err
 		}
-		if !r.Active {
-			return "", source.Refuse("unavailable", "inactive Jira account")
+		site, err := CanonicalSite(info.BaseURL)
+		if err != nil || site != s.o.Site {
+			return "", source.Refuse("unavailable", "Jira cloudId does not match configured site")
 		}
-		return r.AccountID, nil
-	})
+	}
+	var r struct {
+		AccountID string
+		Active    bool
+	}
+	if err := s.request(ctx, c, http.MethodGet, "myself", nil, &r); err != nil {
+		return "", err
+	}
+	if !r.Active {
+		return "", source.Refuse("unavailable", "inactive Jira account")
+	}
+	return r.AccountID, nil
+}
+func (s *Source) authenticate(ctx context.Context) (remote.Credential, error) {
+	return s.o.Credentials.Resolve(ctx, s.o.Account, s.verifyCredential)
+}
+func (s *Source) authenticateRead(ctx context.Context) (remote.Credential, error) {
+	return s.o.Credentials.ResolveRead(ctx, s.o.Account, "jira\x00"+s.o.Site+"\x00"+s.o.CloudID, s.verifyCredential)
 }
 func numeric(id string) bool {
 	if id == "" || len(id) > 32 {
@@ -347,7 +351,7 @@ const fields = "summary,description,status,resolution,assignee,labels,created,up
 func (s *Source) Load(ctx context.Context, cursor source.Cursor) (source.Delta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return source.Delta{}, err
 	}
@@ -444,7 +448,7 @@ func (s *Source) StatusChoices(ctx context.Context, item model.Item) ([]model.St
 func (s *Source) Read(ctx context.Context, id string) (model.Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return model.Item{}, err
 	}

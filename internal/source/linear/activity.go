@@ -36,7 +36,7 @@ func (s *Source) Activity(ctx context.Context, item model.Item) ([]model.Activit
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return nil, false, err
 	}

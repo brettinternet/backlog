@@ -227,7 +227,7 @@ func (f *Forge) Review(ctx context.Context, number int, head string, fresh bool)
 }
 
 func (f *Forge) readReview(ctx context.Context, number int) (changes.Review, error) {
-	c, err := f.s.authenticate(ctx)
+	c, err := f.s.authenticateRead(ctx)
 	if err != nil {
 		return changes.Review{}, err
 	}
@@ -305,7 +305,7 @@ func (f *Forge) Check(ctx context.Context, check changes.Check, fresh bool) (cha
 }
 
 func (f *Forge) readCheck(ctx context.Context, check changes.Check) (changes.CheckDetail, bool, error) {
-	c, err := f.s.authenticate(ctx)
+	c, err := f.s.authenticateRead(ctx)
 	if err != nil {
 		return changes.CheckDetail{}, false, err
 	}

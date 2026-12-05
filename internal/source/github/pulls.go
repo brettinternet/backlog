@@ -130,7 +130,7 @@ func (f *Forge) Verdicts(ctx context.Context, pulls []changes.PullID) (map[chang
 	if len(numbers) == 0 {
 		return nil, nil
 	}
-	c, err := f.s.authenticate(ctx)
+	c, err := f.s.authenticateRead(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +200,7 @@ func (f *Forge) refresh(ctx context.Context, fresh time.Duration) ([]changes.Pul
 	var c remote.Credential
 	open := func() ([]changes.PullRequest, error) {
 		var err error
-		if c, err = f.s.authenticate(ctx); err != nil {
+		if c, err = f.s.authenticateRead(ctx); err != nil {
 			return nil, err
 		}
 		open, _, err := f.fetch(ctx, c, "OPEN", "", time.Time{}, nil)
@@ -413,7 +413,7 @@ const (
 // Pull reads one pull request's files, with their patches, and commits through the account's
 // request queue, redacted like the pull request list, newest commit first.
 func (f *Forge) Pull(ctx context.Context, number int) (changes.Detail, error) {
-	c, err := f.s.authenticate(ctx)
+	c, err := f.s.authenticateRead(ctx)
 	if err != nil {
 		return changes.Detail{}, err
 	}

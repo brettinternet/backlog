@@ -210,15 +210,19 @@ func (s *Source) hint(ctx context.Context, c remote.Credential, endpoint string)
 	_, err = s.client.Do(ctx, req, c)
 	return err
 }
-func (s *Source) authenticate(ctx context.Context) (remote.Credential, error) {
-	return s.o.Credentials.Resolve(ctx, s.o.Account, func(ctx context.Context, c remote.Credential) (string, error) {
-		if s.o.Account.OAuth {
-			if err := s.appPermissions(ctx, c, s.o.Repo); err != nil {
-				return "", err
-			}
+func (s *Source) verifyCredential(ctx context.Context, c remote.Credential) (string, error) {
+	if s.o.Account.OAuth {
+		if err := s.appPermissions(ctx, c, s.o.Repo); err != nil {
+			return "", err
 		}
-		return s.viewer(ctx, c)
-	})
+	}
+	return s.viewer(ctx, c)
+}
+func (s *Source) authenticate(ctx context.Context) (remote.Credential, error) {
+	return s.o.Credentials.Resolve(ctx, s.o.Account, s.verifyCredential)
+}
+func (s *Source) authenticateRead(ctx context.Context) (remote.Credential, error) {
+	return s.o.Credentials.ResolveRead(ctx, s.o.Account, "github\x00"+s.o.Host, s.verifyCredential)
 }
 
 // viewer returns the token's login and records its classic OAuth scopes.
@@ -406,7 +410,7 @@ func (s *Source) Load(ctx context.Context, cursor source.Cursor) (source.Delta, 
 			return source.Delta{}, source.Refuse("rejected", "invalid GitHub sync cursor")
 		}
 	}
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return source.Delta{}, err
 	}
@@ -657,7 +661,7 @@ func (s *Source) ReadSprints() {
 func (s *Source) Read(ctx context.Context, id string) (model.Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := s.authenticate(ctx)
+	c, err := s.authenticateRead(ctx)
 	if err != nil {
 		return model.Item{}, err
 	}
