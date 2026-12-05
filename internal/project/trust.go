@@ -138,7 +138,11 @@ func (cfg *Config) resolveTrust() {
 func (cfg Config) RequireTrusted(key string) error {
 	for _, entry := range cfg.Privileged {
 		if entry.Key == key && !entry.Trusted {
-			return fmt.Errorf("%s is untrusted; run bl trust", key)
+			origin := entry.Origin.File
+			if origin == "" {
+				origin = "backlog.yaml"
+			}
+			return fmt.Errorf("%s is untrusted (declared in %s); run `bl trust --show && bl trust`", key, origin)
 		}
 	}
 	return nil

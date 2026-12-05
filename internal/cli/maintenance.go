@@ -232,7 +232,7 @@ func createConfigExclusive(path string, data []byte) error {
 
 func maintenanceSources(cfg project.Config) ([]*native.Source, error) {
 	if len(cfg.Sources) == 0 {
-		return nil, &Error{Reason: "invalid-config", Message: "no sources are configured"}
+		return nil, &Error{Reason: "invalid-config", Message: "no sources are configured in backlog.yaml; run `bl init` or `bl source add`"}
 	}
 	statuses := make(map[string]model.StatusCategory, len(cfg.Statuses))
 	for _, status := range cfg.Statuses {

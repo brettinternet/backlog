@@ -16,6 +16,13 @@ func CanonicalJiraSite(site string) string {
 	return "https://" + strings.ToLower(u.Hostname())
 }
 
+func userConfigPath(cfg Config) string {
+	if cfg.Paths.ConfigFile != "" {
+		return cfg.Paths.ConfigFile
+	}
+	return "~/.config/backlog/config.yaml"
+}
+
 // SourceAccount is the user account a provider source authenticates as. Its
 // User is the provider's own form of an assignee: GitHub login, GitLab
 // username, Linear viewer UUID, or Jira accountId.
@@ -46,13 +53,24 @@ func (cfg Config) SourceAccount(c SourceConfig) (AccountConfig, error) {
 			continue
 		}
 		if account != nil {
-			return AccountConfig{}, errors.New("ambiguous " + label + " account")
+			return AccountConfig{}, fmt.Errorf("ambiguous %s account %q in %s; use distinct names under accounts.%s and run `bl doctor`", label, c.Account, userConfigPath(cfg), c.Type)
 		}
 		copy := candidate
 		account = &copy
 	}
 	if account == nil {
-		return AccountConfig{}, errors.New(label + " user account not configured")
+		if c.Account == "" {
+			return AccountConfig{}, fmt.Errorf("%s user account not configured for source %s; set account in backlog.yaml and add an entry under accounts.%s in %s, then run `bl doctor`", label, c.ID, c.Type, userConfigPath(cfg))
+		}
+		target := fmt.Sprintf(" %q", c.Account)
+		if host != "" {
+			target += " for " + host
+		}
+		next := "then run `bl auth status` or `bl doctor`"
+		if c.Type == "github" || c.Type == "linear" {
+			next = fmt.Sprintf("then run `bl auth login %s %s` or `bl doctor`", c.Type, c.Account)
+		}
+		return AccountConfig{}, fmt.Errorf("%s user account%s not configured in %s; add an entry under accounts.%s, %s", label, target, userConfigPath(cfg), c.Type, next)
 	}
 	if c.Type != "jira" {
 		account.Provider = c.Type
@@ -105,8 +123,16 @@ func (cfg Config) ForgeAccount(f ForgeConfig) (AccountConfig, error) {
 		}
 	}
 	found := cfg.HostAccounts(f.Type, f.Host)
-	if len(found) != 1 {
-		return AccountConfig{}, fmt.Errorf("name one of the %s accounts for %s", map[string]string{"github": "GitHub", "gitlab": "GitLab"}[f.Type], f.Host)
+	label := map[string]string{"github": "GitHub", "gitlab": "GitLab"}[f.Type]
+	if len(found) == 0 {
+		next := "then run `bl doctor`"
+		if f.Type == "github" {
+			next = "then run `bl auth login github personal` or `bl doctor`"
+		}
+		return AccountConfig{}, fmt.Errorf("no %s account for %s is configured in %s; add one under accounts.%s, %s", label, f.Host, userConfigPath(cfg), f.Type, next)
+	}
+	if len(found) > 1 {
+		return AccountConfig{}, fmt.Errorf("multiple %s accounts match %s in %s; set changes.forges[].account in backlog.yaml and run `bl trust --show && bl trust`", label, f.Host, userConfigPath(cfg))
 	}
 	found[0].Provider = f.Type
 	return found[0], nil

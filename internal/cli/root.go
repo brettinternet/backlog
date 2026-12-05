@@ -371,6 +371,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 		Commands: []*urfave.Command{{Name: "show", Usage: "Show effective settings and where they come from", Action: showConfig}},
 	})
 	root.Commands = append(root.Commands, diagnosticCommands(&directory, out)...)
+	root.Commands = append(root.Commands, sourceCommands(&directory, out))
 	root.Commands = append(root.Commands, authCommands(&directory, in, out, errOut))
 	valueFlags := map[string]bool{}
 	_ = root.Walk(func(cmd *urfave.Command) error {

@@ -120,12 +120,16 @@ func authCommands(directory *string, in io.Reader, out, errOut io.Writer) *urfav
 			for _, p := range slices.Sorted(maps.Keys(cfg.Accounts)) {
 				for _, account := range cfg.Accounts[p] {
 					if (provider == "" || provider == p) && (name == "" || name == account.Name) {
-						accounts = append(accounts, accountStatusFor(manager, p, account))
+						accounts = append(accounts, accountStatusFor(manager, p, account, cfg.Paths.ConfigFile))
 					}
 				}
 			}
 			if provider != "" && len(accounts) == 0 {
-				return &Error{Reason: "not-found", Message: "user account is not configured"}
+				target := provider
+				if name != "" {
+					target += " " + name
+				}
+				return &Error{Reason: "not-found", Message: fmt.Sprintf("user account %s is not configured in %s; add it under accounts.%s or run `bl doctor`", target, cfg.Paths.ConfigFile, provider)}
 			}
 			ready := !slices.ContainsFunc(accounts, func(a accountStatus) bool { return !a.Ready })
 			data := map[string]any{"accounts": accounts}
@@ -165,7 +169,10 @@ type accountStatus struct {
 	Fix      string     `json:"fix,omitempty"`
 }
 
-func accountStatusFor(manager *oauth.Manager, provider string, account project.AccountConfig) accountStatus {
+func accountStatusFor(manager *oauth.Manager, provider string, account project.AccountConfig, configFile string) accountStatus {
+	if configFile == "" {
+		configFile = "~/.config/backlog/config.yaml"
+	}
 	s := accountStatus{Provider: provider, Account: account.Name, User: account.User}
 	switch {
 	case account.OAuth:
@@ -190,19 +197,23 @@ func accountStatusFor(manager *oauth.Manager, provider string, account project.A
 	case len(account.Credential) > 0:
 		s.Method = "credential"
 		if _, err := exec.LookPath(account.Credential[0]); err != nil {
-			s.State, s.Fix = "helper not found", "Install the credential helper or correct its command in user config"
+			s.State, s.Fix = "helper not found", "Install the credential helper or correct its command in "+configFile+", then run `bl auth status`"
 			return s
 		}
 		s.Ready, s.State = true, "helper found, not run"
 	case account.Env != "":
 		s.Method = "env"
 		if os.Getenv(account.Env) == "" {
-			s.State, s.Fix = account.Env+" unset", "Export "+account.Env
+			s.State, s.Fix = account.Env+" unset", "Export "+account.Env+", then run `bl auth status`"
 			return s
 		}
 		s.Ready, s.State = true, account.Env+" set"
 	default:
-		s.Method, s.State, s.Fix = "none", "no credential", "Set one of credential, env, or oauth: true in user config"
+		next := "then run `bl auth status`"
+		if provider == "github" || provider == "linear" {
+			next = fmt.Sprintf("then run `bl auth login %s %s`", provider, account.Name)
+		}
+		s.Method, s.State, s.Fix = "none", "no credential", "Set one of credential, env, or oauth: true in "+configFile+", "+next
 	}
 	return s
 }
@@ -248,13 +259,13 @@ func configuredOAuthAccount(cfg project.Config, provider, name string) (oauth.Ac
 			continue
 		}
 		if selected != nil {
-			return oauth.Account{}, &Error{Reason: "usage", Message: "ambiguous user account name"}
+			return oauth.Account{}, &Error{Reason: "usage", Message: fmt.Sprintf("ambiguous user account %s/%s in %s; use distinct names under accounts.%s", provider, name, cfg.Paths.ConfigFile, provider)}
 		}
 		copy := candidate
 		selected = &copy
 	}
 	if selected == nil {
-		return oauth.Account{}, &Error{Reason: "not-found", Message: "user account is not configured"}
+		return oauth.Account{}, &Error{Reason: "not-found", Message: fmt.Sprintf("user account %s/%s is not configured in %s; add it under accounts.%s, then run `bl auth login %s %s`", provider, name, cfg.Paths.ConfigFile, provider, provider, name)}
 	}
 	host := selected.Host
 	if host == "" && provider == "github" {

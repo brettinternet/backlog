@@ -37,14 +37,14 @@ func SetAccountCredential(path, provider, name string, argv []string) error {
 		for _, candidate := range list.Content {
 			if n := field(candidate, "name"); n != nil && n.Value == name {
 				if entry != nil {
-					return fmt.Errorf("ambiguous user account name")
+					return fmt.Errorf("ambiguous user account %s/%s in %s; use distinct names under accounts.%s", provider, name, path, provider)
 				}
 				entry = candidate
 			}
 		}
 	}
 	if entry == nil {
-		return fmt.Errorf("user account is not configured")
+		return fmt.Errorf("user account %s/%s is not configured in %s; add it under accounts.%s and run `bl auth status`", provider, name, path, provider)
 	}
 	for _, key := range []string{"credential", "env", "oauth"} {
 		if field(entry, key) != nil {

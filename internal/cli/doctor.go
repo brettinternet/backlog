@@ -143,7 +143,7 @@ func trustCheck(cfg project.Config) doctorCheck {
 	if keys := cfg.Untrusted(); len(keys) != 0 {
 		c.Status = "fail"
 		c.Message = "Untrusted: " + strings.Join(keys, ", ")
-		c.Fix = "Review bl trust --show, then run bl trust"
+		c.Fix = "Review and trust with `bl trust --show && bl trust`"
 	}
 	return c
 }
@@ -379,13 +379,13 @@ func accountsCheck(cfg project.Config) doctorCheck {
 			account, err = cfg.ForgeAccount(s.PullsForge())
 		}
 		if err != nil {
-			return doctorCheck{"accounts", "fail", "Source " + s.ID + ": " + err.Error(), "Add the source's account to user config; see bl auth status"}
+			return doctorCheck{"accounts", "fail", "Source " + s.ID + ": " + err.Error(), "Add the source's account to " + cfg.Paths.ConfigFile + "; see `bl auth status` or `bl doctor`"}
 		}
 		provider := account.Provider
 		if provider == "" {
 			provider = s.Type
 		}
-		status := accountStatusFor(manager, provider, account)
+		status := accountStatusFor(manager, provider, account, cfg.Paths.ConfigFile)
 		if !status.Ready {
 			return doctorCheck{"accounts", "fail", "Source " + s.ID + " account " + status.Account + ": " + status.State, status.Fix}
 		}
@@ -402,14 +402,14 @@ func sourceCheck(cfg project.Config, online bool) doctorCheck {
 	if len(cfg.Sources) == 0 {
 		c.Status = "fail"
 		c.Message = "No sources configured"
-		c.Fix = "Configure sources in backlog.yaml or run bl init"
+		c.Fix = "Add a source to backlog.yaml with `bl source add` or run `bl init`"
 		return c
 	}
 	for i, s := range cfg.Sources {
 		if err := cfg.RequireTrusted(fmt.Sprintf("sources[%d]", i)); err != nil {
 			c.Status = "fail"
 			c.Message = err.Error()
-			c.Fix = "Review bl trust --show, then run bl trust"
+			c.Fix = "Review and trust with `bl trust --show && bl trust`"
 			return c
 		}
 		if s.Type == "jira" {
@@ -450,7 +450,7 @@ func sourceCheck(cfg project.Config, online bool) doctorCheck {
 		if err != nil || !info.IsDir() || s.Path == "" || s.Prefix == "" {
 			c.Status = "fail"
 			c.Message = "Source " + s.ID + " requires an existing directory and a prefix"
-			c.Fix = "Correct sources.path and sources.prefix or initialize the source"
+			c.Fix = "Correct sources.path and sources.prefix in backlog.yaml or run `bl init`"
 			return c
 		}
 	}

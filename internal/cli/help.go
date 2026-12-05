@@ -75,6 +75,16 @@ Examples:
   bl ac 12 rm 4
   bl ac 12 check 1 --dod --evidence 'task ci passed'`
 
+const sourceAddHelp = `Validates source parameters and appends the declaration to backlog.yaml
+without modifying existing comments or keys. Never writes credentials into
+backlog.yaml and never grants trust automatically.
+
+Examples:
+  bl source add --id tasks --type native --path backlog --prefix BL
+  bl source add --id gh --type github --repo acme/app --account personal
+  bl source add --id eng --type linear --site ORG_UUID --team TEAM_UUID --account work
+  bl source add --id jira --type jira --site https://acme.atlassian.net --jql 'project = ENG' --account work`
+
 func init() {
 	// Match the capitalization of every other option.
 	urfave.HelpFlag = &urfave.BoolFlag{Name: "help", Aliases: []string{"h"}, Usage: "Show help", HideDefault: true, Local: true}

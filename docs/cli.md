@@ -15,8 +15,8 @@ The `ls`, `show`, `next`, and write command interfaces are frozen.
 `bl --help` lists item commands first, then the Automation, Coordination, and
 Project groups. `bl COMMAND --help` (or `bl help COMMAND`, including
 subcommands such as `bl help auth login`) shows arguments, options, and
-examples. Bare `bl config` runs `config show`. `import`, `adapter`, and `auth`
-without a subcommand print their help, or exit 2 with `--json`. A usage error
+examples. Bare `bl config` runs `config show`. `import`, `adapter`, `source`,
+and `auth` without a subcommand print their help, or exit 2 with `--json`. A usage error
 prints the problem and `Run bl COMMAND --help for usage.` on stderr.
 
 Short flags: `-n` limit, `-s` status (`new`) or section (`show`, `edit`), `-b`
@@ -927,6 +927,32 @@ quoting are quoted.
 The scripts call `bl WORD... CURRENT --generate-shell-completion`, which prints
 one `VALUE<TAB>DESCRIPTION` line per candidate. It's an internal protocol
 between the script and the same `bl` version.
+
+### `bl source add`
+
+```sh
+bl source add --id tasks --type native --path backlog --prefix BL
+bl source add --id gh --type github --repo acme/app --account personal [--host HOST] [--status-label LABEL=CATEGORY]...
+bl source add --id eng --type linear --site ORG_UUID --team TEAM_UUID [--project PROJECT_UUID] --account work [--allow-writes]
+bl source add --id jira --type jira --site https://acme.atlassian.net --jql 'project = ENG' [--cloud-id ID] --account work [--allow-writes]
+```
+
+Validates the source parameters and appends the entry to `backlog.yaml` using
+an atomic minimal-diff edit that preserves existing comments and keys. For a
+`native` source, creates the item directory if it does not exist. Rejects
+duplicate source IDs (exit 5) and invalid or inapplicable flags (exit 2).
+
+`bl source add` never writes credentials or tokens into `backlog.yaml`, never
+edits `~/.config/backlog/config.yaml`, and never grants trust automatically.
+For remote sources (`github`, `linear`, `jira`), it checks offline whether a
+matching user account is configured and ready, and prints the exact remaining
+steps (`accounts:` snippet for `~/.config/backlog/config.yaml`,
+`bl auth login` or `bl auth status`, `bl trust --show && bl trust`, and
+`bl doctor`).
+
+JSON `data` contains `config`, `userConfig`, `source`, `trustRequired`,
+`nextSteps`, and for remote sources `accountConfigured`, `accountReady`,
+`accountStatus` (when configured), and `accountSnippet` (when missing).
 
 ### `bl auth status [PROVIDER [ACCOUNT]]` and `bl auth login|logout PROVIDER ACCOUNT`
 

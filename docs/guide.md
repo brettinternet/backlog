@@ -164,6 +164,26 @@ bl doctor --json
 `config show` prints each effective value and where it came from. `doctor`
 checks local health; add `--online` to allow network probes.
 
+### Guided source setup
+
+Use `bl source add` to validate and append a native, GitHub, Linear, or Jira
+source to `backlog.yaml` without disturbing existing comments or keys:
+
+```text
+bl source add --id gh --type github --repo acme/app --account personal
+bl source add --id eng --type linear --site ORG_UUID --team TEAM_UUID --account work
+bl source add --id jira --type jira --site https://acme.atlassian.net --jql 'project = ENG' --account work
+```
+
+`bl source add` never writes credentials to `backlog.yaml` and never grants
+trust automatically. After writing the source entry, it checks whether a
+matching user account exists in `~/.config/backlog/config.yaml` and prints the
+exact remaining steps: adding the `accounts:` entry (if missing), running
+`bl auth login` or `bl auth status`, reviewing and granting trust with
+`bl trust --show && bl trust`, and verifying with `bl doctor`. Pass `--json`
+for the same guidance in the standard CLI envelope. See
+[`bl source add`](cli.md#bl-source-add).
+
 Hooks, actions, adapters, network sources, and `git.autoCommit` from either
 project file do nothing until you run
 `bl trust`. Inspect `bl trust --show` first. Changing them requires trusting
