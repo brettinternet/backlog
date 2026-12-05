@@ -154,6 +154,20 @@ func TestExamples(t *testing.T) {
 			blocks := shellBlocks(t, string(data))
 			if !external[entry.Name()] {
 				run(t, root, "sh", "-eu", "-c", strings.Join(blocks, "\n"))
+				if entry.Name() == "04-hooks-and-actions" {
+					// done-log is a detached after-hook; wait for it to finish
+					// before t.TempDir() removes root and state directories.
+					deadline := time.Now().Add(10 * time.Second)
+					for {
+						if strings.Contains(run(t, root, "bl", "events"), "hook.finished") {
+							break
+						}
+						if time.Now().After(deadline) {
+							t.Fatal("timed out waiting for detached done-log hook.finished event")
+						}
+						time.Sleep(25 * time.Millisecond)
+					}
+				}
 			}
 		})
 	}
