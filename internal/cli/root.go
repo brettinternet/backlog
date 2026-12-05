@@ -358,7 +358,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 			if err != nil {
 				return err
 			}
-			return mcp.ServeStreams(ctx, cfg, in, out)
+			return mcp.ServeStreams(ctx, cfg, in, out, build.Version)
 		}},
 		instructionsCommand(&directory, out), adapterCommand(&directory, out), hooksCommand(&directory),
 		completionCommand(out),

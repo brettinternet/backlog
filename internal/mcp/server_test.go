@@ -16,6 +16,7 @@ import (
 
 	"github.com/brettinternet/backlog/internal/engine"
 	"github.com/brettinternet/backlog/internal/itemjson"
+	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/oauth"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/testkit"
@@ -334,4 +335,197 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+type historySpyCoordinator struct {
+	*callCoordinator
+	historyCalls int
+	epochs       []model.ClaimEpoch
+}
+
+func (c *historySpyCoordinator) History(context.Context, string) ([]model.ClaimEpoch, error) {
+	c.historyCalls++
+	return c.epochs, nil
+}
+
+func TestQueryLimitShowSectionAndBuildVersion(t *testing.T) {
+	home := testkit.Isolate(t)
+	root := filepath.Join(home, "repo")
+	common := filepath.Join(root, ".git")
+	for _, dir := range []string{common, filepath.Join(root, "items"), filepath.Join(home, "cache")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := project.Config{
+		Settings: project.Settings{
+			Project:  project.ProjectConfig{ID: "test"},
+			Sources:  []project.SourceConfig{{ID: "tasks", Type: "native", Path: filepath.Join(root, "items"), Prefix: "BL"}},
+			Statuses: []project.StatusConfig{{Key: "todo", Category: "todo"}, {Key: "done", Category: "done"}},
+			Ready:    project.ReadyConfig{Statuses: []string{"todo"}, SatisfiedBy: []string{"done"}},
+		},
+		Discovery: project.Discovery{ControlRoot: root, CommonDir: common},
+		Paths:     project.Paths{CacheDir: filepath.Join(home, "cache")},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Verify build version propagation and fallback to "dev".
+	for _, tc := range []struct {
+		name    string
+		version []string
+		want    string
+	}{
+		{name: "omitted", want: "dev"},
+		{name: "empty", version: []string{""}, want: "dev"},
+		{name: "explicit", version: []string{"v1.2.3"}, want: "v1.2.3"},
+	} {
+		t.Run("version/"+tc.name, func(t *testing.T) {
+			srv := New(cfg, tc.version...)
+			st, ct := mcp.NewInMemoryTransports()
+			serverSession, err := srv.server.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer serverSession.Close()
+			clientSession, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil).Connect(ctx, ct, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientSession.Close()
+			got := clientSession.InitializeResult().ServerInfo.Version
+			if got != tc.want {
+				t.Fatalf("server version = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	server := New(cfg, "v2.0.0")
+	spy := &historySpyCoordinator{
+		callCoordinator: &callCoordinator{claims: map[string]*model.ClaimInfo{}},
+		epochs: []model.ClaimEpoch{{
+			ID:         "c1",
+			Session:    "sess-1",
+			AcquiredAt: time.Unix(100, 0).UTC(),
+			ExpiresAt:  time.Unix(200, 0).UTC(),
+			EndReason:  "released",
+		}},
+	}
+	server.coordinator = spy
+
+	st, ct := mcp.NewInMemoryTransports()
+	serverSession, err := server.server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, e := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if e != nil {
+			t.Fatalf("%s: %v", name, e)
+		}
+		return res
+	}
+	assertReason := func(res *mcp.CallToolResult, want string) {
+		t.Helper()
+		if !res.IsError || len(res.Content) == 0 {
+			t.Fatalf("expected %s error, got %#v", want, res)
+		}
+		var body map[string]string
+		text := res.Content[0].(*mcp.TextContent).Text
+		if err := json.Unmarshal([]byte(text), &body); err != nil || body["reason"] != want {
+			t.Fatalf("expected reason %q, got %s", want, text)
+		}
+	}
+
+	// Create 3 items with distinct priorities so sort:priority order is deterministic.
+	var firstID string
+	for _, spec := range []struct{ title, priority, desc string }{
+		{"Low item", "low", "Low description"},
+		{"Urgent item", "urgent", "Urgent description"},
+		{"High item", "high", "High description"},
+	} {
+		res := call("create", map[string]any{"title": spec.title, "priority": spec.priority, "description": spec.desc})
+		if res.IsError {
+			t.Fatalf("create %s: %#v", spec.title, res.Content)
+		}
+		if firstID == "" {
+			var created ItemResult
+			b, _ := json.Marshal(res.StructuredContent)
+			_ = json.Unmarshal(b, &created)
+			firstID = created.Item.ID
+		}
+	}
+	if res := call("update", map[string]any{"id": firstID, "operation": "replace_section", "section": "plan", "text": "Step 1"}); res.IsError {
+		t.Fatalf("replace_section plan: %#v", res.Content)
+	}
+
+	// Query limit: negative rejected, 0/omitted returns all, positive truncates after sorting.
+	assertReason(call("query", map[string]any{"query": "status:todo", "limit": -1}), "usage")
+	for _, args := range []map[string]any{
+		{"query": "status:todo sort:priority"},
+		{"query": "status:todo sort:priority", "limit": 0},
+	} {
+		res := call("query", args)
+		if res.IsError {
+			t.Fatalf("query %v: %#v", args, res.Content)
+		}
+		var out ItemsResult
+		b, _ := json.Marshal(res.StructuredContent)
+		_ = json.Unmarshal(b, &out)
+		if len(out.Items) != 3 {
+			t.Fatalf("query %v returned %d items, want 3", args, len(out.Items))
+		}
+	}
+	limited := call("query", map[string]any{"query": "status:todo sort:priority", "limit": 2})
+	if limited.IsError {
+		t.Fatalf("limited query: %#v", limited.Content)
+	}
+	var out ItemsResult
+	b, _ := json.Marshal(limited.StructuredContent)
+	_ = json.Unmarshal(b, &out)
+	if len(out.Items) != 2 || out.Items[0].Title != "Urgent item" || out.Items[1].Title != "High item" {
+		t.Fatalf("limited sorted query = %#v, want [Urgent item, High item]", out.Items)
+	}
+
+	// Show section: unknown rejected with usage; valid section filters detail.Sections
+	// and skips ClaimHistory/ItemSessions.
+	assertReason(call("show", map[string]any{"id": firstID, "section": "unknown"}), "usage")
+	if spy.historyCalls != 0 {
+		t.Fatalf("unknown section called History %d times", spy.historyCalls)
+	}
+
+	secRes := call("show", map[string]any{"id": firstID, "section": "plan"})
+	if secRes.IsError {
+		t.Fatalf("show section plan: %#v", secRes.Content)
+	}
+	var secDetail itemjson.Detail
+	b, _ = json.Marshal(secRes.StructuredContent)
+	_ = json.Unmarshal(b, &secDetail)
+	if len(secDetail.Sections) != 1 || secDetail.Sections["plan"] != "Step 1" {
+		t.Fatalf("show section plan sections = %#v, want only plan", secDetail.Sections)
+	}
+	if spy.historyCalls != 0 || len(secDetail.Claims) != 0 || len(secDetail.Sessions) != 0 {
+		t.Fatalf("show with section should skip ClaimHistory/ItemSessions: calls=%d claims=%#v sessions=%#v", spy.historyCalls, secDetail.Claims, secDetail.Sessions)
+	}
+
+	// Full show without section populates claims and invokes ClaimHistory.
+	fullRes := call("show", map[string]any{"id": firstID})
+	if fullRes.IsError {
+		t.Fatalf("full show: %#v", fullRes.Content)
+	}
+	var fullDetail itemjson.Detail
+	b, _ = json.Marshal(fullRes.StructuredContent)
+	_ = json.Unmarshal(b, &fullDetail)
+	if spy.historyCalls != 1 || len(fullDetail.Claims) != 1 || len(fullDetail.Sections) < 2 {
+		t.Fatalf("full show should call History and return all sections: calls=%d claims=%#v sections=%#v", spy.historyCalls, fullDetail.Claims, fullDetail.Sections)
+	}
 }

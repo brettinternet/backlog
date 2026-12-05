@@ -37,8 +37,12 @@ type Server struct {
 	writes sync.Mutex
 }
 
-func New(cfg project.Config) *Server {
-	s := &Server{cfg: cfg, coordinator: engine.NewCoordinator(cfg), server: mcp.NewServer(&mcp.Implementation{Name: "bl", Version: "dev"}, nil)}
+func New(cfg project.Config, version ...string) *Server {
+	ver := ""
+	if len(version) > 0 {
+		ver = strings.TrimSpace(version[0])
+	}
+	s := &Server{cfg: cfg, coordinator: engine.NewCoordinator(cfg), server: mcp.NewServer(&mcp.Implementation{Name: "bl", Version: cmp.Or(ver, "dev")}, nil)}
 	mcp.AddTool(s.server, &mcp.Tool{Name: "claim", Description: "Claim an item with explicit caller ownership."}, s.claim)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "release", Description: "Release the caller matching claim."}, s.release)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "heartbeat", Description: "Renew a caller-managed claim."}, s.heartbeat)
@@ -114,6 +118,7 @@ type NextArgs struct {
 }
 type QueryArgs struct {
 	Query string `json:"query" jsonschema:"bl query-language expression."`
+	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of items to return (0 or omitted: all)."`
 }
 type EventsArgs struct {
 	Since string `json:"since,omitempty" jsonschema:"Exclusive event ID; pass the previous cursor to continue."`
@@ -130,7 +135,8 @@ type EventsResult struct {
 const defaultEventLimit = 100
 
 type ShowArgs struct {
-	ID string `json:"id"`
+	ID      string `json:"id"`
+	Section string `json:"section,omitempty" jsonschema:"Return only section NAME (description, criteria, dod, plan, notes, summary, or comments) and skip claim/session lookups."`
 }
 
 type ChangesArgs struct {
@@ -295,6 +301,9 @@ func (s *Server) next(ctx context.Context, _ *mcp.CallToolRequest, args NextArgs
 	return nil, ItemsResult{itemjson.Summaries(items)}, nil
 }
 func (s *Server) query(ctx context.Context, _ *mcp.CallToolRequest, args QueryArgs) (*mcp.CallToolResult, any, error) {
+	if args.Limit < 0 {
+		return failed[any]("usage", "limit must be nonnegative")
+	}
 	initial, err := query.Parse(args.Query, query.Options{})
 	if err != nil {
 		return failed[any]("usage", err.Error())
@@ -320,6 +329,9 @@ func (s *Server) query(ctx context.Context, _ *mcp.CallToolRequest, args QueryAr
 		}
 	}
 	snap.Query.Sort(items, parsed.Sort)
+	if args.Limit > 0 && len(items) > args.Limit {
+		items = items[:args.Limit]
+	}
 	return nil, ItemsResult{itemjson.Summaries(items)}, nil
 }
 func (s *Server) events(ctx context.Context, _ *mcp.CallToolRequest, args EventsArgs) (*mcp.CallToolResult, any, error) {
@@ -342,9 +354,19 @@ func (s *Server) events(ctx context.Context, _ *mcp.CallToolRequest, args Events
 	}
 	return nil, EventsResult{page.Events, page.Cursor, page.More}, nil
 }
+func validShowSection(s string) bool {
+	switch s {
+	case "description", "criteria", "dod", "plan", "notes", "summary", "comments":
+		return true
+	}
+	return false
+}
 func (s *Server) show(ctx context.Context, _ *mcp.CallToolRequest, args ShowArgs) (*mcp.CallToolResult, any, error) {
 	if args.ID == "" {
 		return failed[any]("usage", "id is required")
+	}
+	if args.Section != "" && !validShowSection(args.Section) {
+		return failed[any]("usage", "unknown section "+args.Section)
 	}
 	item, err := readItem(ctx, s.cfg, args.ID)
 	if err == nil {
@@ -361,6 +383,10 @@ func (s *Server) show(ctx context.Context, _ *mcp.CallToolRequest, args ShowArgs
 		}
 	}
 	detail := itemjson.NewDetail(item, resource)
+	if args.Section != "" {
+		detail.Sections = map[string]string{args.Section: detail.Sections[args.Section]}
+		return nil, detail, nil
+	}
 	detail.Claims, detail.ClaimsError = engine.ClaimHistory(ctx, s.coordinator, resource)
 	detail.Sessions, detail.SessionsError = engine.ItemSessions(ctx, s.cfg, item, detail.Claims)
 	return nil, detail, nil
@@ -785,8 +811,10 @@ func failed[T any](reason, message string) (*mcp.CallToolResult, T, error) {
 }
 
 // ServeStdio starts the stdio server. Diagnostics must be written to stderr by callers.
-func ServeStdio(ctx context.Context, cfg project.Config) error { return New(cfg).Stdio(ctx) }
+func ServeStdio(ctx context.Context, cfg project.Config, version ...string) error {
+	return New(cfg, version...).Stdio(ctx)
+}
 
-func ServeStreams(ctx context.Context, cfg project.Config, in io.Reader, out io.Writer) error {
-	return New(cfg).Streams(ctx, in, out)
+func ServeStreams(ctx context.Context, cfg project.Config, in io.Reader, out io.Writer, version ...string) error {
+	return New(cfg, version...).Streams(ctx, in, out)
 }

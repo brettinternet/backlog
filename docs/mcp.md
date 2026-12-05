@@ -41,8 +41,8 @@ by the configured source IDs and types for `source:` filters.
 | Tool | Arguments | CLI equivalent |
 | --- | --- | --- |
 | `next` | `limit` (0 or omitted: all), `claim`, `start`, `session`, `run`, `agent`, `agentSession` | `bl next`, `bl next --claim --start` |
-| `query` | `query` | `bl ls` |
-| `show` | `id` | `bl show` (adds `resource` with coordination) |
+| `query` | `query`, `limit` (0 or omitted: all) | `bl ls`, `bl ls -n` |
+| `show` | `id`, `section` (`description`\|`criteria`\|`dod`\|`plan`\|`notes`\|`summary`\|`comments`) | `bl show`, `bl show --section` (adds `resource` with coordination) |
 | `create` | `title`, and optional `status`, `type`, `priority`, `description`, `criteria`, `assignees`, `labels`, `milestone`, `due`, `parent`, `blocked_by`, `refs`, `source`, `sprint` | `bl new` |
 | `update` | `id`, `version`, and `fields`, `operation: archive\|unarchive`, `operation: replace_section` with `section` and `text`, or `operation: move` with `before` or `after`; `session`, `run`, `agent`, `agentSession` | `bl set`, `bl archive`, `bl edit --section`, `bl move` |
 | `append` | `id`, `version`, `kind` (`note`\|`comment`\|`handoff`), `text`, `author`; `session`, `agent`, `agentSession` | `bl note`, `bl comment`, `bl handoff` |
@@ -130,7 +130,9 @@ for `change`, or for the only linked change with one, and returns `item`,
 
 `show` returns `item`, `metadata`, `sections`, `criteria`, `dod`, and, with
 coordination, `resource`, `claims`, and `claimsError`, plus `sessions` with
-their live [`contact`](cli.md#contact), like `bl show --json`. Edge targets in `metadata`
+their live [`contact`](cli.md#contact), like `bl show --json`. Passing `section`
+returns only that section in `sections` and skips claim and session lookups,
+like `bl show --section --json`. Edge targets in `metadata`
 are always `source:id`. With coordination, a status `update` adds `transition`.
 
 ## Claims
