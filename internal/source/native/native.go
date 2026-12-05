@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/big"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +32,10 @@ import (
 var idPattern = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[0-9]+(\.[0-9]+)*$`)
 var prefixPattern = regexp.MustCompile(`^[A-Z][A-Z0-9]*$`)
 var sourcePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
+// maxItemFileBytes bounds native item file reads to prevent memory exhaustion
+// on untrusted repositories.
+const maxItemFileBytes = 4 << 20
 
 type Options struct {
 	ID, Path, Prefix  string
@@ -69,7 +75,7 @@ func New(o Options) (*Source, error) {
 		state = filepath.Join(paths.StateDir, "projects", fmt.Sprintf("%x", sha256.Sum256([]byte(o.ProjectID))))
 	}
 	if o.ReadFile == nil {
-		o.ReadFile = os.ReadFile
+		o.ReadFile = readItemFile
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -89,14 +95,45 @@ func (s *Source) Info() source.Info {
 	return source.Info{ID: s.options.ID, Kind: "native", Display: s.options.Path, Capabilities: caps}
 }
 
+func canonicalSegment(p string) string {
+	if n, err := strconv.ParseUint(p, 10, 64); err == nil {
+		return strconv.FormatUint(n, 10)
+	}
+	if n, ok := new(big.Int).SetString(p, 10); ok {
+		return n.String()
+	}
+	return p
+}
+
 func canonical(id string) string {
-	prefix, number, _ := strings.Cut(id, "-")
+	prefix, number, ok := strings.Cut(id, "-")
+	if !ok {
+		return id
+	}
+	if !strings.ContainsRune(number, '.') {
+		return prefix + "-" + canonicalSegment(number)
+	}
 	parts := strings.Split(number, ".")
 	for i, p := range parts {
-		n, _ := new(big.Int).SetString(p, 10)
-		parts[i] = n.String()
+		parts[i] = canonicalSegment(p)
 	}
 	return prefix + "-" + strings.Join(parts, ".")
+}
+
+func readItemFile(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxItemFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxItemFileBytes {
+		return nil, source.Refuse("too-large", fmt.Sprintf("item exceeds %d bytes", maxItemFileBytes))
+	}
+	return data, nil
 }
 
 // Only native ID filenames are items. Hidden files, symlinks and directories
@@ -137,21 +174,26 @@ func (s *Source) document(path string) (*format.Document, error) {
 	if !info.Mode().IsRegular() {
 		return nil, source.Refuse("invalid-path", "item is not a regular file")
 	}
+	if info.Size() > maxItemFileBytes {
+		return nil, source.Refuse("too-large", fmt.Sprintf("item exceeds %d bytes", maxItemFileBytes))
+	}
 	data, err := s.options.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxItemFileBytes {
+		return nil, source.Refuse("too-large", fmt.Sprintf("item exceeds %d bytes", maxItemFileBytes))
 	}
 	doc, err := format.Parse(data)
 	if err != nil {
 		return nil, err
 	}
-	item := doc.Item()
-	if filepath.Base(path) != item.Ref.ID+".md" {
+	if filepath.Base(path) != doc.ID()+".md" {
 		return nil, source.Refuse("filename-mismatch", "filename does not match id")
 	}
 	if len(s.options.Statuses) > 0 {
-		if _, ok := s.options.Statuses[item.Status]; !ok {
-			return nil, source.Refuse("unknown-status", item.Status)
+		if _, ok := s.options.Statuses[doc.Status()]; !ok {
+			return nil, source.Refuse("unknown-status", doc.Status())
 		}
 	}
 	return doc, nil
@@ -345,10 +387,11 @@ func (s *Source) locate(ctx context.Context, id string) (string, error) {
 	if !idPattern.MatchString(id) {
 		return "", source.Refuse("invalid-id", id)
 	}
+	want := canonical(id)
 	find := func(paths []string) (string, error) {
 		found := ""
 		for _, path := range paths {
-			if canonical(strings.TrimSuffix(filepath.Base(path), ".md")) == canonical(id) {
+			if canonical(strings.TrimSuffix(filepath.Base(path), ".md")) == want {
 				if found != "" {
 					return "", source.Refuse("duplicate-id", id)
 				}
@@ -569,17 +612,17 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 		}
 		return s.item(doc), nil
 	}
-	m.Ref.ID = doc.Item().Ref.ID // permit natural-ID lookup of padded imports
+	m.Ref.ID = doc.ID() // permit natural-ID lookup of padded imports
 	next, _, err := doc.Apply(m, s.options.Now())
 	if err != nil {
 		return fail(err)
 	}
-	if next.Item().Ref.ID != doc.Item().Ref.ID {
+	if next.ID() != doc.ID() {
 		return fail(source.Refuse("invalid-value", "ID changes require renumber"))
 	}
 	if len(s.options.Statuses) > 0 {
-		if _, ok := s.options.Statuses[next.Item().Status]; !ok {
-			return fail(source.Refuse("unknown-status", next.Item().Status))
+		if _, ok := s.options.Statuses[next.Status()]; !ok {
+			return fail(source.Refuse("unknown-status", next.Status()))
 		}
 	}
 	info, err := os.Stat(path)

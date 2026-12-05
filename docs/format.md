@@ -85,7 +85,8 @@ Keep the header fields synchronous; only the body waits.
 - UTF-8.
 - Reading accepts LF and CRLF. Editing preserves the line ending the file already uses. New files use LF and end with a newline.
 - The file starts with a `---` line, then a block-style YAML mapping (one key per line), then a closing `---` line, then the body.
-- Frontmatter uses LF or CRLF line terminators, not bare CR or Unicode line separators. Frontmatter keys are literal strings, not merge keys. Duplicate keys and aliases for known fields are rejected. Unknown values may use nested YAML; existing documents always retain their original representation.
+- Frontmatter uses LF or CRLF line terminators, not bare CR or Unicode line separators. Frontmatter keys are literal strings, not merge keys. Duplicate keys and YAML anchors or aliases anywhere in frontmatter are rejected. Unknown values may use nested YAML; existing documents always retain their original representation.
+- Native item files are bounded at 4 MiB; oversized files are reported as per-file errors without exhausting memory.
 - The codec rejects malformed frontmatter, missing required keys, invalid known-field types, IDs, dates, timestamps, priorities, and duplicate sections. Status membership, filename checks, graph validation, and filesystem writes belong to the source/check layer, not the codec.
 
 ### Frontmatter keys

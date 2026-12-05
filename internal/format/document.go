@@ -22,6 +22,10 @@ var sectionOrder = []string{"Acceptance criteria", "Definition of done", "Plan",
 var idPattern = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[0-9]+(\.[0-9]+)*$`)
 var taskPattern = regexp.MustCompile(`^[-*] \[([ xX])\] (.*)$`)
 var commentPattern = regexp.MustCompile(`^### (\S+) (\S.*)$`)
+var errorLinePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?:at )?line ([0-9]+)`),
+	regexp.MustCompile(`line ([0-9]+):`),
+}
 
 type span struct{ start, end int }
 type field struct {
@@ -38,19 +42,25 @@ type entry struct {
 
 // Document owns a copy of the input. Bytes and Item return detached views.
 type Document struct {
-	raw      []byte
-	lines    []string
-	nl       string
-	close    int
-	fields   map[string]field
-	sections map[string]section
-	values   map[string]any
+	raw         []byte
+	lines       []string
+	nl          string
+	close       int
+	frontmatter *yaml.Node
+	fields      map[string]field
+	sections    map[string]section
 }
 
 func version(b []byte) string       { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 func (d *Document) Version() string { return version(d.raw) }
 func (d *Document) Bytes() []byte   { return bytes.Clone(d.raw) }
-func clean(s string) string         { return strings.TrimSuffix(strings.TrimSuffix(s, "\n"), "\r") }
+
+// ID returns the document's frontmatter id without materializing a full Item.
+func (d *Document) ID() string { return d.fields["id"].valueString() }
+
+// Status returns the document's frontmatter status without materializing a full Item.
+func (d *Document) Status() string { return d.fields["status"].valueString() }
+func clean(s string) string        { return strings.TrimSuffix(strings.TrimSuffix(s, "\n"), "\r") }
 func sectionName(s string) string {
 	s = strings.TrimSpace(s)
 	for _, name := range sectionOrder {
@@ -73,7 +83,7 @@ func Parse(data []byte) (*Document, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("invalid-value: expected UTF-8")
 	}
-	d := &Document{raw: bytes.Clone(data), nl: "\n", fields: map[string]field{}, sections: map[string]section{}, values: map[string]any{}}
+	d := &Document{raw: bytes.Clone(data), nl: "\n", fields: map[string]field{}, sections: map[string]section{}}
 	d.lines = strings.SplitAfter(string(data), "\n")
 	if d.lines[len(d.lines)-1] == "" {
 		d.lines = d.lines[:len(d.lines)-1]
@@ -109,10 +119,11 @@ func Parse(data []byte) (*Document, error) {
 	if len(root.Content) != 1 || root.Content[0].Kind != yaml.MappingNode || root.Content[0].Style&yaml.FlowStyle != 0 {
 		return nil, fmt.Errorf("invalid-frontmatter: expected mapping")
 	}
-	mapping := root.Content[0]
-	if err := mapping.Decode(&d.values); err != nil {
-		return nil, fmt.Errorf("invalid-frontmatter: %w", err)
+	if err := validateFrontmatterNode(&root); err != nil {
+		return nil, err
 	}
+	mapping := root.Content[0]
+	d.frontmatter = mapping
 	for i := 0; i < len(mapping.Content); i += 2 {
 		k, v := mapping.Content[i], mapping.Content[i+1]
 		if k.Kind != yaml.ScalarNode || k.Tag != "!!str" || k.Value == "<<" {
@@ -221,6 +232,43 @@ func Parse(data []byte) (*Document, error) {
 	d.sections[current] = section{heading, start, len(d.lines)}
 	return d, nil
 }
+func validateFrontmatterNode(n *yaml.Node) error {
+	if n.Kind == yaml.AliasNode || n.Anchor != "" {
+		return fmt.Errorf("invalid-frontmatter: YAML anchors and aliases are not supported at line %d", max(1, n.Line))
+	}
+	if n.Kind == yaml.MappingNode {
+		type mapKey struct {
+			tag   string
+			value string
+		}
+		seen := make(map[mapKey]struct{}, len(n.Content)/2)
+		for i := 0; i < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			if err := validateFrontmatterNode(k); err != nil {
+				return err
+			}
+			if k.Kind != yaml.ScalarNode {
+				return fmt.Errorf("invalid-frontmatter: expected scalar mapping key at line %d", max(1, k.Line))
+			}
+			mk := mapKey{k.Tag, k.Value}
+			if _, dup := seen[mk]; dup {
+				return fmt.Errorf("invalid-frontmatter: duplicate key %q at line %d", k.Value, max(1, k.Line))
+			}
+			seen[mk] = struct{}{}
+			if err := validateFrontmatterNode(v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, child := range n.Content {
+		if err := validateFrontmatterNode(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func nodeEnd(n *yaml.Node) int {
 	end := n.Line
 	if n.Kind == yaml.ScalarNode && (n.Style == yaml.LiteralStyle || n.Style == yaml.FoldedStyle) {
@@ -293,8 +341,9 @@ func ErrorLine(err error) int {
 	if err == nil {
 		return 1
 	}
-	for _, pattern := range []*regexp.Regexp{regexp.MustCompile(`(?:at )?line ([0-9]+)`), regexp.MustCompile(`line ([0-9]+):`)} {
-		if match := pattern.FindStringSubmatch(err.Error()); match != nil {
+	msg := err.Error()
+	for _, pattern := range errorLinePatterns {
+		if match := pattern.FindStringSubmatch(msg); match != nil {
 			if line, parseErr := strconv.Atoi(match[1]); parseErr == nil && line > 0 {
 				return line
 			}
@@ -484,8 +533,11 @@ func (d *Document) Item() model.Item {
 			item.Comments = append(item.Comments, *current)
 		}
 	}
-	// Decode again so callers cannot mutate the document's raw-field view.
-	_ = yaml.Unmarshal([]byte(strings.Join(d.lines[1:d.close], "")), &item.Fields)
+	// Decode from the parsed frontmatter node so callers get an isolated copy
+	// without re-parsing raw YAML text.
+	if d.frontmatter != nil {
+		_ = d.frontmatter.Decode(&item.Fields)
+	}
 	return item
 }
 func (f field) valueString() string {

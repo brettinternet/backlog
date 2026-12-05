@@ -229,9 +229,47 @@ func TestMultilineFields(t *testing.T) {
 	}
 	// Raw field values and byte slices must not leak mutable document internals.
 	view := d.Item()
+	if d.ID() != view.Ref.ID || d.Status() != view.Status {
+		t.Fatalf("lightweight accessors mismatch: id=%q/%q status=%q/%q", d.ID(), view.Ref.ID, d.Status(), view.Status)
+	}
 	view.Fields["custom"].(map[string]any)["nested"] = "changed"
 	if reflect.DeepEqual(view.Fields, d.Item().Fields) {
 		t.Fatal("raw fields alias document")
+	}
+}
+
+// Anchors, aliases (including billion-laughs style expansion in unknown
+// fields), and nested duplicate keys must be rejected before decoding.
+func TestRejectsAnchorsAliasesAndNestedDuplicates(t *testing.T) {
+	t.Parallel()
+	base := fixture(t, "item.md")
+	withExtra := func(extra string) []byte {
+		return bytes.Replace(base, []byte("priority: high"), []byte("priority: high\n"+extra), 1)
+	}
+	cases := []struct {
+		name  string
+		input []byte
+	}{
+		{"anchor-known", bytes.Replace(base, []byte("priority: high"), []byte("priority: &p high"), 1)},
+		{"anchor-unknown", withExtra("extra: &a value")},
+		{"alias-unknown", withExtra("a: &x [1, 2]\nb: *x")},
+		{"alias-bomb", withExtra("a: &a [x, x, x, x]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]")},
+		{"nested-duplicate", withExtra("extra:\n  k: 1\n  k: 2")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := format.Parse(tc.input)
+			if err == nil {
+				t.Fatalf("accepted %s", tc.name)
+			}
+			if code := format.ErrorCode(err); code != "invalid-frontmatter" {
+				t.Fatalf("%s: ErrorCode = %q, want invalid-frontmatter (err: %v)", tc.name, code, err)
+			}
+			if line := format.ErrorLine(err); line <= 1 {
+				t.Fatalf("%s: ErrorLine = %d, want > 1 (err: %v)", tc.name, line, err)
+			}
+		})
 	}
 }
 

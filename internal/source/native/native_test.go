@@ -345,3 +345,40 @@ func TestOutsideGitState(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOversizedItemFileRejected(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	s := openSource(t, root, filepath.Join(root, "git-common"))
+	write(t, filepath.Join(root, "backlog", "BL-1.md"), fixture(t, "BL-1"))
+	oversized := append(fixture(t, "BL-2"), bytes.Repeat([]byte("x"), (4<<20)+1)...)
+	oversizedPath := filepath.Join(root, "backlog", "BL-2.md")
+	write(t, oversizedPath, oversized)
+
+	delta, err := s.Load(context.Background(), source.Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta.Coverage != source.Partial || len(delta.Items) != 1 || delta.Items[0].Ref.ID != "BL-1" {
+		t.Fatalf("unexpected delta: coverage=%v items=%d", delta.Coverage, len(delta.Items))
+	}
+	if len(delta.Findings) != 1 || delta.Findings[0].Code != "too-large" || delta.Findings[0].Path != oversizedPath {
+		t.Fatalf("unexpected findings: %#v", delta.Findings)
+	}
+	_, err = s.Read(context.Background(), "BL-2")
+	reason(t, err, "too-large")
+}
+
+func TestCanonicalLookupLargeNumericID(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	s := openSource(t, root, filepath.Join(root, "git-common"))
+	bigSeg := strings.Repeat("9", 30)
+	padded := "BL-00018446744073709551616.000" + bigSeg
+	natural := "BL-18446744073709551616." + bigSeg
+	write(t, filepath.Join(root, "backlog", padded+".md"), fixture(t, padded))
+	item, err := s.Read(context.Background(), natural)
+	if err != nil || item.Ref.ID != padded {
+		t.Fatalf("large canonical lookup: item=%#v err=%v", item, err)
+	}
+}
