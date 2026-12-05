@@ -138,3 +138,35 @@ func TestRecordHandoff(t *testing.T) {
 		t.Fatalf("sessions: %+v", sessions)
 	}
 }
+
+// Catches relative or invalid due dates bypassing normalization on create, set,
+// or batch mutations.
+func TestResolveDueWrite(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	created, err := resolveDueWrite(model.Mutation{Op: model.Create, Item: &model.Item{Due: "tomorrow"}}, now)
+	if err != nil || created.Item.Due != "2026-12-03" {
+		t.Fatalf("create tomorrow: %+v %v", created, err)
+	}
+	cleared, err := resolveDueWrite(model.Mutation{Op: model.Set, Field: "due", Value: "none"}, now)
+	if err != nil || cleared.Value != "" {
+		t.Fatalf("set none: %+v %v", cleared, err)
+	}
+	batched, err := resolveDueWrite(model.Mutation{Op: model.Batch, Changes: []model.Mutation{
+		{Op: model.Set, Field: "title", Value: "Keep"},
+		{Op: model.Set, Field: "due", Value: "+1w"},
+	}}, now)
+	if err != nil || batched.Changes[1].Value != "2026-12-09" {
+		t.Fatalf("batch +1w: %+v %v", batched, err)
+	}
+	for _, m := range []model.Mutation{
+		{Op: model.Create, Item: &model.Item{Due: "2026-02-30"}},
+		{Op: model.Set, Field: "due", Value: "bogus"},
+		{Op: model.Batch, Changes: []model.Mutation{{Op: model.Set, Field: "due", Value: "-2d"}}},
+	} {
+		if _, err := resolveDueWrite(m, now); ErrorReason(err) != "rejected" {
+			t.Fatalf("invalid due %+v: err=%v, want rejected", m, err)
+		}
+	}
+}

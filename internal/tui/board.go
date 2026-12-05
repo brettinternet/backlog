@@ -363,6 +363,13 @@ func (m Model) card(index, width int) (string, string) {
 	if row.OpenBlockers > 0 {
 		right = append(right, t.red.render("\u2298 "+strconv.Itoa(row.OpenBlockers)))
 	}
+	if dueText, overdue := formatDue(row.Due, row.Category, m.now()); dueText != "" {
+		style := t.muted
+		if overdue {
+			style = t.red
+		}
+		right = append(right, style.render(dueText))
+	}
 	if row.ChildrenTotal > 0 {
 		style := t.muted
 		if row.ChildrenDone == row.ChildrenTotal {

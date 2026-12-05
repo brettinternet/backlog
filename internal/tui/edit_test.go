@@ -122,6 +122,8 @@ func fakeInverse(item model.Item, mutation model.Mutation) model.Mutation {
 			inverse.Value = item.Rank
 		case "milestone":
 			inverse.Value = item.Milestone
+		case "due":
+			inverse.Value = item.Due
 		case "parent":
 			if item.Parent == nil {
 				inverse.Op = model.Unset
@@ -177,6 +179,8 @@ func fakeApply(item model.Item, mutation model.Mutation) (model.Item, error) {
 			item.Rank = text
 		case "milestone":
 			item.Milestone = text
+		case "due":
+			item.Due = text
 		case "parent":
 			item.Parent = parseFakeRef(text, item.Ref.Source)
 		}
@@ -282,7 +286,7 @@ func editFixture(t *testing.T, items []model.Item, caps model.Capabilities, opts
 	m.snapshot = store.Current()
 	rows := make([]screenRow, 0, len(items))
 	for _, item := range items {
-		rows = append(rows, screenRow{row: engine.Row{Ref: item.Ref, Version: item.Version, Title: item.Title, Status: item.Status, Priority: item.Priority, Labels: item.Labels, Assignees: item.Assignees, Milestone: item.Milestone, URL: item.URL}})
+		rows = append(rows, screenRow{row: engine.Row{Ref: item.Ref, Version: item.Version, Title: item.Title, Status: item.Status, Category: item.Category, Priority: item.Priority, Labels: item.Labels, Assignees: item.Assignees, Milestone: item.Milestone, Due: item.Due, URL: item.URL}})
 	}
 	slices.SortFunc(rows, func(a, b screenRow) int { return strings.Compare(a.row.Ref.ID, b.row.Ref.ID) })
 	m.data.rows = rows
@@ -825,5 +829,128 @@ func TestMoveRowKeys(t *testing.T) {
 	m.shown.Sort = []query.SortKey{{Field: "rank"}}
 	if next, _ := m.Update(editKeyMessage("alt+j")); !strings.Contains(next.(Model).notice, "(backlog-md) can't be reordered") {
 		t.Fatalf("non-native: %q", next.(Model).notice)
+	}
+}
+
+// Catches the TUI due-date action breaking key validation, losing live
+// YYYY-MM-DD previews, allowing invalid dates or unsupported sources (D10),
+// skipping undo, or omitting non-color-only overdue markers in list/board views.
+func TestDuePickerAndDisplay(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC) // Wednesday
+	overdue := editItem("BL-1", "Overdue open")
+	overdue.Due = "2026-12-01"
+	upcoming := editItem("BL-2", "Upcoming open")
+	upcoming.Due = "2026-12-10"
+	closedPast := editItem("BL-3", "Done past due")
+	closedPast.Status = "done"
+	closedPast.Category = model.Done
+	closedPast.Due = "2026-11-20"
+
+	m, backend := editFixture(t, []model.Item{overdue, upcoming, closedPast}, allEditCapabilities, Options{
+		Now:     func() time.Time { return now },
+		NoColor: true,
+	})
+	m.width, m.height = 120, 24
+	m.data.widths = measure(m.data.rows, statusNames(m.opts.Statuses))
+
+	// List view shows due dates and a non-color-only "! " marker only for open overdue items.
+	listView := m.View().Content
+	if !strings.Contains(listView, "! 2026-12-01") {
+		t.Fatalf("list view missing overdue marker:\n%s", listView)
+	}
+	if !strings.Contains(listView, "2026-12-10") || strings.Contains(listView, "! 2026-12-10") {
+		t.Fatalf("list view misformatted upcoming due date:\n%s", listView)
+	}
+	if strings.Contains(listView, "! 2026-11-20") {
+		t.Fatalf("list view marked closed item overdue:\n%s", listView)
+	}
+
+	// Board view also surfaces due dates and the non-color-only overdue marker.
+	boardModel := m
+	boardModel.views[boardModel.view].Config.Layout = "board"
+	boardModel = prepareBoard(boardModel)
+	boardView := boardModel.View().Content
+	if !strings.Contains(boardView, "! 2026-12-01") || !strings.Contains(boardView, "2026-12-10") {
+		t.Fatalf("board view missing due date or overdue marker:\n%s", boardView)
+	}
+
+	// Command palette finds the due action by label/alias.
+	next, _ := m.openActions(false)
+	palette := next.(Model)
+	foundDue := false
+	for _, row := range palette.launcher.rows {
+		if row.action.id == "due" && row.reason == "" && strings.Contains(row.keywords, "deadline") {
+			foundDue = true
+			break
+		}
+	}
+	if !foundDue {
+		t.Fatal("command palette missing enabled due action")
+	}
+
+	pressAll := func(model Model, keys ...string) Model {
+		for _, k := range keys {
+			model = editPress(model, k)
+		}
+		return model
+	}
+
+	// d u opens the due picker with presets and live resolved YYYY-MM-DD preview.
+	m = pressAll(m, "d", "u")
+	if !m.picker.open || m.picker.kind != pickerDue {
+		t.Fatalf("d u did not open due picker: open=%t kind=%s", m.picker.open, m.picker.kind)
+	}
+	pickerView := m.View().Content
+	for _, want := range []string{"Today", "Tomorrow", "+3d", "+1w", "Clear", "2026-12-02", "2026-12-03"} {
+		if !strings.Contains(pickerView, want) {
+			t.Fatalf("due picker missing %q:\n%s", want, pickerView)
+		}
+	}
+
+	// Typing a relative date previews canonical YYYY-MM-DD; invalid date refuses submit.
+	m = pressAll(m, "b", "o", "g", "u", "s")
+	if !strings.Contains(m.View().Content, "Invalid date") {
+		t.Fatalf("invalid date preview missing:\n%s", m.View().Content)
+	}
+	m = editPress(m, "enter")
+	if !m.picker.open || itemFrom(t, backend, "BL-1").Due != "2026-12-01" {
+		t.Fatalf("invalid date submitted or mutated item: open=%t due=%q", m.picker.open, itemFrom(t, backend, "BL-1").Due)
+	}
+	for range 5 {
+		m = editPress(m, "backspace")
+	}
+	m = pressAll(m, "f", "r", "i")
+	if !strings.Contains(m.View().Content, "→ 2026-12-04") {
+		t.Fatalf("live preview for fri missing 2026-12-04:\n%s", m.View().Content)
+	}
+	m = editPress(m, "enter")
+	if m.picker.open || itemFrom(t, backend, "BL-1").Due != "2026-12-04" {
+		t.Fatalf("due submit failed: open=%t due=%q", m.picker.open, itemFrom(t, backend, "BL-1").Due)
+	}
+
+	// Undo restores the previous due date.
+	m = editPress(m, "u")
+	if itemFrom(t, backend, "BL-1").Due != "2026-12-01" {
+		t.Fatalf("undo did not restore due date: %q", itemFrom(t, backend, "BL-1").Due)
+	}
+
+	// Clear removes the due date (refreshing displayed version after undo, per D15).
+	m.data.rows[0].row.Version = itemFrom(t, backend, "BL-1").Version
+	m = pressAll(m, "d", "u", "n", "o", "n", "e", "enter")
+	if itemFrom(t, backend, "BL-1").Due != "" {
+		t.Fatalf("clear did not unset due date: %q", itemFrom(t, backend, "BL-1").Due)
+	}
+
+	// D10 capability gating: disabled without Set capability or on remote sources.
+	noSet, noSetBackend := editFixture(t, []model.Item{overdue}, model.Capabilities{}, Options{Now: func() time.Time { return now }})
+	noSet = pressAll(noSet, "d", "u")
+	if noSet.picker.open || !strings.Contains(noSet.notice, "Disabled:") || len(noSetBackend.applied()) != 0 {
+		t.Fatalf("no-set gating failed: open=%t notice=%q", noSet.picker.open, noSet.notice)
+	}
+	remoteCfg := project.Config{Settings: project.Settings{Sources: []project.SourceConfig{{ID: "tasks", Type: "github"}}}}
+	remote, remoteBackend := editFixture(t, []model.Item{overdue}, allEditCapabilities, Options{Now: func() time.Time { return now }, Workspace: &remoteCfg})
+	remote = pressAll(remote, "d", "u")
+	if remote.picker.open || !strings.Contains(remote.notice, "does not support due dates") || len(remoteBackend.applied()) != 0 {
+		t.Fatalf("remote gating failed: open=%t notice=%q", remote.picker.open, remote.notice)
 	}
 }

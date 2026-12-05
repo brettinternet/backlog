@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"strconv"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/engine"
+	"github.com/brettinternet/backlog/internal/query"
 	"github.com/brettinternet/backlog/internal/textutil"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -489,7 +491,7 @@ func (m Model) maxSheet() int { return max(3, (m.height-2)*2/3) }
 type keyHint struct{ key, label string }
 
 // prefixNames title the which-key sheet of a pending key prefix.
-var prefixNames = map[string]string{"f": "Filter", "o": "Sort", "z": "Group", "y": "Copy", "g": "Go", "d": "Delete"}
+var prefixNames = map[string]string{"f": "Filter", "o": "Sort", "z": "Group", "y": "Copy", "g": "Go", "d": "Due / Archive"}
 
 // grid lays hints out column-major in as many columns as fit.
 func (m Model) grid(hints []keyHint, width int) []string {
@@ -641,6 +643,16 @@ func (m Model) pickerSheet() []string {
 	switch {
 	case p.loading:
 		body = append(body, t.muted.render("  Loading…"))
+	case len(p.filtered) == 0 && p.kind == pickerDue && strings.TrimSpace(p.query.text) != "":
+		if resolved, err := query.ParseDate(p.query.text, m.now()); err == nil {
+			if resolved == "" {
+				body = append(body, "  "+t.accent.render("→")+" Clear due date")
+			} else {
+				body = append(body, "  "+t.accent.render("→")+" "+resolved)
+			}
+		} else {
+			body = append(body, "  "+t.red.render("!")+" "+t.muted.render("Invalid date"))
+		}
 	case len(p.filtered) == 0 && p.free && p.query.text != "":
 		body = append(body, "  "+t.accent.render("+")+" "+textutil.Line(p.query.text))
 	case len(p.filtered) == 0:
@@ -676,6 +688,18 @@ func (m Model) pickerSheet() []string {
 	}
 	hint := ""
 	switch {
+	case p.kind == pickerDue:
+		if text := strings.TrimSpace(p.query.text); text != "" {
+			if resolved, err := query.ParseDate(text, m.now()); err == nil {
+				hint = "→ " + cmp.Or(resolved, "clear")
+			} else if p.cursor >= 0 && p.cursor < len(p.filtered) {
+				hint = "→ " + cmp.Or(p.filtered[p.cursor].value, "clear")
+			} else {
+				hint = "invalid date"
+			}
+		} else if p.cursor >= 0 && p.cursor < len(p.filtered) {
+			hint = "→ " + cmp.Or(p.filtered[p.cursor].value, "clear")
+		}
 	case p.kind == pickerBlocker && !p.remove:
 		hint = "d remove"
 	case p.multi:

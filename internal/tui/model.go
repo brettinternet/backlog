@@ -1351,6 +1351,8 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 		m.inputSerial++
 		if s == "d" {
 			m.archivePrompt()
+		} else if s == "u" {
+			return m, m.beginPicker(pickerDue)
 		}
 		return m, nil
 	}

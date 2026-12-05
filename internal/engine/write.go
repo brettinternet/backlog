@@ -10,11 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/format"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/oauth"
 	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/query"
 	"github.com/brettinternet/backlog/internal/source"
 )
 
@@ -279,6 +281,10 @@ func ApplyWrite(ctx context.Context, cfg project.Config, m model.Mutation) (mode
 	if err != nil {
 		return model.Item{}, err
 	}
+	m, err = resolveDueWrite(m, time.Now())
+	if err != nil {
+		return model.Item{}, err
+	}
 	if err := validateWrite(cfg, m.Ref.Source, backend.Info().Capabilities, m); err != nil {
 		return model.Item{}, err
 	}
@@ -290,6 +296,48 @@ func ApplyWrite(ctx context.Context, cfg project.Config, m model.Mutation) (mode
 		return model.Item{}, err
 	}
 	return coordinatedWrite(ctx, cfg, backend, m)
+}
+
+// resolveDueWrite normalizes relative and ISO due dates into canonical
+// YYYY-MM-DD (or "" to clear) before validation and persistence.
+func resolveDueWrite(m model.Mutation, now time.Time) (model.Mutation, error) {
+	switch m.Op {
+	case model.Batch:
+		changes := make([]model.Mutation, len(m.Changes))
+		for i, change := range m.Changes {
+			resolved, err := resolveDueWrite(change, now)
+			if err != nil {
+				return m, err
+			}
+			changes[i] = resolved
+		}
+		m.Changes = changes
+	case model.Create:
+		if m.Item == nil || m.Item.Due == "" {
+			return m, nil
+		}
+		resolved, err := query.ParseDate(m.Item.Due, now)
+		if err != nil {
+			return m, source.Refuse("rejected", err.Error())
+		}
+		item := *m.Item
+		item.Due = resolved
+		m.Item = &item
+	case model.Set:
+		if m.Field != "due" {
+			return m, nil
+		}
+		raw, ok := m.Value.(string)
+		if !ok {
+			return m, source.Refuse("rejected", "due requires a date string")
+		}
+		resolved, err := query.ParseDate(raw, now)
+		if err != nil {
+			return m, source.Refuse("rejected", err.Error())
+		}
+		m.Value = resolved
+	}
+	return m, nil
 }
 
 // writeBackend opens and initializes the configured source sourceID.

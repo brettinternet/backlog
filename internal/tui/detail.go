@@ -998,7 +998,12 @@ func overviewLines(item model.Item, request detailRequest) []string {
 		add("Milestone", textutil.Line(milestoneName(item.Milestone, request.milestones)))
 	}
 	add("Sprint", textutil.Line(cmp.Or(item.Names[item.Sprint], sprintName(item.Sprint, request.sprints), item.Sprint)))
-	add("Due", textutil.Line(item.Due))
+	if dueText, overdue := formatDue(item.Due, item.Category, request.now); dueText != "" {
+		if overdue {
+			dueText = t.red.render(dueText)
+		}
+		add("Due", dueText)
+	}
 	add("Type", textutil.Line(item.Type))
 	if item.Parent != nil {
 		add("Parent", textutil.Line(item.Parent.ID))

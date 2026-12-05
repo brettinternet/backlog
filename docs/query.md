@@ -138,6 +138,12 @@ Relative ages use whole `h`, `d`, or `w` as fixed durations. Without an
 operator, equality applies. Items with no timestamp, or an invalid or unset due
 date, don't match.
 
+When setting dates (`bl new --due`, `bl set due=`, and the TUI `d u` due-date
+picker), the shared date parser accepts `YYYY-MM-DD`, `today`, `tomorrow`,
+weekday names (`mon`..`sun`, `monday`..`sunday`, resolving to the next
+occurrence), forward offsets (`+Nd`, `+Nw`), and empty or `none` to clear,
+always normalizing to canonical `YYYY-MM-DD`.
+
 ## Sort and group
 
 Views take `sort` and `group` parameters; the filter bar also accepts inline
