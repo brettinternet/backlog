@@ -64,6 +64,12 @@ func loadReads(ctx context.Context, cfg project.Config, archived, skipUntrusted,
 	s.stale = map[model.Ref]bool{}
 	s.Query.Me = cfg.Identities()
 	archivedRefs := map[model.Ref]bool{}
+	var eventDeltas map[string]eventDelta
+	var beforeSeqs map[string]int64
+	if cfg.Paths.StateDir != "" && cfg.Paths.CacheDir != "" {
+		eventDeltas = make(map[string]eventDelta, len(cfg.Sources))
+		beforeSeqs = readEventSourceSeqs(ctx, cfg)
+	}
 	for n, c := range cfg.Sources {
 		if skipUntrusted {
 			if err := cfg.RequireTrusted(fmt.Sprintf("sources[%d]", n)); err != nil {
@@ -71,32 +77,41 @@ func loadReads(ctx context.Context, cfg project.Config, archived, skipUntrusted,
 				continue
 			}
 		}
-		backend, err := readSource(cfg, c)
+		backend, err := openRawSource(cfg, c)
 		if err != nil {
 			return s, err
 		}
-		delta, err := loadObservation(ctx, backend, source.Cursor{Sprints: sprints})
-		if err != nil {
-			return s, err
-		}
+		var delta source.Delta
 		if archived {
-			active := delta
-			seen := map[model.Ref]bool{}
-			for _, i := range active.Items {
-				seen[i.Ref] = true
-			}
-			// The second load's search index also covers archived items. Merge
-			// observations so a partial archive scan retains unseen rows as stale.
-			if delta, err = loadObservation(ctx, backend, source.Cursor{IncludeArchive: true, Sprints: sprints}); err != nil {
+			delta, err = loadObservation(ctx, backend, source.Cursor{IncludeArchive: true, Sprints: sprints})
+			if err != nil {
 				return s, err
 			}
 			if delta.Archived == nil {
+				active, err := loadObservation(ctx, backend, source.Cursor{Sprints: sprints})
+				if err != nil {
+					return s, err
+				}
+				seen := map[model.Ref]bool{}
+				for _, i := range active.Items {
+					seen[i.Ref] = true
+				}
 				delta.Archived = map[model.Ref]bool{}
 				for _, i := range delta.Items {
 					delta.Archived[i.Ref] = !seen[i.Ref]
 				}
+				// Merge observations so a partial archive scan retains unseen rows as stale.
+				delta = source.Merge(active, delta)
+				delta.Cursor.IncludeArchive = true
 			}
-			delta = source.Merge(active, delta)
+		} else {
+			delta, err = loadObservation(ctx, backend, source.Cursor{Sprints: sprints})
+			if err != nil {
+				return s, err
+			}
+		}
+		if eventDeltas != nil {
+			eventDeltas[c.ID] = eventDelta{Delta: delta, IncludeArchive: archived, HasSeq: true, BaselineSeq: beforeSeqs[c.ID]}
 		}
 		for _, sprint := range delta.Sprints {
 			sprint.Source = c.ID
@@ -122,6 +137,11 @@ func loadReads(ctx context.Context, cfg project.Config, archived, skipUntrusted,
 			if archived || !delta.Archived[item.Ref] {
 				s.Query.Items = append(s.Query.Items, item)
 			}
+		}
+	}
+	if len(eventDeltas) > 0 {
+		if err := reconcileEventDeltas(ctx, cfg, eventDeltas); err != nil {
+			return s, err
 		}
 	}
 	s.Query.Items = hidePulls(cfg, s.Query.Items)
@@ -179,7 +199,7 @@ func readSource(cfg project.Config, c project.SourceConfig) (source.Source, erro
 	if cfg.Workspace != nil {
 		return openWorkspaceSource(cfg, c.ID)
 	}
-	backend, err := rawSource(cfg, c)
+	backend, err := openRawSource(cfg, c)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +209,7 @@ func readSource(cfg project.Config, c project.SourceConfig) (source.Source, erro
 	return &eventSource{Source: backend, cfg: cfg}, nil
 }
 
+var openRawSource = rawSource
 var providerSecrets = remote.ProcessSecrets
 
 type credentialsKey struct {

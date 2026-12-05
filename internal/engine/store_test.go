@@ -3,8 +3,12 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +25,7 @@ import (
 	"github.com/brettinternet/backlog/internal/source"
 	"github.com/brettinternet/backlog/internal/source/native"
 	"github.com/brettinternet/backlog/internal/source/remote"
+	"github.com/brettinternet/backlog/internal/testkit"
 )
 
 // Negotiated capabilities must replace the initial deny-by-default cache;
@@ -939,5 +944,151 @@ func TestFreshReadsAndManualResync(t *testing.T) {
 	defer backend.mu.Unlock()
 	if backend.received[0].Reconcile || !backend.received[1].Reconcile {
 		t.Fatalf("only a manual refresh requests reconciliation: %+v", backend.received)
+	}
+}
+
+// Catches production wiring (StateDir + CacheDir both set, so readSource wraps
+// sources in eventSource) dropping Sprints/Reconcile or forcing IncludeArchive
+// on a real multi-source Linear + native configuration.
+func TestProductionEventSourceLinearSprintsAndReconcile(t *testing.T) {
+	testkit.Isolate(t)
+	const org, team, user = "10000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000001", "30000000-0000-0000-0000-000000000001"
+	const state, cycle, issue = "40000000-0000-0000-0000-000000000001", "70000000-0000-0000-0000-000000000007", "60000000-0000-0000-0000-000000000001"
+
+	var mu sync.Mutex
+	var cycleQueries, archiveQueries, fullReconcileQueries int
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string
+			Variables map[string]any
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		q := req.Query
+		empty := map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}}
+		var data map[string]any
+		switch {
+		case strings.Contains(q, "viewer{"):
+			data = map[string]any{"viewer": map[string]any{"id": user, "active": true, "organization": map[string]string{"id": org}}, "team": map[string]string{"id": team}}
+		case strings.Contains(q, "issues("):
+			mu.Lock()
+			if _, incremental := req.Variables["since"]; !incremental {
+				fullReconcileQueries++
+			}
+			if strings.Contains(q, "cycles(") {
+				cycleQueries++
+			}
+			if includeArchived, _ := req.Variables["includeArchived"].(bool); includeArchived {
+				archiveQueries++
+			}
+			mu.Unlock()
+			row := map[string]any{
+				"id": issue, "identifier": "ENG-1", "title": "Sprint work",
+				"createdAt": "2026-10-20T00:00:00Z", "updatedAt": "2026-10-22T00:00:00Z",
+				"team":   map[string]string{"id": team},
+				"state":  map[string]string{"id": state, "name": "Todo", "type": "unstarted"},
+				"cycle":  map[string]any{"id": cycle, "number": 7},
+				"labels": empty, "relations": empty, "inverseRelations": empty, "comments": empty,
+			}
+			teamData := map[string]any{
+				"id":     team,
+				"issues": map[string]any{"nodes": []any{row}, "pageInfo": map[string]any{"hasNextPage": false}},
+			}
+			if strings.Contains(q, "cycles(") {
+				teamData["cycles"] = map[string]any{"nodes": []any{map[string]any{"id": cycle, "number": 7, "startsAt": "2026-10-26T00:00:00Z", "endsAt": "2026-11-09T00:00:00Z", "isActive": true}}}
+			}
+			data = map[string]any{"team": teamData}
+		case strings.Contains(q, "i0:issue("):
+			row := map[string]any{
+				"id": issue, "identifier": "ENG-1", "title": "Sprint work",
+				"createdAt": "2026-10-20T00:00:00Z", "updatedAt": "2026-10-22T00:00:00Z",
+				"team":   map[string]string{"id": team},
+				"state":  map[string]string{"id": state, "name": "Todo", "type": "unstarted"},
+				"cycle":  map[string]any{"id": cycle, "number": 7},
+				"labels": empty, "relations": empty, "inverseRelations": empty, "comments": empty,
+			}
+			data = map[string]any{"i0": row}
+		case strings.Contains(q, "states("):
+			data = map[string]any{"team": map[string]any{"id": team, "states": map[string]any{"nodes": []any{map[string]string{"id": state, "name": "Todo", "type": "unstarted"}}, "pageInfo": map[string]any{"hasNextPage": false}}}}
+		default:
+			data = map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer server.Close()
+
+	u, _ := url.Parse(server.URL)
+	original := http.DefaultTransport
+	http.DefaultTransport = readRoundTrip(func(r *http.Request) (*http.Response, error) {
+		copy := r.Clone(r.Context())
+		copy.URL.Host = u.Host
+		return server.Client().Transport.RoundTrip(copy)
+	})
+	t.Cleanup(func() { http.DefaultTransport = original })
+	t.Setenv("BL_STORE_LINEAR_TOKEN", "store-linear-test-credential")
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "backlog"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "backlog", "BL-1.md"), []byte("---\nid: BL-1\ntitle: Local\nstatus: "+state+"\ncreated: 2026-10-20T00:00:00Z\nupdated: 2026-10-20T00:00:00Z\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := project.Config{
+		Paths:     project.Paths{StateDir: filepath.Join(root, "state"), CacheDir: filepath.Join(root, "cache")},
+		Discovery: project.Discovery{ControlRoot: root},
+		Settings: project.Settings{
+			Project: project.ProjectConfig{ID: "test/prod-wiring"},
+			Sources: []project.SourceConfig{
+				{ID: "tasks", Type: "native", Path: "backlog", Prefix: "BL"},
+				{ID: "lin", Type: "linear", Site: org, Team: team, Account: "test"},
+			},
+			Statuses: []project.StatusConfig{{Key: state, Category: "todo"}},
+			Ready:    project.ReadyConfig{Statuses: []string{state}},
+		},
+	}
+	cfg.Accounts = map[string][]project.AccountConfig{"linear": {{Name: "test", User: user, Env: "BL_STORE_LINEAR_TOKEN"}}}
+
+	// 1. Active LoadReads with sprint query reaches Linear with Sprints=true and IncludeArchive=false.
+	snap, err := engine.LoadReads(context.Background(), cfg, false, "sprint:current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Query.Sprints) != 1 || snap.Query.Sprints[0].Key != cycle {
+		t.Fatalf("LoadReads(sprint:current) sprints = %+v, want cycle %s", snap.Query.Sprints, cycle)
+	}
+	mu.Lock()
+	gotCycles, gotArchive, gotReconciles := cycleQueries, archiveQueries, fullReconcileQueries
+	mu.Unlock()
+	if gotCycles != 1 || gotArchive != 0 || gotReconciles != 1 {
+		t.Fatalf("LoadReads Linear queries: reconciles=%d cycles=%d archive=%d, want 1/1/0", gotReconciles, gotCycles, gotArchive)
+	}
+
+	// 2. OpenProjectStore + Refresh forwards Reconcile=true through eventSource without archive loads.
+	store, err := engine.OpenProjectStore(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	awaitSnapshot(t, store, func(s *engine.Snapshot) bool {
+		lin, tasks := s.Source("lin"), s.Source("tasks")
+		return !lin.Initial && !lin.Loading && lin.Coverage != source.Unknown && tasks.Coverage == source.Complete
+	})
+	mu.Lock()
+	beforeRefresh := fullReconcileQueries
+	mu.Unlock()
+	if beforeRefresh != 1 {
+		t.Fatalf("warm OpenProjectStore initial load triggered unexpected full reconcile: %d", beforeRefresh)
+	}
+	store.Refresh()
+	awaitSnapshot(t, store, func(s *engine.Snapshot) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return fullReconcileQueries > beforeRefresh && !s.Source("lin").Loading
+	})
+	mu.Lock()
+	gotArchive = archiveQueries
+	mu.Unlock()
+	if gotArchive != 0 {
+		t.Fatalf("Store active loads forced includeArchived=%d times, want 0", gotArchive)
 	}
 }

@@ -122,58 +122,25 @@ func (s *eventSource) Watch(ctx context.Context, changed func()) error {
 
 var errIncompleteEvents = errors.New("incomplete event snapshot")
 
+type eventDelta struct {
+	Delta          source.Delta
+	IncludeArchive bool
+	HasSeq         bool
+	BaselineSeq    int64
+}
+
 func (s *eventSource) Load(ctx context.Context, c source.Cursor) (source.Delta, error) {
-	var result source.Delta
-	appended, err := eventTransaction(ctx, s.cfg, func(tx *hooks.Transaction, db *sql.DB) error {
-		deltas, err := loadEventSources(ctx, s.cfg, s.Source)
-		if err != nil {
-			return err
-		}
-		revision := eventRevision(s.cfg, deltas)
-		var prior string
-		err = db.QueryRowContext(ctx, `SELECT revision FROM event_metadata`).Scan(&prior)
-		if err != nil && err != sql.ErrNoRows {
-			return err
-		}
-		if revision == "" || revision != prior || err == sql.ErrNoRows {
-			if err = reconcileEvents(ctx, s.cfg, tx, db, eventRecords(s.cfg, deltas), true, "sync"); err != nil {
-				return err
-			}
-			if _, err = db.ExecContext(ctx, `UPDATE event_metadata SET revision=?`, revision); err != nil {
-				return err
-			}
-		}
-		result = deltas[s.Info().ID]
-		if !c.IncludeArchive {
-			hasArchive := false
-			for _, archived := range result.Archived {
-				hasArchive = hasArchive || archived
-			}
-			if hasArchive {
-				items := make([]model.Item, 0, len(result.Items))
-				var shared []*model.Item
-				for n, item := range result.Items {
-					if !result.Archived[item.Ref] {
-						items = append(items, item)
-						if len(result.ImmutableItems) == len(result.Items) {
-							shared = append(shared, result.ImmutableItems[n])
-						}
-					}
-				}
-				result.Items = items
-				result.ImmutableItems = shared
-			}
-		}
-		result.Cursor.IncludeArchive = c.IncludeArchive
-		return nil
-	})
-	if errors.Is(err, errIncompleteEvents) {
-		return s.Source.Load(ctx, c)
+	beforeSeq := readEventSourceSeq(ctx, s.cfg, s.Info().ID)
+	delta, err := s.Source.Load(ctx, c)
+	if err != nil {
+		return delta, err
 	}
-	if err == nil {
-		startHookRunners(s.cfg, appended, eventCWD(ctx, s.cfg))
+	if err := reconcileEventDeltas(ctx, s.cfg, map[string]eventDelta{
+		s.Info().ID: {Delta: delta, IncludeArchive: c.IncludeArchive, HasSeq: true, BaselineSeq: beforeSeq},
+	}); err != nil {
+		return delta, err
 	}
-	return result, err
+	return delta, nil
 }
 func (s *eventSource) Apply(ctx context.Context, m model.Mutation) (model.Item, error) {
 	if event, ok := ctx.Value(eventContextKey{}).(eventContext); ok && event.Depth < 0 {
@@ -184,21 +151,17 @@ func (s *eventSource) Apply(ctx context.Context, m model.Mutation) (model.Item, 
 	if err != nil {
 		return model.Item{}, err
 	}
+	var bootstrap map[string]eventDelta
+	if needsEventBaseline(ctx, s.cfg, s.Info().ID) {
+		if deltas, loadErr := loadEventSources(ctx, s.cfg, s.Source); loadErr == nil {
+			bootstrap = deltas
+		}
+	}
 	var result model.Item
 	appended, err := eventTransaction(ctx, s.cfg, func(log *hooks.Transaction, db *sql.DB) error {
-		var initialized int
-		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM event_metadata`).Scan(&initialized); err != nil {
-			return err
-		}
-		if initialized == 0 {
-			records, _, err := eventSnapshot(ctx, s.cfg)
-			if err != nil && !errors.Is(err, errIncompleteEvents) {
+		if len(bootstrap) > 0 {
+			if err := seedUninitializedSources(ctx, s.cfg, log, db, bootstrap); err != nil {
 				return err
-			}
-			if err == nil {
-				if err = reconcileEvents(ctx, s.cfg, log, db, records, true, "sync"); err != nil {
-					return err
-				}
 			}
 		}
 		prior := eventRecord{Item: new(model.Item)}
@@ -208,7 +171,7 @@ func (s *eventSource) Apply(ctx context.Context, m model.Mutation) (model.Item, 
 			if err != nil {
 				return err
 			}
-			if err = reconcileEvents(ctx, s.cfg, log, db, []eventRecord{prior}, false, "sync"); err != nil {
+			if err = reconcileEvents(ctx, s.cfg, log, db, []eventRecord{prior}, "sync"); err != nil {
 				return err
 			}
 		}
@@ -234,12 +197,17 @@ func (s *eventSource) Apply(ctx context.Context, m model.Mutation) (model.Item, 
 		}
 		if prior.Item.Version == result.Version && prior.Archived == archived {
 			e := makeEvent(ctx, s.cfg, result, "item.updated", origin, []string{result.Version, "noop", rand.Text()})
-			_, err = log.Append(e)
+			if _, err = log.Append(e); err != nil {
+				return err
+			}
+			return bumpEventSourceSeq(ctx, db, s.Info().ID)
+		}
+		if err = reconcileEvents(ctx, s.cfg, log, db, []eventRecord{{Item: &result, Archived: archived}}, origin); err != nil {
 			return err
 		}
-		return reconcileEvents(ctx, s.cfg, log, db, []eventRecord{{Item: &result, Archived: archived}}, false, origin)
+		return bumpEventSourceSeq(ctx, db, s.Info().ID)
 	})
-	if err == nil {
+	if err == nil && len(appended) > 0 {
 		startHookRunners(s.cfg, appended, eventCWD(ctx, s.cfg))
 	}
 	return result, err
@@ -347,26 +315,75 @@ type eventRecord struct {
 }
 
 func refString(r model.Ref) string { return r.Source + ":" + r.ID }
-func eventRevision(cfg project.Config, deltas map[string]source.Delta) string {
-	h := sha256.New()
-	for _, source := range cfg.Sources {
-		revision := deltas[source.ID].Cursor.Value
-		if revision == "" {
-			return ""
-		}
-		fmt.Fprintln(h, source.ID, revision)
-	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+
+func eventDBPath(cfg project.Config) string {
+	// The log is shared by project ID, but the diff baseline belongs to the
+	// control root that built it. A copy of backlog.yaml in another
+	// directory, or a root: checkout worktree, keeps its own baseline, and
+	// its first full snapshot builds it without emitting events.
+	key := sha256.Sum256([]byte(cfg.Project.ID + "\x00" + cfg.Discovery.ControlRoot))
+	return filepath.Join(cfg.Paths.CacheDir, "events", fmt.Sprintf("%x.sqlite", key))
 }
-func eventSnapshot(ctx context.Context, cfg project.Config) ([]eventRecord, map[string]source.Delta, error) {
-	deltas, err := loadEventSources(ctx, cfg, nil)
+
+func readEventSourceSeqs(ctx context.Context, cfg project.Config) map[string]int64 {
+	seqs := map[string]int64{}
+	path := eventDBPath(cfg)
+	if _, err := os.Stat(path); err != nil {
+		return seqs
+	}
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
-		return nil, nil, err
+		return seqs
 	}
-	return eventRecords(cfg, deltas), deltas, nil
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	rows, err := db.QueryContext(ctx, `SELECT source, seq FROM event_sources`)
+	if err != nil {
+		return seqs
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var seq int64
+		if rows.Scan(&id, &seq) == nil {
+			seqs[id] = seq
+		}
+	}
+	return seqs
 }
-func loadEventSources(ctx context.Context, cfg project.Config, reuse source.Source) (map[string]source.Delta, error) {
-	deltas := map[string]source.Delta{}
+
+func readEventSourceSeq(ctx context.Context, cfg project.Config, sourceID string) int64 {
+	return readEventSourceSeqs(ctx, cfg)[sourceID]
+}
+
+func bumpEventSourceSeq(ctx context.Context, db *sql.DB, sourceID string) error {
+	_, err := db.ExecContext(ctx, `UPDATE event_sources SET seq = seq + 1 WHERE source=?`, sourceID)
+	return err
+}
+
+func needsEventBaseline(ctx context.Context, cfg project.Config, sourceID string) bool {
+	path := eventDBPath(cfg)
+	if _, err := os.Stat(path); err != nil {
+		return true
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return true
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM event_sources WHERE source=? AND initialized > 0`, sourceID).Scan(&count); err == nil && count > 0 {
+		return false
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM event_metadata WHERE initialized > 0`).Scan(&count); err == nil && count > 0 {
+		return false
+	}
+	return true
+}
+
+func loadEventSources(ctx context.Context, cfg project.Config, reuse source.Source) (map[string]eventDelta, error) {
+	deltas := map[string]eventDelta{}
 	for n, c := range cfg.Sources {
 		// An inert source cannot establish a complete cross-source event snapshot.
 		// Keep trusted sources browsable without interpreting its absence as deletion.
@@ -379,7 +396,7 @@ func loadEventSources(ctx context.Context, cfg project.Config, reuse source.Sour
 		}
 		if backend == nil {
 			var err error
-			backend, err = rawSource(cfg, c)
+			backend, err = openRawSource(cfg, c)
 			if err != nil {
 				return nil, err
 			}
@@ -391,44 +408,48 @@ func loadEventSources(ctx context.Context, cfg project.Config, reuse source.Sour
 		if delta.Coverage != source.Complete {
 			return nil, errIncompleteEvents
 		}
-		deltas[c.ID] = delta
+		deltas[c.ID] = eventDelta{Delta: delta, IncludeArchive: true}
 	}
 	return deltas, nil
 }
-func eventRecords(cfg project.Config, deltas map[string]source.Delta) []eventRecord {
-	count := 0
-	for _, delta := range deltas {
-		count += len(delta.Items)
-	}
-	records := make([]eventRecord, 0, count)
-	for _, source := range cfg.Sources {
-		delta := deltas[source.ID]
-		for n := range delta.Items {
-			item := &delta.Items[n]
-			records = append(records, eventRecord{Item: item, Archived: delta.Archived[item.Ref]})
+
+func reconcileEventDeltas(ctx context.Context, cfg project.Config, deltas map[string]eventDelta) error {
+	eligible := make(map[string]eventDelta, len(deltas))
+	for id, d := range deltas {
+		if d.Delta.Coverage == source.Complete {
+			eligible[id] = d
 		}
 	}
-	return records
+	if len(eligible) == 0 {
+		return nil
+	}
+	appended, err := eventTransaction(ctx, cfg, func(tx *hooks.Transaction, db *sql.DB) error {
+		return reconcileSourceDeltas(ctx, cfg, tx, db, eligible, "sync", false)
+	})
+	if err == nil && len(appended) > 0 {
+		startHookRunners(cfg, appended, eventCWD(ctx, cfg))
+	}
+	return err
 }
+
+func seedUninitializedSources(ctx context.Context, cfg project.Config, log *hooks.Transaction, db *sql.DB, deltas map[string]eventDelta) error {
+	return reconcileSourceDeltas(ctx, cfg, log, db, deltas, "sync", true)
+}
+
 func eventTransaction(ctx context.Context, cfg project.Config, fn func(*hooks.Transaction, *sql.DB) error) ([]hooks.Event, error) {
 	var appended []hooks.Event
 	err := hooks.New(cfg.Paths.StateDir, cfg.Project.ID).Update(ctx, func(log *hooks.Transaction) error {
-		// The log is shared by project ID, but the diff baseline belongs to the
-		// control root that built it. A copy of backlog.yaml in another
-		// directory, or a root: checkout worktree, keeps its own baseline, and
-		// its first full snapshot builds it without emitting events.
-		key := sha256.Sum256([]byte(cfg.Project.ID + "\x00" + cfg.Discovery.ControlRoot))
-		dir := filepath.Join(cfg.Paths.CacheDir, "events")
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		path := eventDBPath(cfg)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return err
 		}
-		db, err := sql.Open("sqlite", filepath.Join(dir, fmt.Sprintf("%x.sqlite", key)))
+		db, err := sql.Open("sqlite", path)
 		if err != nil {
 			return err
 		}
 		defer db.Close()
 		db.SetMaxOpenConns(1)
-		if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS event_records (ref TEXT PRIMARY KEY, version TEXT NOT NULL, archived INTEGER NOT NULL, item BLOB NOT NULL, graph BLOB NOT NULL); CREATE TABLE IF NOT EXISTS event_metadata (initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS event_edges (item TEXT NOT NULL, owner TEXT NOT NULL, target TEXT NOT NULL); CREATE INDEX IF NOT EXISTS event_edge_target ON event_edges(target); CREATE INDEX IF NOT EXISTS event_edge_owner ON event_edges(owner); CREATE INDEX IF NOT EXISTS event_edge_item ON event_edges(item);`); err != nil {
+		if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS event_records (ref TEXT PRIMARY KEY, version TEXT NOT NULL, archived INTEGER NOT NULL, item BLOB NOT NULL, graph BLOB NOT NULL); CREATE TABLE IF NOT EXISTS event_metadata (initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS event_sources (source TEXT PRIMARY KEY, initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '', include_archive INTEGER NOT NULL DEFAULT 0, archive_initialized INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS event_edges (item TEXT NOT NULL, owner TEXT NOT NULL, target TEXT NOT NULL); CREATE INDEX IF NOT EXISTS event_edge_target ON event_edges(target); CREATE INDEX IF NOT EXISTS event_edge_owner ON event_edges(owner); CREATE INDEX IF NOT EXISTS event_edge_item ON event_edges(item);`); err != nil {
 			return err
 		}
 		if err := fn(log, db); err != nil {
@@ -449,46 +470,208 @@ type eventTransition struct {
 	Deleted       bool
 }
 
-// The baseline is per item: unchanged snapshots read only identities, and a
-// mutation touches one full item. Readiness reads a compact graph, never bodies.
-func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transaction, db *sql.DB, records []eventRecord, full bool, origin string) error {
+type sourceMeta struct {
+	id                 string
+	delta              eventDelta
+	fullDelete         bool
+	initialized        bool
+	archiveInitialized bool
+	priorRevision      string
+	priorArchive       bool
+	seq                int64
+}
+
+func orderedDeltaSources(cfg project.Config, deltas map[string]eventDelta) []string {
+	ids := make([]string, 0, len(deltas))
+	seen := make(map[string]bool, len(deltas))
+	for _, sc := range cfg.Sources {
+		if _, ok := deltas[sc.ID]; ok {
+			ids = append(ids, sc.ID)
+			seen[sc.ID] = true
+		}
+	}
+	var extra []string
+	for id := range deltas {
+		if !seen[id] {
+			extra = append(extra, id)
+		}
+	}
+	sort.Strings(extra)
+	return append(ids, extra...)
+}
+
+func deltaEventRecords(d source.Delta) []eventRecord {
+	records := make([]eventRecord, 0, len(d.Items))
+	for n := range d.Items {
+		item := &d.Items[n]
+		if d.Stale[item.Ref] {
+			continue
+		}
+		records = append(records, eventRecord{Item: item, Archived: d.Archived[item.Ref]})
+	}
+	return records
+}
+
+func reconcileSourceDeltas(ctx context.Context, cfg project.Config, log *hooks.Transaction, db *sql.DB, deltas map[string]eventDelta, origin string, seedOnly bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var initialized int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM event_metadata`).Scan(&initialized); err != nil {
+	var legacyInit, sourceRows int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM event_metadata`).Scan(&legacyInit); err != nil {
 		return err
 	}
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM event_sources`).Scan(&sourceRows); err != nil {
+		return err
+	}
+	if legacyInit > 0 && sourceRows == 0 {
+		for _, sc := range cfg.Sources {
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO event_sources(source, initialized, revision, include_archive, archive_initialized, seq) VALUES(?, 1, '', 0, 1, 1)`, sc.ID); err != nil {
+				return err
+			}
+		}
+	}
+	var uninitialized, initialized []sourceMeta
+	for _, id := range orderedDeltaSources(cfg, deltas) {
+		d := deltas[id]
+		fullDelete := d.Delta.Coverage == source.Complete && d.IncludeArchive && !d.Delta.Incremental && len(d.Delta.Stale) == 0
+		var initInt, archInt, archInitInt int
+		var priorRev string
+		var seq int64
+		err = tx.QueryRowContext(ctx, `SELECT initialized, revision, include_archive, archive_initialized, seq FROM event_sources WHERE source=?`, id).Scan(&initInt, &priorRev, &archInt, &archInitInt, &seq)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if d.HasSeq && seq != d.BaselineSeq {
+			// Another load or mutation committed while this load was in flight;
+			// skip reconciliation so a stale snapshot cannot emit a reversed change.
+			continue
+		}
+		meta := sourceMeta{
+			id:                 id,
+			delta:              d,
+			fullDelete:         fullDelete,
+			initialized:        initInt > 0,
+			archiveInitialized: archInitInt > 0,
+			priorRevision:      priorRev,
+			priorArchive:       archInt != 0,
+			seq:                seq,
+		}
+		if meta.initialized {
+			if seedOnly {
+				continue
+			}
+			if d.Delta.Cursor.Value != "" && meta.priorRevision == d.Delta.Cursor.Value && (!fullDelete || meta.priorArchive) {
+				continue
+			}
+			initialized = append(initialized, meta)
+		} else {
+			uninitialized = append(uninitialized, meta)
+		}
+	}
+	if len(uninitialized) == 0 && len(initialized) == 0 {
+		return tx.Commit()
+	}
+	if len(uninitialized) > 0 {
+		var seedTransitions []eventTransition
+		for _, meta := range uninitialized {
+			ts, err := diffSourceRecords(ctx, tx, meta.id, deltaEventRecords(meta.delta.Delta), meta.fullDelete)
+			if err != nil {
+				return err
+			}
+			seedTransitions = append(seedTransitions, ts...)
+			archInt := 0
+			if meta.fullDelete {
+				archInt = 1
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO event_sources(source, initialized, revision, include_archive, archive_initialized, seq) VALUES(?, 1, ?, ?, ?, ?)`, meta.id, meta.delta.Delta.Cursor.Value, archInt, archInt, meta.seq+1); err != nil {
+				return err
+			}
+		}
+		if err = applyEventTransitions(ctx, cfg, log, tx, seedTransitions, false, origin); err != nil {
+			return err
+		}
+		if legacyInit == 0 {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO event_metadata(initialized) VALUES(1)`); err != nil {
+				return err
+			}
+			legacyInit = 1
+		}
+	}
+	if len(initialized) > 0 {
+		var silentArchiveSeeds, transitions []eventTransition
+		for _, meta := range initialized {
+			ts, err := diffSourceRecords(ctx, tx, meta.id, deltaEventRecords(meta.delta.Delta), meta.fullDelete)
+			if err != nil {
+				return err
+			}
+			if !meta.archiveInitialized && meta.fullDelete {
+				for _, t := range ts {
+					if t.Before.Item.Version == "" && t.After.Archived && !t.Deleted {
+						silentArchiveSeeds = append(silentArchiveSeeds, t)
+					} else {
+						transitions = append(transitions, t)
+					}
+				}
+			} else {
+				transitions = append(transitions, ts...)
+			}
+			archInt := 0
+			if meta.fullDelete || (meta.priorRevision == meta.delta.Delta.Cursor.Value && meta.priorArchive) {
+				archInt = 1
+			}
+			archInitInt := 0
+			if meta.archiveInitialized || meta.fullDelete {
+				archInitInt = 1
+			}
+			nextSeq := meta.seq
+			if len(ts) > 0 {
+				nextSeq++
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO event_sources(source, initialized, revision, include_archive, archive_initialized, seq) VALUES(?, 1, ?, ?, ?, ?)`, meta.id, meta.delta.Delta.Cursor.Value, archInt, archInitInt, nextSeq); err != nil {
+				return err
+			}
+		}
+		if err = applyEventTransitions(ctx, cfg, log, tx, silentArchiveSeeds, false, origin); err != nil {
+			return err
+		}
+		if err = applyEventTransitions(ctx, cfg, log, tx, transitions, true, origin); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func diffSourceRecords(ctx context.Context, tx *sql.Tx, sourceID string, records []eventRecord, fullDelete bool) ([]eventTransition, error) {
 	old := map[string]eventIdentity{}
-	if full {
-		rows, e := tx.QueryContext(ctx, `SELECT ref,version,archived FROM event_records`)
-		if e != nil {
-			return e
+	if fullDelete && sourceID != "" {
+		rows, err := tx.QueryContext(ctx, `SELECT ref,version,archived FROM event_records WHERE ref >= ? AND ref < ?`, sourceID+":", sourceID+";")
+		if err != nil {
+			return nil, err
 		}
 		for rows.Next() {
 			var ref string
 			var v eventIdentity
 			if err = rows.Scan(&ref, &v.Version, &v.Archived); err != nil {
 				rows.Close()
-				return err
+				return nil, err
 			}
 			old[ref] = v
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		for _, r := range records {
 			var v eventIdentity
-			err = tx.QueryRowContext(ctx, `SELECT version,archived FROM event_records WHERE ref=?`, eventKey(r.Item.Ref)).Scan(&v.Version, &v.Archived)
+			err := tx.QueryRowContext(ctx, `SELECT version,archived FROM event_records WHERE ref=?`, eventKey(r.Item.Ref)).Scan(&v.Version, &v.Archived)
 			if err == nil {
 				old[eventKey(r.Item.Ref)] = v
 			} else if err != sql.ErrNoRows {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -505,17 +688,17 @@ func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transac
 		if exists {
 			change.Before = eventRecord{Item: new(model.Item)}
 			var data []byte
-			if err = tx.QueryRowContext(ctx, `SELECT item FROM event_records WHERE ref=?`, ref).Scan(&data); err != nil {
-				return err
+			if err := tx.QueryRowContext(ctx, `SELECT item FROM event_records WHERE ref=?`, ref).Scan(&data); err != nil {
+				return nil, err
 			}
-			if err = json.Unmarshal(data, &change.Before.Item); err != nil {
-				return err
+			if err := json.Unmarshal(data, &change.Before.Item); err != nil {
+				return nil, err
 			}
 			change.Before.Archived = identity.Archived
 		}
 		transitions = append(transitions, change)
 	}
-	if full {
+	if fullDelete {
 		refs := make([]string, 0, len(old))
 		for ref := range old {
 			refs = append(refs, ref)
@@ -524,23 +707,57 @@ func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transac
 		for _, ref := range refs {
 			var data []byte
 			var r eventRecord
-			if err = tx.QueryRowContext(ctx, `SELECT item FROM event_records WHERE ref=?`, ref).Scan(&data); err != nil {
-				return err
+			if err := tx.QueryRowContext(ctx, `SELECT item FROM event_records WHERE ref=?`, ref).Scan(&data); err != nil {
+				return nil, err
 			}
-			if err = json.Unmarshal(data, &r.Item); err != nil {
-				return err
+			if err := json.Unmarshal(data, &r.Item); err != nil {
+				return nil, err
 			}
 			r.Archived = old[ref].Archived
 			transitions = append(transitions, eventTransition{Before: r, After: empty, Deleted: true})
 		}
 	}
-	if len(transitions) == 0 {
-		if initialized == 0 && full {
-			if _, err = tx.ExecContext(ctx, `INSERT INTO event_metadata(initialized) VALUES(1)`); err != nil {
-				return err
+	return transitions, nil
+}
+
+// The baseline is per item: unchanged snapshots read only identities, and a
+// mutation touches one full item. Readiness reads a compact graph, never bodies.
+func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transaction, db *sql.DB, records []eventRecord, origin string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	transitions, err := diffSourceRecords(ctx, tx, "", records, false)
+	if err != nil {
+		return err
+	}
+	if origin == "sync" {
+		var silent, emit []eventTransition
+		for _, t := range transitions {
+			if t.Before.Item.Version == "" && t.After.Archived && !t.Deleted {
+				var archInit int
+				if err := tx.QueryRowContext(ctx, `SELECT archive_initialized FROM event_sources WHERE source=?`, t.After.Item.Ref.Source).Scan(&archInit); err == nil && archInit == 0 {
+					silent = append(silent, t)
+					continue
+				}
 			}
+			emit = append(emit, t)
 		}
-		return tx.Commit()
+		if err = applyEventTransitions(ctx, cfg, log, tx, silent, false, origin); err != nil {
+			return err
+		}
+		transitions = emit
+	}
+	if err = applyEventTransitions(ctx, cfg, log, tx, transitions, true, origin); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func applyEventTransitions(ctx context.Context, cfg project.Config, log *hooks.Transaction, tx *sql.Tx, transitions []eventTransition, emit bool, origin string) error {
+	if len(transitions) == 0 {
+		return nil
 	}
 	var beforeGraph map[model.Ref]graphRecord
 	var affected map[string]bool
@@ -548,7 +765,8 @@ func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transac
 	for _, change := range transitions {
 		needsGraph = needsGraph || change.Deleted || !reflect.DeepEqual(graphOf(change.Before), graphOf(change.After))
 	}
-	if initialized > 0 && needsGraph {
+	var err error
+	if emit && needsGraph {
 		affected, err = affectedEventGraph(ctx, tx, transitions)
 		if err != nil {
 			return err
@@ -558,7 +776,7 @@ func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transac
 			return err
 		}
 	}
-	if initialized > 0 || !full {
+	if emit {
 		for _, change := range transitions {
 			r := change.After
 			kind := "item.updated"
@@ -629,7 +847,7 @@ func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transac
 			return err
 		}
 	}
-	if initialized > 0 && needsGraph {
+	if emit && needsGraph {
 		from := graphReadiness(cfg, beforeGraph)
 		afterGraph, e := loadEventGraph(ctx, tx, affected)
 		if e != nil {
@@ -666,12 +884,7 @@ func reconcileEvents(ctx context.Context, cfg project.Config, log *hooks.Transac
 			}
 		}
 	}
-	if initialized == 0 && full {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO event_metadata(initialized) VALUES(1)`); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return nil
 }
 func transitionVersions(c eventTransition) []string {
 	ref := c.After.Item.Ref

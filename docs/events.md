@@ -81,7 +81,10 @@ and new parents. Only real transitions emit: a dependent still blocked by
 something else emits nothing. Claims never trigger readiness events.
 
 Partial coverage never implies deletion or replaces the baseline. Valid items
-stay readable and writable when another file is malformed.
+stay readable and writable when another file is malformed. Active-only loads do
+not scan the archive, so external archive or deletion detection (and
+distinguishing an external unarchive from a create before the archive has been
+baselined) requires a complete archive-inclusive load.
 
 ## Deduplication
 
