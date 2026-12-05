@@ -18,6 +18,7 @@ func (cfg Config) TrustDigest() (string, error) {
 		Hooks   []HookConfig   `json:"hooks"`
 		Actions []ActionConfig `json:"actions"`
 		Sources []SourceConfig `json:"sources"`
+		Forges  []ForgeConfig  `json:"forges,omitempty"`
 	}{}
 	if cfg.Git.AutoCommit && untrustedLayer(cfg.Provenance["git.autoCommit"].Layer) {
 		subset.Git = &cfg.Git
@@ -35,6 +36,11 @@ func (cfg Config) TrustDigest() (string, error) {
 	for i, source := range cfg.Sources {
 		if untrustedLayer(cfg.Provenance[fmt.Sprintf("sources[%d]", i)].Layer) && source.Type != "native" && source.Type != "backlog-md" {
 			subset.Sources = append(subset.Sources, source)
+		}
+	}
+	for i, forge := range cfg.Changes.Forges {
+		if untrustedLayer(cfg.Provenance[fmt.Sprintf("changes.forges[%d]", i)].Layer) {
+			subset.Forges = append(subset.Forges, forge)
 		}
 	}
 	data, err := json.Marshal(subset)

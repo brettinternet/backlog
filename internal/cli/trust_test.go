@@ -415,3 +415,69 @@ func TestDoctorForges(t *testing.T) {
 		t.Fatalf("untrusted explicit forge: %+v %+v", c, reports)
 	}
 }
+
+// Catches bl trust --show hiding changes.forges before consent or a modified
+// forge retaining an existing trust grant.
+func TestTrustShowAndInvalidationForForges(t *testing.T) {
+	root := writeFixture(t)
+	configPath := filepath.Join(root, "backlog.yaml")
+	base := get(t, configPath)
+	forge := project.ForgeConfig{Type: "github", Host: "github.example.com", Repo: "acme/app", Account: "work"}
+	put(t, configPath, base+"changes: {forges: [{type: github, host: github.example.com, repo: acme/app, account: work}]}\n")
+
+	type trustResult struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Digest  string                `json:"digest"`
+			Granted bool                  `json:"granted"`
+			Entries []project.Privileged  `json:"entries"`
+			Forges  []project.ForgeConfig `json:"forges"`
+		} `json:"data"`
+	}
+	code, out, stderr := run("-C", root, "trust", "--show", "--json")
+	var shown trustResult
+	if err := json.Unmarshal([]byte(out), &shown); err != nil || code != 0 || !shown.OK {
+		t.Fatalf("trust --show --json: %d %s %s %v", code, out, stderr, err)
+	}
+	if shown.Data.Granted || len(shown.Data.Forges) != 1 || shown.Data.Forges[0] != forge {
+		t.Fatalf("trust --show --json forges: %+v", shown.Data)
+	}
+	if len(shown.Data.Entries) != 1 || shown.Data.Entries[0].Key != "changes.forges[0]" || shown.Data.Entries[0].Trusted {
+		t.Fatalf("trust --show --json entries: %+v", shown.Data.Entries)
+	}
+
+	code, human, stderr := run("-C", root, "trust", "--show")
+	if code != 0 || stderr != "" {
+		t.Fatalf("trust --show: %d %s %s", code, human, stderr)
+	}
+	for _, want := range []string{`"forges"`, `"github.example.com"`, `"acme/app"`, `"work"`} {
+		if !strings.Contains(human, want) {
+			t.Fatalf("trust --show missing %s:\n%s", want, human)
+		}
+	}
+
+	code, out, stderr = run("-C", root, "trust", "--json")
+	var granted trustResult
+	if err := json.Unmarshal([]byte(out), &granted); err != nil || code != 0 || !granted.OK || !granted.Data.Granted {
+		t.Fatalf("trust --json: %d %s %s %v", code, out, stderr, err)
+	}
+
+	put(t, configPath, base+"changes: {forges: [{type: github, host: github.example.com, repo: other/app, account: work}]}\n")
+	code, out, stderr = run("-C", root, "config", "show", "--json")
+	var cfg struct{ Data project.Config }
+	if err := json.Unmarshal([]byte(out), &cfg); err != nil || code != 0 {
+		t.Fatalf("config show: %d %s %s %v", code, out, stderr, err)
+	}
+	if len(cfg.Data.Untrusted()) != 1 || cfg.Data.Untrusted()[0] != "changes.forges[0]" {
+		t.Fatalf("modified forge retained trust: %+v", cfg.Data.Privileged)
+	}
+
+	code, out, stderr = run("-C", root, "trust", "--show", "--json")
+	var after trustResult
+	if err := json.Unmarshal([]byte(out), &after); err != nil || code != 0 || !after.OK {
+		t.Fatalf("trust --show after change: %d %s %s %v", code, out, stderr, err)
+	}
+	if after.Data.Digest == shown.Data.Digest || after.Data.Granted || len(after.Data.Forges) != 1 || after.Data.Forges[0].Repo != "other/app" {
+		t.Fatalf("modified forge digest/preview not updated: before=%s after=%+v", shown.Data.Digest, after.Data)
+	}
+}

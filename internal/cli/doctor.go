@@ -65,7 +65,8 @@ func diagnosticCommands(directory *string, out io.Writer) []*urfave.Command {
 				Hooks   []project.HookConfig   `json:"hooks,omitempty"`
 				Actions []project.ActionConfig `json:"actions,omitempty"`
 				Sources []project.SourceConfig `json:"sources,omitempty"`
-			}{cfg.Discovery.ControlRoot, digest, !cmd.Bool("show"), cfg.Privileged, cfg.Hooks, cfg.Actions, cfg.Sources}
+				Forges  []project.ForgeConfig  `json:"forges,omitempty"`
+			}{cfg.Discovery.ControlRoot, digest, !cmd.Bool("show"), cfg.Privileged, cfg.Hooks, cfg.Actions, cfg.Sources, cfg.Changes.Forges}
 			if data.Granted {
 				for i := range data.Entries {
 					data.Entries[i].Trusted = true

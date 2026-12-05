@@ -18,7 +18,7 @@ func TestTrustDigestAndInvalidation(t *testing.T) {
 	root := repo(t)
 	paths := project.Paths{ConfigFile: filepath.Join(t.TempDir(), "user.yaml"), StateDir: t.TempDir()}
 	file := filepath.Join(root, "backlog.yaml")
-	put(t, file, "project: {id: example/app}\nhooks: [{name: notify, on: item.updated, run: [notify]}]\nactions: [{name: work, run: [work]}]\nsources: [{id: remote, type: linear, team: ENG}]\n")
+	put(t, file, "project: {id: example/app}\ngit: {autoCommit: true}\nhooks: [{name: notify, on: item.updated, run: [notify]}]\nactions: [{name: work, run: [work]}]\nsources: [{id: remote, type: linear, team: ENG}]\nchanges: {forges: [{type: github, host: github.example.com, repo: acme/app, account: work}]}\n")
 	resolve := func(t *testing.T) project.Config {
 		t.Helper()
 		cfg, err := project.Resolve(paths, root, nil)
@@ -28,7 +28,8 @@ func TestTrustDigestAndInvalidation(t *testing.T) {
 		return cfg
 	}
 	cfg := resolve(t)
-	if len(cfg.Untrusted()) != 3 || cfg.RequireTrusted("hooks[0]") == nil {
+	wantCount := 5
+	if len(cfg.Untrusted()) != wantCount || cfg.RequireTrusted("hooks[0]") == nil || cfg.RequireTrusted("changes.forges[0]") == nil {
 		t.Fatalf("missing trust boundary: %+v", cfg.Privileged)
 	}
 	digest, err := cfg.TrustDigest()
@@ -41,38 +42,98 @@ func TestTrustDigestAndInvalidation(t *testing.T) {
 	if len(cfg.Untrusted()) != 0 {
 		t.Fatal("grant did not update markers")
 	}
-	put(t, file, "sources: [{team: ENG, type: linear, id: remote}]\nactions: [{run: [work], name: work}]\nhooks: [{run: [notify], on: item.updated, name: notify}]\nproject: {id: example/app}\nlabels: [harmless]\n")
+	put(t, file, "changes: {forges: [{account: work, repo: acme/app, host: github.example.com, type: github}]}\nsources: [{team: ENG, type: linear, id: remote}]\nactions: [{run: [work], name: work}]\nhooks: [{run: [notify], on: item.updated, name: notify}]\ngit: {autoCommit: true}\nproject: {id: example/app}\nlabels: [harmless]\n")
 	cfg = resolve(t)
 	got, err := cfg.TrustDigest()
 	if err != nil || got != digest || len(cfg.Untrusted()) != 0 {
 		t.Fatalf("mapping order or nonprivileged change invalidated grant: %s %v %+v", got, err, cfg.Privileged)
 	}
 	original := cfg.Settings
+	cloneSettings := func() project.Settings {
+		settings := original
+		settings.Hooks = append([]project.HookConfig(nil), original.Hooks...)
+		settings.Actions = append([]project.ActionConfig(nil), original.Actions...)
+		settings.Sources = append([]project.SourceConfig(nil), original.Sources...)
+		settings.Changes.Forges = append([]project.ForgeConfig(nil), original.Changes.Forges...)
+		return settings
+	}
+	assertInvalidates := func(t *testing.T, settings project.Settings, wantUntrusted int) {
+		t.Helper()
+		data, err := yaml.Marshal(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, file, string(data))
+		changed := resolve(t)
+		changedDigest, err := changed.TrustDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changedDigest == digest {
+			t.Fatalf("change did not invalidate TrustDigest: %s", changedDigest)
+		}
+		if len(changed.Untrusted()) != wantUntrusted {
+			t.Fatalf("change retained trust (got %d untrusted, want %d): %+v", len(changed.Untrusted()), wantUntrusted, changed.Privileged)
+		}
+	}
+
+	// Adding or removing a forge must invalidate an existing trust grant.
+	t.Run("Changes.Forges/add", func(t *testing.T) {
+		settings := cloneSettings()
+		settings.Changes.Forges = append(settings.Changes.Forges, project.ForgeConfig{Type: "gitlab", Repo: "group/project"})
+		assertInvalidates(t, settings, wantCount+1)
+	})
+	t.Run("Changes.Forges/remove", func(t *testing.T) {
+		settings := cloneSettings()
+		settings.Changes.Forges = nil
+		assertInvalidates(t, settings, wantCount-1)
+	})
+
+	testedCategories := map[string]bool{}
+	t.Run("Git/AutoCommit", func(t *testing.T) {
+		settings := cloneSettings()
+		settings.Git.AutoCommit = false
+		assertInvalidates(t, settings, wantCount-1)
+		testedCategories["git.autoCommit"] = true
+	})
+
 	// Each field can change execution or what the user approved. Exercise all
 	// current fields so adding a field cannot accidentally leave it unhashed.
-	for _, group := range []string{"Hooks", "Actions", "Sources"} {
-		value := reflect.ValueOf(original).FieldByName(group).Index(0)
+	groups := []struct {
+		category string
+		name     string
+		slice    func(*project.Settings) reflect.Value
+	}{
+		{"hooks", "Hooks", func(s *project.Settings) reflect.Value { return reflect.ValueOf(&s.Hooks).Elem() }},
+		{"actions", "Actions", func(s *project.Settings) reflect.Value { return reflect.ValueOf(&s.Actions).Elem() }},
+		{"sources", "Sources", func(s *project.Settings) reflect.Value { return reflect.ValueOf(&s.Sources).Elem() }},
+		{"changes.forges", "Changes.Forges", func(s *project.Settings) reflect.Value { return reflect.ValueOf(&s.Changes.Forges).Elem() }},
+	}
+	for _, g := range groups {
+		base := cloneSettings()
+		value := g.slice(&base).Index(0)
 		for i := 0; i < value.NumField(); i++ {
-			t.Run(group+"/"+value.Type().Field(i).Name, func(t *testing.T) {
-				settings := original
-				settings.Hooks = append([]project.HookConfig(nil), original.Hooks...)
-				settings.Actions = append([]project.ActionConfig(nil), original.Actions...)
-				settings.Sources = append([]project.SourceConfig(nil), original.Sources...)
-				field := reflect.ValueOf(&settings).Elem().FieldByName(group).Index(0).Field(i)
+			fieldName := value.Type().Field(i).Name
+			t.Run(g.name+"/"+fieldName, func(t *testing.T) {
+				settings := cloneSettings()
+				field := g.slice(&settings).Index(0).Field(i)
 				switch field.Kind() {
 				case reflect.String:
 					field.SetString(field.String() + "changed")
-					if value.Type().Field(i).Name == "Phase" {
+					if fieldName == "Phase" {
 						field.SetString("before")
 					}
-					if group == "Sources" && value.Type().Field(i).Name == "Type" {
+					if g.name == "Sources" && fieldName == "Type" {
 						field.SetString("github")
+					}
+					if g.name == "Changes.Forges" && fieldName == "Type" {
+						field.SetString("gitlab")
 					}
 				case reflect.Bool:
 					field.SetBool(!field.Bool())
 				case reflect.Slice:
 					field.Set(reflect.ValueOf([]string{"different-program", "arg"}))
-					if group == "Sources" && value.Type().Field(i).Name == "Statuses" {
+					if g.name == "Sources" && fieldName == "Statuses" {
 						// Provider sources report their own statuses, so the
 						// field can't change on this one without being refused.
 						data, err := yaml.Marshal(settings)
@@ -92,16 +153,18 @@ func TestTrustDigestAndInvalidation(t *testing.T) {
 				default:
 					t.Fatalf("unhandled field %s", field.Kind())
 				}
-				data, err := yaml.Marshal(settings)
-				if err != nil {
-					t.Fatal(err)
-				}
-				put(t, file, string(data))
-				changed := resolve(t)
-				if len(changed.Untrusted()) != 3 {
-					t.Fatalf("field change retained trust: %+v", changed.Privileged)
-				}
+				assertInvalidates(t, settings, wantCount)
 			})
+		}
+		testedCategories[g.category] = true
+	}
+
+	// Verify every privileged declaration category emitted by privileged()
+	// was tested and invalidates TrustDigest on change.
+	for _, entry := range cfg.Privileged {
+		category := strings.Split(entry.Key, "[")[0]
+		if !testedCategories[category] {
+			t.Fatalf("privileged category %q (%s) is not covered by TestTrustDigestAndInvalidation", category, entry.Key)
 		}
 	}
 }
@@ -113,13 +176,13 @@ func TestLocalConfigTrust(t *testing.T) {
 	root := repo(t)
 	paths := project.Paths{ConfigFile: filepath.Join(t.TempDir(), "user.yaml"), StateDir: t.TempDir()}
 	local := project.LocalFile(root)
-	contents := "project: {id: private}\ngit: {autoCommit: true}\nhooks: [{name: local, on: item.updated, run: [notify]}]\nactions: [{name: local, run: [notify]}]\nsources: [{id: remote, type: github, repo: owner/repo}]\n"
+	contents := "project: {id: private}\ngit: {autoCommit: true}\nhooks: [{name: local, on: item.updated, run: [notify]}]\nactions: [{name: local, run: [notify]}]\nsources: [{id: remote, type: github, repo: owner/repo}]\nchanges: {forges: [{type: github, repo: owner/repo}]}\n"
 	put(t, local, contents)
 	cfg, err := project.Resolve(paths, root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Untrusted()) != 4 || cfg.RequireTrusted("hooks[0]") == nil || cfg.AutoCommitBlocked() == "" {
+	if len(cfg.Untrusted()) != 5 || cfg.RequireTrusted("hooks[0]") == nil || cfg.RequireTrusted("changes.forges[0]") == nil || cfg.AutoCommitBlocked() == "" {
 		t.Fatalf("local file bypassed trust: %+v", cfg.Privileged)
 	}
 	digest, err := cfg.TrustDigest()
@@ -133,14 +196,21 @@ func TestLocalConfigTrust(t *testing.T) {
 	if err != nil || len(cfg.Untrusted()) != 0 {
 		t.Fatalf("local grant not retained: %+v %v", cfg.Privileged, err)
 	}
-	put(t, local, strings.Replace(contents, "run: [notify]", "run: [changed]", 1))
-	cfg, err = project.Resolve(paths, root, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changed, err := cfg.TrustDigest()
-	if err != nil || changed == digest || len(cfg.Untrusted()) != 4 {
-		t.Fatalf("local hook change retained trust: %s %v %+v", changed, err, cfg.Privileged)
+	for _, mutation := range []struct {
+		name, old, new string
+	}{
+		{"hook", "run: [notify]", "run: [changed]"},
+		{"forge", "forges: [{type: github, repo: owner/repo}]", "forges: [{type: github, repo: other/repo}]"},
+	} {
+		put(t, local, strings.Replace(contents, mutation.old, mutation.new, 1))
+		cfg, err = project.Resolve(paths, root, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed, err := cfg.TrustDigest()
+		if err != nil || changed == digest || len(cfg.Untrusted()) != 5 {
+			t.Fatalf("local %s change retained trust: %s %v %+v", mutation.name, changed, err, cfg.Privileged)
+		}
 	}
 }
 
