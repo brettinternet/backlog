@@ -18,14 +18,71 @@ env:
   GOFLAGS: -count=1
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      matrix: ${{ steps.detect.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo 'matrix=["ubuntu-latest","macos-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed=$(git diff --name-only "$base" HEAD)
+          if [ -z "$changed" ]; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Skip CI only when every changed file is backlog task state or CHANGELOG.md.
+          # Keeping this job green preserves scripts/release gate for main pushes.
+          if printf '%s\n' "$changed" | grep -qvE '^(backlog/|CHANGELOG\.md$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Always test all three OSes on main pushes; on PRs, add macOS/Windows
+          # only when platform-sensitive, build, or dependency files change.
+          if [ "${{ github.event_name }}" = "push" ] || printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/ci\.yaml|mise\.toml|go\.(mod|sum)|install\.(sh|ps1)|scripts/release|internal/(filelock|atomicfile|editor|proctree|oauth|worklease)/|.*_(windows|darwin|unix)(_test)?\.go)$'; then
+            echo 'matrix=["ubuntu-latest","macos-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+
   ci:
     name: Go CI (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.matrix) }}
     defaults:
       run:
         shell: bash
@@ -38,14 +95,18 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ runner.os == 'Linux' && 0 || 1 }}
           persist-credentials: false
 
       - name: Install mise
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
-        # Windows needs only Go and Worklease.
+        # Linux installs only CI tools (omitting lefthook/worktrunk).
+        # macOS and Windows need only Go and Worklease.
         with:
-          install_args: ${{ runner.os == 'Windows' && 'go github:brettinternet/worklease' || '' }}
+          install_args: >-
+            ${{ runner.os == 'Linux'
+              && 'go git-cliff betterleaks task powershell staticcheck go:golang.org/x/vuln/cmd/govulncheck github:brettinternet/worklease'
+              || 'go github:brettinternet/worklease' }}
 
       - name: Resolve Go cache settings
         id: go-cache
@@ -54,55 +115,91 @@ jobs:
             echo "build=$(go env GOCACHE)"
             echo "modules=$(go env GOMODCACHE)"
             echo "staticcheck=$(dirname "$(go env GOCACHE)")/staticcheck"
-            echo "key=${RUNNER_OS}-${RUNNER_ARCH}-go-$(go env GOVERSION)-${{ hashFiles('go.sum') }}"
+            echo "goversion=$(go env GOVERSION)"
           } >> "$GITHUB_OUTPUT"
 
-      # An exact restore-key match beats a prefix match, so every restore key
-      # must be a prefix of saved keys only.
-      - name: Restore Go caches
+      # Split module cache (changes only when go.sum changes) from build cache
+      # (changes per commit), with fallback prefixes so dep bumps still hit warm caches.
+      - name: Restore Go module cache
+        id: gomod-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-${{ runner.arch }}-gomod-${{ hashFiles('go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-gomod-
+
+      - name: Restore Go build cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
             ${{ steps.go-cache.outputs.staticcheck }}
-          key: ${{ steps.go-cache.outputs.key }}-${{ github.sha }}
-          restore-keys: ${{ steps.go-cache.outputs.key }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-gobuild-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-gobuild-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('go.sum') }}-
+            ${{ runner.os }}-${{ runner.arch }}-gobuild-${{ steps.go-cache.outputs.goversion }}-
 
       # Linux runs the full gate (task ci). The race run covers the plain test
       # run. macOS and Windows run only the Go tests for their platform code.
-      - name: Security
+      - name: Checks, security, and script tests
         if: runner.os == 'Linux'
-        run: task security
-      - name: Checks
+        run: |
+          set -uo pipefail
+          logdir=$(mktemp -d)
+          task security >"$logdir/security.log" 2>&1 & p_sec=$!
+          task check >"$logdir/check.log" 2>&1 & p_chk=$!
+          task test:scripts >"$logdir/scripts.log" 2>&1 & p_scr=$!
+
+          rc=0
+          for pair in "security|$p_sec|security" "check|$p_chk|check" "test:scripts|$p_scr|scripts"; do
+            IFS='|' read -r name pid logfile <<< "$pair"
+            wait "$pid" || { echo "::error::task $name failed"; rc=1; }
+            echo "::group::task $name"
+            cat "$logdir/$logfile.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
+
+      - name: Race detection and smoke test
         if: runner.os == 'Linux'
-        run: task check
-      - name: Script tests
-        if: runner.os == 'Linux'
-        run: task test:scripts
-      - name: Race detection
-        if: runner.os == 'Linux'
-        run: task race
-      - name: Smoke test
-        if: runner.os == 'Linux'
-        run: task smoke
+        run: |
+          set -uo pipefail
+          logdir=$(mktemp -d)
+          task race >"$logdir/race.log" 2>&1 & p_race=$!
+          task smoke >"$logdir/smoke.log" 2>&1 & p_smoke=$!
+
+          rc=0
+          for pair in "race:$p_race" "smoke:$p_smoke"; do
+            name=${pair%%:*}
+            pid=${pair##*:}
+            wait "$pid" || { echo "::error::task $name failed"; rc=1; }
+            echo "::group::task $name"
+            cat "$logdir/$name.log"
+            echo "::endgroup::"
+          done
+          exit "$rc"
+
       - name: Tests
-        if: runner.os == 'macOS'
-        run: task cli:test
-      - name: Tests
-        if: runner.os == 'Windows'
+        if: runner.os == 'macOS' || runner.os == 'Windows'
         run: go test ./...
+
       - name: Coordination tests
         if: runner.os == 'Windows'
         run: BL_PROVIDER_TESTS=1 go test -run Provider ./internal/cli ./internal/worklease
 
-      # Cache entries are immutable; main saves one per commit and pull requests reuse them.
-      - name: Save Go caches
+      # Cache entries are immutable; main saves them and pull requests reuse them.
+      - name: Save Go module cache
+        if: github.event_name == 'push' && steps.gomod-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-${{ runner.arch }}-gomod-${{ hashFiles('go.sum') }}
+
+      - name: Save Go build cache
         if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
             ${{ steps.go-cache.outputs.staticcheck }}
-          key: ${{ steps.go-cache.outputs.key }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-gobuild-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
