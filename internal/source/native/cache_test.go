@@ -13,8 +13,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/cache"
+	"github.com/brettinternet/backlog/internal/fixtures"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/query"
 	"github.com/brettinternet/backlog/internal/source"
@@ -412,4 +414,295 @@ func TestCacheTextParity(t *testing.T) {
 	if _, err := d.TextSearch(context.Background(), "world"); err == nil {
 		t.Fatal("stale generation accepted")
 	}
+}
+
+// Catches a regression back to full-table DELETE FROM items / full re-encoding
+// when a single native item file is modified, added, or deleted.
+func TestCacheIncrementalBucketRewrite(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for n := 1; n <= 200; n++ {
+		id := fmt.Sprintf("BL-%d", n)
+		write(t, filepath.Join(root, "backlog", id+".md"), fixture(t, id))
+	}
+	archivePath := filepath.Join(root, "backlog", "archive", "BL-999.md")
+	write(t, archivePath, fixture(t, "BL-999"))
+	var reads atomic.Int64
+	s := cachedSource(t, root, func(path string) ([]byte, error) { reads.Add(1); return os.ReadFile(path) })
+	cachedLoad(t, s)
+
+	db, err := sql.Open("sqlite", cachePath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var totalBuckets int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&totalBuckets); err != nil {
+		t.Fatal(err)
+	}
+	if totalBuckets < 10 {
+		t.Fatalf("expected items spread across buckets, got %d", totalBuckets)
+	}
+	if _, err := db.Exec(`CREATE TABLE _audit(op TEXT, bucket INTEGER);
+CREATE TRIGGER _audit_ins AFTER INSERT ON items BEGIN INSERT INTO _audit VALUES('insert', NEW.bucket); END;
+CREATE TRIGGER _audit_upd AFTER UPDATE ON items BEGIN INSERT INTO _audit VALUES('update', NEW.bucket); END;
+CREATE TRIGGER _audit_del AFTER DELETE ON items BEGIN INSERT INTO _audit VALUES('delete', OLD.bucket); END;`); err != nil {
+		t.Fatal(err)
+	}
+	resetAudit := func() {
+		t.Helper()
+		if _, err := db.Exec(`DELETE FROM _audit`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertSingleBucket := func(label string) int {
+		t.Helper()
+		var distinct, ops, bucket int
+		if err := db.QueryRow(`SELECT COUNT(DISTINCT bucket), COUNT(*), COALESCE(MIN(bucket), -1) FROM _audit`).Scan(&distinct, &ops, &bucket); err != nil {
+			t.Fatal(err)
+		}
+		if distinct != 1 || ops > 2 {
+			t.Fatalf("%s: expected 1 bucket touched (<=2 ops), got distinct=%d ops=%d", label, distinct, ops)
+		}
+		return bucket
+	}
+
+	// Modify 1 file.
+	resetAudit()
+	reads.Store(0)
+	target := filepath.Join(root, "backlog", "BL-200.md")
+	write(t, target, bytes.Replace(fixture(t, "BL-200"), []byte("Imported"), []byte("Updated"), 1))
+	got := cachedLoad(t, s)
+	if reads.Load() != 1 {
+		t.Fatalf("modify: reads=%d want 1", reads.Load())
+	}
+	assertSingleBucket("modify")
+	found := false
+	for _, item := range got.Items {
+		if item.Ref.ID == "BL-200" && item.Title == "Updated" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("modified item missing or stale")
+	}
+
+	// Add 1 file.
+	resetAudit()
+	reads.Store(0)
+	added := filepath.Join(root, "backlog", "BL-201.md")
+	write(t, added, fixture(t, "BL-201"))
+	got = cachedLoad(t, s)
+	if reads.Load() != 1 || len(got.Items) != 202 {
+		t.Fatalf("add: reads=%d items=%d", reads.Load(), len(got.Items))
+	}
+	assertSingleBucket("add")
+
+	// Delete 1 file.
+	resetAudit()
+	reads.Store(0)
+	if err := os.Remove(added); err != nil {
+		t.Fatal(err)
+	}
+	got = cachedLoad(t, s)
+	if reads.Load() != 0 || len(got.Items) != 201 {
+		t.Fatalf("delete: reads=%d items=%d", reads.Load(), len(got.Items))
+	}
+	assertSingleBucket("delete")
+
+	// Partial view (IncludeArchive: false) modifying an active item must
+	// preserve archived rows without reparsing them on the next full load.
+	resetAudit()
+	reads.Store(0)
+	write(t, target, bytes.Replace(fixture(t, "BL-200"), []byte("Imported"), []byte("PartialUpdate"), 1))
+	if _, err := s.Load(context.Background(), source.Cursor{IncludeArchive: false}); err != nil {
+		t.Fatal(err)
+	}
+	assertSingleBucket("partial-modify")
+	reads.Store(0)
+	got = cachedLoad(t, s)
+	if reads.Load() != 0 || len(got.Items) != 201 {
+		t.Fatalf("archive lost across partial dirty refresh: reads=%d items=%d", reads.Load(), len(got.Items))
+	}
+
+	// Deleting the only item in a cache removes its bucket row cleanly.
+	soloRoot := t.TempDir()
+	soloPath := filepath.Join(soloRoot, "backlog", "BL-1.md")
+	write(t, soloPath, fixture(t, "BL-1"))
+	solo := cachedSource(t, soloRoot, nil)
+	cachedLoad(t, solo)
+	if err := os.Remove(soloPath); err != nil {
+		t.Fatal(err)
+	}
+	if d := cachedLoad(t, solo); len(d.Items) != 0 {
+		t.Fatalf("expected 0 items after deleting last file, got %d", len(d.Items))
+	}
+	soloDB, err := sql.Open("sqlite", cachePath(soloRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer soloDB.Close()
+	var remaining int
+	if err := soloDB.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 item buckets after deleting last file, got %d", remaining)
+	}
+}
+
+// Catches broken automatic migration from schema v5 caches without manual cleanup.
+func TestCacheSchemaV5Migration(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for n := 1; n <= 5; n++ {
+		id := fmt.Sprintf("BL-%d", n)
+		write(t, filepath.Join(root, "backlog", id+".md"), fixture(t, id))
+	}
+	cp := cachePath(root)
+	if err := os.MkdirAll(filepath.Dir(cp), 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE items(path TEXT PRIMARY KEY, identity TEXT NOT NULL, data BLOB NOT NULL);
+CREATE VIRTUAL TABLE search USING fts5(path UNINDEXED, text, tokenize='trigram case_sensitive 1');
+CREATE TABLE metadata(generation TEXT NOT NULL, build TEXT NOT NULL, revision TEXT NOT NULL);
+INSERT INTO metadata VALUES ('old-gen','old-build','old-rev');
+INSERT INTO items VALUES ('0','',X'deadbeef');
+CREATE TABLE id_directories(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+CREATE TABLE id_items(id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(id,path));
+CREATE TABLE titles(path TEXT PRIMARY KEY, key TEXT NOT NULL);
+CREATE INDEX titles_key ON titles(key);
+PRAGMA user_version=5;`)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int64
+	s := cachedSource(t, root, func(path string) ([]byte, error) { reads.Add(1); return os.ReadFile(path) })
+	// LoadInitial on a v5 cache must not fail on missing preview table.
+	initial, err := s.LoadInitial(context.Background())
+	if err != nil || len(initial.Items) != 5 {
+		t.Fatalf("initial on v5 cache: items=%d err=%v", len(initial.Items), err)
+	}
+	reads.Store(0)
+	got := cachedLoad(t, s)
+	if len(got.Findings) != 0 || len(got.Items) != 5 || reads.Load() != 5 {
+		t.Fatalf("v5 migration load: items=%d reads=%d findings=%+v", len(got.Items), reads.Load(), got.Findings)
+	}
+	db, err = sql.Open("sqlite", cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	err = db.QueryRow(`PRAGMA user_version`).Scan(&version)
+	_ = db.Close()
+	if err != nil || version != 6 {
+		t.Fatalf("expected user_version=6 after migration, got %d err=%v", version, err)
+	}
+	reads.Store(0)
+	warmInitial, err := s.LoadInitial(context.Background())
+	if err != nil || reads.Load() != 0 || len(warmInitial.Items) != 5 {
+		t.Fatalf("warm initial after v5 migration: items=%d reads=%d err=%v", len(warmInitial.Items), reads.Load(), err)
+	}
+}
+
+func BenchmarkCacheSingleFileEdit(b *testing.B) {
+	root := filepath.Join(b.TempDir(), "fixture")
+	if err := fixtures.Generate(root, 10000, 1); err != nil {
+		b.Fatal(err)
+	}
+	s, err := native.New(native.Options{
+		ID:        "tasks",
+		Prefix:    "BL",
+		Path:      filepath.Join(root, "backlog"),
+		CommonDir: filepath.Join(root, ".git"),
+		ProjectID: root,
+		CacheDir:  filepath.Join(root, "cache"),
+		Statuses: map[string]model.StatusCategory{
+			"backlog":     model.Backlog,
+			"todo":        model.Todo,
+			"in-progress": model.Active,
+			"active":      model.Active,
+			"done":        model.Done,
+			"canceled":    model.Canceled,
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	d, err := s.Load(ctx, source.Cursor{IncludeArchive: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if len(d.Findings) != 0 {
+		b.Fatalf("cold load findings (%d): %+v", len(d.Findings), d.Findings[:min(3, len(d.Findings))])
+	}
+	b.Run("unchanged", func(b *testing.B) {
+		samples := make([]time.Duration, 0, b.N)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			start := time.Now()
+			d, err := s.Load(ctx, source.Cursor{IncludeArchive: true})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(d.Findings) != 0 {
+				b.Fatalf("unchanged findings (%d): %+v", len(d.Findings), d.Findings[:min(3, len(d.Findings))])
+			}
+			samples = append(samples, time.Since(start))
+		}
+		b.StopTimer()
+		reportBenchP95(b, samples)
+	})
+	target := filepath.Join(root, "backlog", "BL-5000.md")
+	original, err := os.ReadFile(target)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("single-edit", func(b *testing.B) {
+		samples := make([]time.Duration, 0, b.N)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			b.StopTimer()
+			updated := append(append([]byte(nil), original...), fmt.Sprintf("\n<!-- edit %d -->\n", i)...)
+			if err := os.WriteFile(target, updated, 0644); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			start := time.Now()
+			d, err := s.Load(ctx, source.Cursor{IncludeArchive: true})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(d.Findings) != 0 {
+				b.Fatalf("single-edit findings (%d): %+v", len(d.Findings), d.Findings[:min(3, len(d.Findings))])
+			}
+			samples = append(samples, time.Since(start))
+		}
+		b.StopTimer()
+		reportBenchP95(b, samples)
+	})
+}
+
+func reportBenchP95(b *testing.B, samples []time.Duration) {
+	b.Helper()
+	if len(samples) == 0 {
+		return
+	}
+	sorted := append([]time.Duration(nil), samples...)
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0 && sorted[j] < sorted[j-1]; j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+	idx := (95*len(sorted)+99)/100 - 1
+	idx = max(0, min(idx, len(sorted)-1))
+	b.ReportMetric(float64(sorted[idx])/float64(time.Millisecond), "p95-ms")
 }

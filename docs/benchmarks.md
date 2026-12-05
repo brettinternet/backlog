@@ -252,6 +252,7 @@ How the budgets were reached. Details are in each backlog task.
 | BL-58 | Share immutable items between source and store; dedupe repeated body strings per refresh; 20% GC heap growth | TUI RSS 300 / 1,073 → 133 / 383 MiB |
 | BL-120 | GitHub change window between hourly reconciliations | vhs warm refresh 4.30 → 0.80 s, 6 → 3 requests |
 | BL-105 | Windows support: shared `filelock`, `atomicfile`, and per-platform file identity | No regression: 10k warm `ls` p95 142.2 / 147.5 ms against `main` 141.1 / 144.4 ms, alternating runs on the reference host (2026-10-29, a slower day than BL-48). Windows not yet measured. |
+| BL-212 | Partition cached `items` into 64 hash buckets with dirty-only writes, dedicated 256-item `preview` row, `sql.RawBytes` + value-slice gob decoding, and parallel bucket decode (schema v6) | 10k single-file-edit refresh 448.7 → 67.5 ms (p95 1,650 → 76.17 ms), 345.6 → 158.5 MB/op, 1.31M → 1.03M allocs/op; 10k `BenchmarkEventRead` native-only 111.5 → 80.8 ms (p95 118.7 → 87.33 ms), 227.2 → 205.8 MB/op |
 
 Notes that still matter:
 

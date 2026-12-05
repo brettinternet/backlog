@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -22,7 +24,21 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schema = 5
+const schema = 6
+
+const (
+	bucketCount = 64
+	previewSize = 256
+)
+
+func bucketOf(path string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(path); i++ {
+		h ^= uint32(path[i])
+		h *= 16777619
+	}
+	return int(h & (bucketCount - 1))
+}
 
 // build identifies the executable that wrote cached rows. Parsed items are
 // opaque gob values, so a parser or model change in a new binary must discard
@@ -267,11 +283,12 @@ func (s Store) open(ctx context.Context) (*sql.DB, error) {
 	if err = db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return fail(err)
 	}
-	if version != 0 && version != 2 && version != 3 && version != 4 && version != schema {
+	if version != 0 && version != 2 && version != 3 && version != 4 && version != 5 && version != schema {
 		return fail(fmt.Errorf("cache schema %d, expected %d", version, schema))
 	}
 	if version == 0 {
-		_, err = db.ExecContext(ctx, `CREATE TABLE items(path TEXT PRIMARY KEY, identity TEXT NOT NULL, data BLOB NOT NULL);
+		_, err = db.ExecContext(ctx, `CREATE TABLE items(bucket INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE preview(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);
 CREATE VIRTUAL TABLE search USING fts5(path UNINDEXED, text, tokenize='trigram case_sensitive 1');
 CREATE TABLE metadata(generation TEXT NOT NULL, build TEXT NOT NULL, revision TEXT NOT NULL);
 INSERT INTO metadata VALUES ('','','');
@@ -279,7 +296,7 @@ CREATE TABLE id_directories(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
 CREATE TABLE id_items(id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(id,path));
 CREATE TABLE titles(path TEXT PRIMARY KEY, key TEXT NOT NULL);
 CREATE INDEX titles_key ON titles(key);
-PRAGMA user_version=5;`)
+PRAGMA user_version=6;`)
 		if err != nil {
 			return fail(err)
 		}
@@ -291,12 +308,19 @@ CREATE TABLE IF NOT EXISTS id_items(id TEXT NOT NULL, path TEXT NOT NULL, PRIMAR
 ALTER TABLE metadata ADD COLUMN revision TEXT NOT NULL DEFAULT '';
 `
 		}
-		// Clearing build makes the next refresh reparse every item, which
-		// fills the title index for rows cached before it existed.
-		_, err = db.ExecContext(ctx, migration+`CREATE TABLE IF NOT EXISTS titles(path TEXT PRIMARY KEY, key TEXT NOT NULL);
+		if version < 5 {
+			migration += `CREATE TABLE IF NOT EXISTS titles(path TEXT PRIMARY KEY, key TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS titles_key ON titles(key);
+`
+		}
+		// Recreating items with bucket keys and clearing build makes the next
+		// refresh repopulate bucketed item rows, preview, and title index.
+		_, err = db.ExecContext(ctx, migration+`DROP TABLE IF EXISTS items;
+CREATE TABLE items(bucket INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS preview(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);
+DELETE FROM preview;
 UPDATE metadata SET build='';
-PRAGMA user_version=5;`)
+PRAGMA user_version=6;`)
 		if err != nil {
 			return fail(err)
 		}
@@ -366,10 +390,14 @@ func refresh(ctx context.Context, db *sql.DB, files []string, covered func(strin
 		return Snapshot{}, err
 	}
 	changed := written != build
-	// Decoded batches otherwise allocate identical body text repeatedly. The
+	previewDirty := changed
+	// Decoded buckets otherwise allocate identical body text repeatedly. The
 	// table is refresh-local: items retain strings, never the lookup table.
 	bodies := map[string]string{}
 	shareBody := func(text string) string {
+		if text == "" {
+			return ""
+		}
 		if prior, ok := bodies[text]; ok {
 			return prior
 		}
@@ -382,44 +410,93 @@ func refresh(ctx context.Context, db *sql.DB, files []string, covered func(strin
 		item.Notes = shareBody(item.Notes)
 		item.Summary = shareBody(item.Summary)
 	}
-	var records []*cachedRecord
+	old := make(map[string]*cachedRecord, len(files))
 	if changed {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM items; DELETE FROM search; DELETE FROM titles;`); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM items; DELETE FROM search; DELETE FROM titles; DELETE FROM preview;`); err != nil {
 			return Snapshot{}, err
 		}
 	} else {
-		rows, err := tx.QueryContext(ctx, `SELECT data FROM items ORDER BY path`)
+		rows, err := tx.QueryContext(ctx, `SELECT data FROM items`)
 		if err != nil {
 			return Snapshot{}, err
+		}
+		workers := min(runtime.GOMAXPROCS(0), 8)
+		free := make(chan []byte, workers)
+		for range workers {
+			free <- nil
+		}
+		jobs := make(chan []byte, workers)
+		var (
+			mu       sync.Mutex
+			decoded  [][]cachedRecord
+			parseErr error
+			wg       sync.WaitGroup
+		)
+		for range workers {
+			wg.Go(func() {
+				var reader bytes.Reader
+				for buf := range jobs {
+					var batch []cachedRecord
+					reader.Reset(buf)
+					err := gob.NewDecoder(&reader).Decode(&batch)
+					free <- buf
+					mu.Lock()
+					if err != nil && parseErr == nil {
+						parseErr = err
+					} else if err == nil {
+						decoded = append(decoded, batch)
+					}
+					mu.Unlock()
+				}
+			})
 		}
 		for rows.Next() {
-			var data []byte
-			var batch []*cachedRecord
-			if err = rows.Scan(&data); err == nil {
-				err = gob.NewDecoder(bytes.NewReader(data)).Decode(&batch)
+			if err = ctx.Err(); err != nil {
+				break
 			}
-			if err != nil {
-				_ = rows.Close()
-				return Snapshot{}, err
+			mu.Lock()
+			failed := parseErr != nil
+			mu.Unlock()
+			if failed {
+				break
 			}
-			for _, r := range batch {
-				shareBodies(&r.Item)
+			var raw sql.RawBytes
+			if err = rows.Scan(&raw); err != nil {
+				break
 			}
-			records = append(records, batch...)
+			buf := <-free
+			buf = append(buf[:0], raw...)
+			jobs <- buf
 		}
-		err = rows.Err()
+		close(jobs)
+		wg.Wait()
+		rowsErr := rows.Err()
 		_ = rows.Close()
+		if err == nil {
+			err = parseErr
+		}
+		if err == nil {
+			err = rowsErr
+		}
 		if err != nil {
 			return Snapshot{}, err
 		}
+		for _, batch := range decoded {
+			for i := range batch {
+				shareBodies(&batch[i].Item)
+				old[batch[i].Path] = &batch[i]
+			}
+		}
 	}
-	old := make(map[string]*cachedRecord, len(records))
-	for _, r := range records {
-		old[r.Path] = r
+	var dirty [bucketCount]bool
+	anyDirty := false
+	markDirty := func(path string) {
+		dirty[bucketOf(path)] = true
+		anyDirty = true
 	}
-	records = make([]*cachedRecord, 0, len(old))
+	previewLimit := min(previewSize, len(files))
 	snapshot := Snapshot{Generation: rand.Text(), Revision: revision, Records: make([]Record, 0, len(files))}
-	for _, path := range files {
+	for i, path := range files {
 		if err = ctx.Err(); err != nil {
 			return Snapshot{}, err
 		}
@@ -443,6 +520,12 @@ func refresh(ctx context.Context, db *sql.DB, files []string, covered func(strin
 		}
 		if e != nil {
 			changed = true
+			if exists {
+				markDirty(path)
+			}
+			if i < previewLimit {
+				previewDirty = true
+			}
 			snapshot.Records = append(snapshot.Records, Record{Path: path, Err: e})
 			if _, err = tx.ExecContext(ctx, `DELETE FROM search WHERE path=?`, path); err != nil {
 				return Snapshot{}, err
@@ -453,6 +536,10 @@ func refresh(ctx context.Context, db *sql.DB, files []string, covered func(strin
 			continue
 		}
 		if !exists || r.Identity != identity {
+			markDirty(path)
+			if i < previewLimit {
+				previewDirty = true
+			}
 			// path is UNINDEXED in FTS5. A new record has no search row to remove;
 			// scanning all preceding rows for every insert makes cold loads O(N²).
 			if exists {
@@ -466,21 +553,21 @@ func refresh(ctx context.Context, db *sql.DB, files []string, covered func(strin
 			if _, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO titles(path,key) VALUES(?,?)`, path, model.TitleKey(item.Title)); err != nil {
 				return Snapshot{}, err
 			}
-		}
-		if !exists || r.Identity != identity {
 			shareBodies(&item)
 			r = &cachedRecord{Path: path, Identity: identity, Item: item}
 		}
-		records = append(records, r)
 		snapshot.Records = append(snapshot.Records, Record{Path: path, Item: &r.Item, Identity: r.Identity})
 	}
+	var preserved []*cachedRecord
 	for path, r := range old {
 		// A partial native view must not evict cached archive rows.
 		if !covered(path) {
-			records = append(records, r)
+			preserved = append(preserved, r)
 			continue
 		}
 		changed = true
+		markDirty(path)
+		previewDirty = true
 		if _, err = tx.ExecContext(ctx, `DELETE FROM search WHERE path=?`, path); err != nil {
 			return Snapshot{}, err
 		}
@@ -488,18 +575,61 @@ func refresh(ctx context.Context, db *sql.DB, files []string, covered func(strin
 			return Snapshot{}, err
 		}
 	}
-	if changed {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM items`); err != nil {
-			return Snapshot{}, err
+	var buf bytes.Buffer
+	if anyDirty {
+		dirtyBuckets := make(map[int][]cachedRecord)
+		for _, rec := range snapshot.Records {
+			if rec.Err != nil {
+				continue
+			}
+			b := bucketOf(rec.Path)
+			if dirty[b] {
+				dirtyBuckets[b] = append(dirtyBuckets[b], cachedRecord{Path: rec.Path, Identity: rec.Identity, Item: *rec.Item})
+			}
 		}
-		for start := 0; start < len(records); start += batchSize {
-			var data bytes.Buffer
-			if err = gob.NewEncoder(&data).Encode(records[start:min(start+batchSize, len(records))]); err != nil {
+		for _, r := range preserved {
+			b := bucketOf(r.Path)
+			if dirty[b] {
+				dirtyBuckets[b] = append(dirtyBuckets[b], *r)
+			}
+		}
+		for b, isDirty := range dirty {
+			if !isDirty {
+				continue
+			}
+			bucket := dirtyBuckets[b]
+			if len(bucket) == 0 {
+				if _, err = tx.ExecContext(ctx, `DELETE FROM items WHERE bucket=?`, b); err != nil {
+					return Snapshot{}, err
+				}
+				continue
+			}
+			buf.Reset()
+			if err = gob.NewEncoder(&buf).Encode(bucket); err != nil {
 				return Snapshot{}, err
 			}
-			// Keys identify batches, not files. Build identity invalidates older
-			// encodings before they can reach this decoder.
-			if _, err = tx.ExecContext(ctx, `INSERT INTO items VALUES(?,'',?)`, fmt.Sprint(start), data.Bytes()); err != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO items(bucket,data) VALUES(?,?)`, b, buf.Bytes()); err != nil {
+				return Snapshot{}, err
+			}
+		}
+	}
+	if previewDirty {
+		previewRecords := make([]cachedRecord, 0, previewLimit)
+		for _, rec := range snapshot.Records[:previewLimit] {
+			if rec.Err == nil {
+				previewRecords = append(previewRecords, cachedRecord{Path: rec.Path, Identity: rec.Identity, Item: *rec.Item})
+			}
+		}
+		if len(previewRecords) == 0 {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM preview`); err != nil {
+				return Snapshot{}, err
+			}
+		} else {
+			buf.Reset()
+			if err = gob.NewEncoder(&buf).Encode(previewRecords); err != nil {
+				return Snapshot{}, err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO preview(id,data) VALUES(1,?)`, buf.Bytes()); err != nil {
 				return Snapshot{}, err
 			}
 		}
@@ -561,9 +691,9 @@ func (s Store) IndexTitle(ctx context.Context, path, title string) error {
 	return err
 }
 
-// Initial reads at most two cached batches without refreshing or changing the
-// search generation. Only requested paths with matching current file identities
-// are returned. A missing, obsolete or damaged cache simply yields no preview.
+// Initial reads the cached preview without refreshing or changing the search
+// generation. Only requested paths with matching current file identities are
+// returned. A missing, obsolete or damaged cache simply yields no preview.
 func (s Store) Initial(ctx context.Context, files []string) map[string]model.Item {
 	result := map[string]model.Item{}
 	if _, err := os.Stat(s.Path); err != nil {
@@ -579,6 +709,10 @@ func (s Store) Initial(ctx context.Context, files []string) map[string]model.Ite
 		return result
 	}
 	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schema {
+		return result
+	}
 	var written string
 	if err = tx.QueryRowContext(ctx, "SELECT build FROM metadata").Scan(&written); err != nil || written != build {
 		return result
@@ -587,16 +721,16 @@ func (s Store) Initial(ctx context.Context, files []string) map[string]model.Ite
 	for _, path := range files {
 		wanted[path] = true
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT data FROM items ORDER BY CAST(path AS INTEGER) LIMIT 2")
+	rows, err := tx.QueryContext(ctx, "SELECT data FROM preview WHERE id=1")
 	if err != nil {
 		return result
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var data []byte
-		var batch []*cachedRecord
-		if err = rows.Scan(&data); err == nil {
-			err = gob.NewDecoder(bytes.NewReader(data)).Decode(&batch)
+		var raw sql.RawBytes
+		var batch []cachedRecord
+		if err = rows.Scan(&raw); err == nil {
+			err = gob.NewDecoder(bytes.NewReader(raw)).Decode(&batch)
 		}
 		if err != nil {
 			return nil
