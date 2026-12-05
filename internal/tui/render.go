@@ -108,6 +108,24 @@ func (m Model) now() time.Time {
 	return time.Now()
 }
 
+// formatDue formats a canonical due date and reports whether an open item is
+// overdue. Overdue dates carry a "! " prefix so color is never the only signal.
+func formatDue(due string, category model.StatusCategory, now time.Time) (string, bool) {
+	if due == "" {
+		return "", false
+	}
+	parsed, err := time.ParseInLocation(time.DateOnly, due, now.Location())
+	if err != nil {
+		return textutil.Line(due), false
+	}
+	y, mo, d := now.Date()
+	today := time.Date(y, mo, d, 0, 0, 0, 0, now.Location())
+	if parsed.Before(today) && category != model.Done && category != model.Canceled {
+		return "! " + due, true
+	}
+	return due, false
+}
+
 // age is a compact relative time for scanning, not an exact timestamp.
 func age(t, now time.Time) string {
 	if t.IsZero() {
@@ -136,7 +154,7 @@ func age(t, now time.Time) string {
 type widths struct {
 	id, status, assignee, claim, project, source int
 	changes                                      int
-	blockers, children, criteria                 bool // any row has a value
+	blockers, children, criteria, due            bool // any row has a value
 }
 
 func measure(rows []screenRow, names map[string]string) widths {
@@ -159,6 +177,7 @@ func measure(rows []screenRow, names map[string]string) widths {
 		w.blockers = w.blockers || r.OpenBlockers > 0
 		w.children = w.children || r.ChildrenTotal > 0
 		w.criteria = w.criteria || r.AcceptedTotal > 0
+		w.due = w.due || r.Due != ""
 		w.claim = max(w.claim, textWidth(r.Claim))
 		w.project = max(w.project, textWidth(r.Project))
 		w.source = max(w.source, textWidth(r.Source))
@@ -186,6 +205,7 @@ const (
 	colCriteria
 	colChanges
 	colClaim
+	colDue
 	colAssignee
 	colUpdated
 	colProject
@@ -257,6 +277,8 @@ func (m Model) layout(width int) listLayout {
 				add(spec{kind: colChanges, width: max(6, w.changes), drop: 3, compact: compactChangeWidth, then: 4})
 			case "claim":
 				add(spec{kind: colClaim, width: max(5, w.claim), drop: 5})
+			case "due":
+				add(spec{kind: colDue, width: 12, right: true, drop: 2})
 			case "assignee":
 				add(spec{kind: colAssignee, width: max(8, w.assignee), drop: 2})
 			case "updated":
@@ -289,6 +311,9 @@ func (m Model) layout(width int) listLayout {
 		}
 		if coordination {
 			add(spec{kind: colClaim, width: max(5, w.claim), drop: 5})
+		}
+		if w.due {
+			add(spec{kind: colDue, width: 12, right: true, drop: 2})
 		}
 		if w.assignee > 0 {
 			add(spec{kind: colAssignee, width: max(8, w.assignee), drop: 2})
@@ -354,6 +379,8 @@ func (m Model) layout(width int) listLayout {
 			c.label = "⇡"
 		case colClaim:
 			c.label = "Claim"
+		case colDue:
+			c.label, c.field = "Due", "due"
 		case colAssignee:
 			c.label = "Assignee"
 		case colUpdated:
@@ -517,6 +544,16 @@ func (m Model) rowCell(r screenRow, row engine.Row, c listColumn, selected bool)
 			return strings.Repeat(" ", c.width)
 		}
 		return t.claim(row.Claim).render(cell(row.Claim, c.width))
+	case colDue:
+		text, overdue := formatDue(row.Due, row.Category, m.now())
+		if text == "" {
+			return strings.Repeat(" ", c.width)
+		}
+		style := t.muted
+		if overdue {
+			style = t.red
+		}
+		return style.render(cellRight(text, c.width))
 	case colAssignee:
 		if len(row.Assignees) == 0 {
 			return strings.Repeat(" ", c.width)

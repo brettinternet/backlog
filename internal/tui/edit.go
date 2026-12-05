@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/brettinternet/backlog/internal/engine"
@@ -76,6 +77,7 @@ const (
 	pickerLabels    pickerKind = "label"
 	pickerMilestone pickerKind = "milestone"
 	pickerSprint    pickerKind = "sprint"
+	pickerDue       pickerKind = "due"
 	pickerBlocker   pickerKind = "blocker"
 	pickerParent    pickerKind = "parent"
 	pickerTitle     pickerKind = "title"
@@ -83,7 +85,7 @@ const (
 
 var pickerTitles = map[pickerKind]string{
 	pickerStatus: "Status", pickerPriority: "Priority", pickerAssignees: "Assignees", pickerLabels: "Labels",
-	pickerMilestone: "Milestone", pickerSprint: "Sprint", pickerBlocker: "Add blocker", pickerParent: "Parent", pickerTitle: "Title",
+	pickerMilestone: "Milestone", pickerSprint: "Sprint", pickerDue: "Due date", pickerBlocker: "Add blocker", pickerParent: "Parent", pickerTitle: "Title",
 }
 
 type pickerChoice struct {
@@ -247,7 +249,7 @@ func (m *Model) beginPicker(kind pickerKind) tea.Cmd {
 	switch kind {
 	case pickerAssignees, pickerLabels:
 		p.multi, p.free = true, true
-	case pickerMilestone:
+	case pickerMilestone, pickerDue:
 		p.free = true
 	case pickerTitle:
 		p.inputOnly = true
@@ -273,7 +275,7 @@ func (m *Model) beginPicker(kind pickerKind) tea.Cmd {
 // accepts may need provider I/O (D35).
 func (m Model) loadPickerChoices(generation int, kind pickerKind, item model.Item, remove bool) tea.Cmd {
 	store := m.opts.Store
-	settings := pickerSettings{statuses: slices.Clone(m.opts.Statuses), labels: slices.Clone(m.opts.Labels), milestones: slices.Clone(m.opts.Milestones), me: m.opts.Me[item.Ref.Source], backlogMD: m.isBacklogMD(item.Ref.Source)}
+	settings := pickerSettings{statuses: slices.Clone(m.opts.Statuses), labels: slices.Clone(m.opts.Labels), milestones: slices.Clone(m.opts.Milestones), me: m.opts.Me[item.Ref.Source], backlogMD: m.isBacklogMD(item.Ref.Source), now: m.now()}
 	return func() tea.Msg {
 		if kind == pickerStatus {
 			accepted, err := store.StatusChoices(item)
@@ -293,6 +295,7 @@ type pickerSettings struct {
 	milestones []project.Milestone
 	me         string
 	backlogMD  bool
+	now        time.Time
 }
 
 func (m Model) pickerCapability(ref model.Ref, kind pickerKind) string {
@@ -307,6 +310,11 @@ func (m Model) pickerCapability(ref model.Ref, kind pickerKind) string {
 	case pickerSprint:
 		if !m.opts.Store.SprintSource(ref.Source) {
 			return fmt.Sprintf("source %s has no sprints", ref.Source)
+		}
+		options = []model.Operation{model.Set}
+	case pickerDue:
+		if kind := m.sourceType(ref.Source); kind != "" && kind != "native" && kind != "backlog-md" {
+			return fmt.Sprintf("source %s does not support due dates", ref.Source)
 		}
 		options = []model.Operation{model.Set}
 	case pickerMilestone, pickerParent:
@@ -483,6 +491,22 @@ func buildPickerChoices(snapshot *engine.Snapshot, kind pickerKind, current mode
 			add(sprint.Key, sprint.Name, current.Sprint)
 		}
 		add("", "None", current.Sprint)
+	case pickerDue:
+		presets := []struct{ label, expr string }{
+			{"Today", "today"},
+			{"Tomorrow", "tomorrow"},
+			{"+3d", "+3d"},
+			{"+1w", "+1w"},
+		}
+		for _, preset := range presets {
+			if resolved, err := query.ParseDate(preset.expr, settings.now); err == nil {
+				add(resolved, preset.label, current.Due)
+				if index := choiceIndex(choices, resolved); index >= 0 {
+					choices[index].hint = resolved
+				}
+			}
+		}
+		add("", "Clear", current.Due)
 	case pickerBlocker:
 		if remove {
 			for _, ref := range current.BlockedBy {
@@ -718,6 +742,32 @@ func (m *Model) updatePickerKey(key string) tea.Cmd {
 			m.startEdit(action)
 			return m.editCommand(action, false)
 		}
+		if p.kind == pickerDue {
+			var value string
+			text := strings.TrimSpace(p.query.text)
+			if text != "" {
+				if resolved, err := query.ParseDate(text, m.now()); err == nil {
+					value = resolved
+				} else if p.cursor >= 0 && p.cursor < len(p.filtered) {
+					value = p.filtered[p.cursor].value
+				} else {
+					m.notice = err.Error()
+					return nil
+				}
+			} else if p.cursor >= 0 && p.cursor < len(p.filtered) {
+				value = p.filtered[p.cursor].value
+			} else {
+				return nil
+			}
+			m.picker = pickerState{}
+			action, err := pickerAction(pickerDue, value, false)
+			if err != nil {
+				m.notice = err.Error()
+				return nil
+			}
+			m.startEdit(action)
+			return m.editCommand(action, false)
+		}
 		var choice pickerChoice
 		found := p.cursor >= 0 && p.cursor < len(p.filtered)
 		if found {
@@ -770,6 +820,8 @@ func pickerAction(kind pickerKind, value string, remove bool) (editAction, error
 		return editAction{kind: editSimple, op: model.Set, field: "priority", value: value}, nil
 	case pickerSprint:
 		return editAction{kind: editSimple, op: model.Set, field: "sprint", value: value}, nil
+	case pickerDue:
+		return editAction{kind: editSimple, op: model.Set, field: "due", value: value}, nil
 	case pickerMilestone:
 		if value == "" {
 			return editAction{kind: editSimple, op: model.Unset, field: "milestone"}, nil

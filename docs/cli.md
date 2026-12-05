@@ -254,7 +254,7 @@ the envelope is `ok: false` with the first failure's error and exit code, and
 keeps `data.outcomes`. `--if-version` with several IDs exits 2 before writing.
 Text output prints each written item, then `ID: message` for each failure.
 
-### `bl new TITLE [TOKENS] [--status S] [--body TEXT|-] [--ac TEXT]... [--ref URL]... [--source SOURCE] [--sprint S] [--force]`
+### `bl new TITLE [TOKENS] [--status S] [--body TEXT|-] [--ac TEXT]... [--ref URL]... [--source SOURCE] [--sprint S] [--due DATE] [--force]`
 
 Alias: `bl create`.
 
@@ -289,6 +289,10 @@ bl new 'Fix flaky login test' --ref https://github.com/acme/app/pull/45
   2 and lists the sources that can.
 - `--sprint` takes `current`, `next`, `none`, a sprint name, or a key, resolved
   like `bl set sprint=`. Only Linear sources create with a sprint.
+- `--due` sets the due date using `YYYY-MM-DD`, `today`, `tomorrow`, a weekday
+  name (`mon`..`sun`, `monday`..`sunday`, resolved to the next occurrence),
+  `+Nd`, `+Nw`, or `none` / empty to leave unset. Values normalize to canonical
+  `YYYY-MM-DD`; invalid dates exit 5 with `rejected`.
 - `--if-version` on create always conflicts.
 - A title that matches an open item in the target source, ignoring case and
   surrounding or repeated whitespace, exits 5 with `rejected`, naming the
@@ -314,7 +318,10 @@ Jira single-assignee replacement (including clearing) requires `--yes` (MCP
 `update.confirm: true`), and accepts zero or one accountId. See [Jira setup](jira.md).
 `sprint` takes `current`, `next`, `none`, a sprint name, or a key, resolved
 against the source's catalog; only Linear and Jira sources accept it, and a
-sprint changed since the read fails with `conflict`.
+sprint changed since the read fails with `conflict`. `due` accepts `YYYY-MM-DD`,
+`today`, `tomorrow`, a weekday name (`mon`..`sun`, `monday`..`sunday`), `+Nd`,
+`+Nw`, or empty / `none` to clear, normalizing to canonical `YYYY-MM-DD` and
+exiting 5 with `rejected` on invalid values without mutating the item.
 
 | | |
 | --- | --- |

@@ -628,6 +628,9 @@ func (s *Store) runStep(w *sourceWorker, step *editStep) (model.Item, error) {
 	}
 	m, err := resolveStatusWrite(s.ctx, s.cfg, w.backend, m)
 	if err == nil {
+		m, err = resolveDueWrite(m, time.Now())
+	}
+	if err == nil {
 		err = requireTours(s.ctx, s.cfg, w.backend, m)
 	}
 	if err != nil {

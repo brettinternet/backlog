@@ -60,7 +60,9 @@ adapters replace the badges with `⚠ Untrusted project config · bl trust --sho
 untrusted adapters aren't opened, but native sources stay browsable.
 
 **Rows:** priority, ID, status, title with labels, open blockers, child
-progress, linked change, assignee, and time since update. The Active tab also
+progress, linked change, due date (when any row sets one; overdue open items
+prefix `! ` in red so color is never the only signal), assignee, and time since
+update. The Active tab also
 shows acceptance criteria progress once any row has criteria; other built-in
 tabs don't. The change column
 shows the furthest stage of the item's most advanced change, such as `⇡#45 ✓`
@@ -72,7 +74,7 @@ the list can't see, such as unresolved threads, `✓` ready. A draft, or a
 pull request whose merge state is unknown, shows its checks glyph. Help lists
 these under Change column. As the pane narrows,
 columns drop in this order so the title keeps at least two-fifths of the width:
-updated, assignee, children and criteria, then blockers, claim, and the status name
+updated, due and assignee, children and criteria, then blockers, claim, and the status name
 (the icon stays). The change column shrinks to its stage glyph and verdict, such
 as `⇡ ✓`, when children drop, and drops with blockers.
 Grouping by status shows only the icon. Opaque provider IDs (Linear states and
@@ -166,9 +168,9 @@ undeclared statuses. Keys a status `includes` share its column, and cards keep
 their own status name (design.md D36). The Board tab hides drafts, which are never ready
 (design.md D29); `fb` shows them. Empty columns stay unless the query's status,
 category, or `is:open`/`is:closed` terms exclude that status; other terms filter
-cards, not columns. Other group keys use their group order. A card shows priority, ID, open blockers, child progress, and
+cards, not columns. Other group keys use their group order. A card shows priority, ID, open blockers, due date (with a `! ` prefix when overdue and open), child progress, and
 assignee above its title; as it narrows, assignee drops first, then children,
-then blockers. A column without cards is only as wide as its header; columns
+then due date, then blockers. A column without cards is only as wide as its header; columns
 with cards share the rest, each at least 28 cells, so how many fit depends on
 which are in view. Columns stay in place and order; one changes width only when
 it gains its first card or loses its last. Columns scroll horizontally and keep
@@ -495,6 +497,12 @@ source. Assignee and status pickers and filter completion show
 provider names for opaque IDs and write the ID. Pickers never edit config. Unsupported operations show the
 missing capability in the status bar instead of opening.
 
+`du` opens the due-date picker with quick presets (`Today`, `Tomorrow`, `+3d`,
+`+1w`, `Clear`) and free-form input (`YYYY-MM-DD`, `today`, `tomorrow`,
+`mon`..`sun`, `+Nd`, `+Nw`, `none`) with a live `YYYY-MM-DD` preview before
+saving; it is disabled on sources that do not support due dates (D10) and
+supports undo (`u`).
+
 **Marks:** `space` marks an item (outside the Criteria tab), `V` starts a visual
 range, `ctrl-a` marks the view. Edits from the list apply to the marks, or to
 the selection when nothing is marked. `esc` clears marks or closes detail. `.`
@@ -789,6 +797,7 @@ keys:
 | `labels` | `#` | Labels… |
 | `milestone` | `m` | Milestone… / more |
 | `sprint` | `w` | Sprint… |
+| `due` | `d u` | Due date… |
 | `blocker` | `b` | Blockers… |
 | `parent` | `P` | Parent… |
 | `title` | `t` | Edit title |

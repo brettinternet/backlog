@@ -198,6 +198,7 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		&urfave.StringSliceFlag{Name: "ref", Usage: "Add the reference `URL`, such as a pull request to adopt"},
 		&urfave.StringFlag{Name: "source", Usage: "Create in source `ID` (default: defaults.source, else the only source that can create)"},
 		&urfave.StringFlag{Name: "sprint", Usage: "Add to sprint `VALUE`: current, next, or a name or key (Linear)"},
+		&urfave.StringFlag{Name: "due", Usage: "Set the due date to `DATE`: YYYY-MM-DD, today, tomorrow, mon..sun, +Nd, +Nw, or none"},
 		&urfave.BoolFlag{Name: "force", Usage: "Create even when an open item has the same title"},
 	}, flag()...), Action: func(ctx context.Context, cmd *urfave.Command) error {
 		if !cmd.Args().Present() {
@@ -248,6 +249,7 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		}
 		item.Status = cmd.String("status")
 		item.Sprint = cmd.String("sprint")
+		item.Due = cmd.String("due")
 		for _, s := range cfg.Statuses {
 			if item.Status == "" && s.Category == "todo" {
 				item.Status = s.Key

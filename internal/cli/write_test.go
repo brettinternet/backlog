@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/cli"
 	"github.com/brettinternet/backlog/internal/engine"
@@ -778,5 +779,78 @@ func TestDotNamesBranchItem(t *testing.T) {
 		if code, out, _ := writeRun(linked, "", "done", "."); code != tc.code || !strings.Contains(out, tc.want) {
 			t.Fatalf("%q: %d %s", tc.head, code, out)
 		}
+	}
+}
+
+// Catches bl new --due and bl set due= failing to normalize relative dates,
+// failing to clear on empty/none, or mutating items on invalid dates.
+func TestDueDateCLI(t *testing.T) {
+	root := writeFixture(t)
+	now := time.Now()
+	y, m, d := now.Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	wantTomorrow := today.AddDate(0, 0, 1).Format(time.DateOnly)
+	wantPlus3d := today.AddDate(0, 0, 3).Format(time.DateOnly)
+
+	// bl new --due ISO and relative
+	var created struct{ Data struct{ ID string } }
+	if err := json.Unmarshal([]byte(writeOK(t, root, "", "new", "Due ISO", "--due", "2026-12-20")), &created); err != nil {
+		t.Fatal(err)
+	}
+	if text := get(t, filepath.Join(root, "items", created.Data.ID+".md")); !strings.Contains(text, `due: "2026-12-20"`) {
+		t.Fatalf("new --due ISO missing canonical date:\n%s", text)
+	}
+
+	if err := json.Unmarshal([]byte(writeOK(t, root, "", "new", "Due relative", "--due", "tomorrow")), &created); err != nil {
+		t.Fatal(err)
+	}
+	if text := get(t, filepath.Join(root, "items", created.Data.ID+".md")); !strings.Contains(text, `due: "`+wantTomorrow+`"`) {
+		t.Fatalf("new --due tomorrow missing %s:\n%s", wantTomorrow, text)
+	}
+
+	if err := json.Unmarshal([]byte(writeOK(t, root, "", "new", "Due none", "--due", "none")), &created); err != nil {
+		t.Fatal(err)
+	}
+	if text := get(t, filepath.Join(root, "items", created.Data.ID+".md")); strings.Contains(text, "due:") {
+		t.Fatalf("new --due none wrote due:\n%s", text)
+	}
+
+	// bl new --due invalid must fail without creating a file.
+	entriesBefore, err := os.ReadDir(filepath.Join(root, "items"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out, _ := writeRun(root, "", "new", "Due invalid", "--due", "2026-02-30"); code != 5 || !strings.Contains(out, `"reason":"rejected"`) {
+		t.Fatalf("new --due invalid: code=%d out=%s", code, out)
+	}
+	entriesAfter, err := os.ReadDir(filepath.Join(root, "items"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesAfter) != len(entriesBefore) {
+		t.Fatalf("new --due invalid created an item: %d -> %d", len(entriesBefore), len(entriesAfter))
+	}
+
+	// bl set due= relative, clear on none and empty, and reject invalid without mutating.
+	path := filepath.Join(root, "items/BL-012.md")
+	writeOK(t, root, "", "set", "12", "due=+3d")
+	if text := get(t, path); !strings.Contains(text, `due: "`+wantPlus3d+`"`) {
+		t.Fatalf("set due=+3d missing %s:\n%s", wantPlus3d, text)
+	}
+	beforeInvalid := get(t, path)
+	if code, out, _ := writeRun(root, "", "set", "12", "due=not-a-date"); code != 5 || !strings.Contains(out, `"reason":"rejected"`) {
+		t.Fatalf("set due=invalid: code=%d out=%s", code, out)
+	}
+	if get(t, path) != beforeInvalid {
+		t.Fatal("set due=invalid mutated item")
+	}
+	writeOK(t, root, "", "set", "12", "due=none")
+	if text := get(t, path); strings.Contains(text, "due:") {
+		t.Fatalf("set due=none did not clear:\n%s", text)
+	}
+	writeOK(t, root, "", "set", "12", "due=2026-12-25")
+	writeOK(t, root, "", "set", "12", "due=")
+	if text := get(t, path); strings.Contains(text, "due:") {
+		t.Fatalf("set due= did not clear:\n%s", text)
 	}
 }

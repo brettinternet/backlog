@@ -288,7 +288,7 @@
           },
           "columns": {
             "type": "array",
-            "items": {"enum": ["id", "priority", "status", "blockers", "children", "changes", "claim", "assignee", "updated", "title"]}
+            "items": {"enum": ["id", "priority", "status", "blockers", "children", "changes", "claim", "due", "assignee", "updated", "title"]}
           }
         },
         "required": [
