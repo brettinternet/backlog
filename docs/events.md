@@ -5,6 +5,8 @@ Every project has a durable JSONL event log. `bl events` reads it;
 
 ```sh
 bl events
+bl events --json --since 12h
+bl events --json --since 2026-10-22
 bl events --json --since 01K8JHW1J00000000000000000
 bl events --follow --json 'changed:status'
 bl events --follow 'changed:readiness is:ready'
@@ -122,10 +124,19 @@ Logs live in `~/.local/state/backlog/events/<sha256(project)>/`
 fsync. An unterminated tail from an interrupted append is discarded; a corrupt
 complete line is an error.
 
-Rotated files are kept indefinitely. `--since ID` is exclusive and resumes
-across files without gaps or duplicates. An unknown ID is an error, never a
-silent reset. Deleting the event directory destroys replay and dedupe history;
-consumers must then start without a cursor.
+Rotated files are kept indefinitely. `--since` accepts:
+
+- An event ID cursor (exclusive), resuming across files without gaps or
+  duplicates. An unknown ID is `not-found`, never a silent reset.
+- A positive relative duration (`s`, `m`, `h`, `d`, `w`, e.g. `30m`, `12h`,
+  `7d`, `2w`), returning events with `time >= now - duration`.
+- An RFC3339 timestamp (e.g. `2026-12-05T12:00:00Z`, `2026-12-05T12:00:00-07:00`)
+  or a `YYYY-MM-DD` date (local midnight), returning events with
+  `time >= cutoff`.
+
+Malformed or non-positive durations, timestamps, or dates (such as `0h`, `-1h`,
+or `2026-02-30`) fail with `usage`. Deleting the event directory destroys replay
+and dedupe history; consumers must then start without a cursor.
 
 ## Output and filters
 
@@ -134,8 +145,10 @@ consumers must then start without a cursor.
 | Default | One envelope with `data.events` |
 | `--follow` | One envelope per line with `data.event`: existing matches, then new events |
 
-Use `--since` to skip consumed history. The follower polls the log every 25 ms
-while source watchers reconcile changes. Cancellation exits 0.
+Use `--since` to skip consumed history or start from a relative duration,
+timestamp, or date; with `--follow`, a time or duration cutoff is resolved once
+and subsequent polls advance by the last event ID. The follower polls the log
+every 25 ms while source watchers reconcile changes. Cancellation exits 0.
 
 The MCP `events` tool reads the same events, a page at a time, without follow
 ([mcp.md](mcp.md#results)).

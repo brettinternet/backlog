@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -672,5 +675,89 @@ func TestEventDBCorruptionRecovery(t *testing.T) {
 	}
 	if needsEventBaseline(ctx, cfg, "tasks") {
 		t.Fatal("event baseline was not rebuilt by ApplyWrite after corruption")
+	}
+}
+
+// Catches usage vs not-found refusal regressions and broken cursor handoff
+// when ReadEvents/ReadEventsSince start from a time cutoff or duration.
+func TestReadEventsSince(t *testing.T) {
+	ctx := context.Background()
+	cfg := eventTestConfig(t)
+	log := hooks.New(cfg.Paths.StateDir, cfg.Project.ID)
+	if err := os.MkdirAll(log.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	fixtures := []hooks.Event{
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000001", Type: "item.updated", Time: base.Add(-24 * time.Hour), Ref: "tasks:BL-1", Versions: []string{"1"}},
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000002", Type: "item.updated", Time: base, Ref: "tasks:BL-2", Versions: []string{"2"}},
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000003", Type: "item.created", Time: base.Add(time.Hour), Ref: "tasks:BL-3", Versions: []string{"3"}},
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000004", Type: "item.updated", Time: base.Add(2 * time.Hour), Ref: "tasks:BL-4", Versions: []string{"4"}},
+	}
+	var buf bytes.Buffer
+	for _, e := range fixtures {
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(log.Dir, "current.jsonl"), buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	all := func(hooks.Event) bool { return true }
+
+	for _, invalid := range []string{"0h", "-1h", "2026-02-30"} {
+		_, err := ReadEvents(ctx, cfg, invalid, all, 0)
+		var refusal *source.Error
+		if !errors.As(err, &refusal) || refusal.Reason != "usage" {
+			t.Fatalf("ReadEvents(%q) err = %v, want usage refusal", invalid, err)
+		}
+	}
+	{
+		_, err := ReadEvents(ctx, cfg, "01ZZZZZZZZZZZZZZZZZZZZZZZZ", all, 0)
+		var refusal *source.Error
+		if !errors.As(err, &refusal) || refusal.Reason != "not-found" {
+			t.Fatalf("ReadEvents(unknown) err = %v, want not-found refusal", err)
+		}
+	}
+
+	// Paging from a time cutoff hands off an event-ID cursor for subsequent reads.
+	page1, err := ReadEventsSince(ctx, cfg, hooks.Since{Time: base}, base.Add(3*time.Hour), func(e hooks.Event) bool {
+		return e.Type == "item.updated"
+	}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Events) != 1 || page1.Events[0].ID != fixtures[1].ID || page1.Cursor != fixtures[2].ID || !page1.More {
+		t.Fatalf("page1 = %+v, want [2] cursor=3 more=true", page1)
+	}
+	page2, err := ReadEvents(ctx, cfg, page1.Cursor, func(e hooks.Event) bool {
+		return e.Type == "item.updated"
+	}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Events) != 1 || page2.Events[0].ID != fixtures[3].ID || page2.Cursor != fixtures[3].ID || page2.More {
+		t.Fatalf("page2 = %+v, want [4] cursor=4 more=false", page2)
+	}
+
+	// Non-future cutoff after all logged events returns the latest event ID as cursor.
+	emptyPast, err := ReadEventsSince(ctx, cfg, hooks.Since{Time: base.Add(3 * time.Hour)}, base.Add(4*time.Hour), all, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyPast.Events) != 0 || emptyPast.Cursor != fixtures[3].ID || emptyPast.More {
+		t.Fatalf("emptyPast = %+v, want [] cursor=4", emptyPast)
+	}
+
+	// Future cutoff with no matching events must NOT advance cursor to an older event.
+	emptyFuture, err := ReadEventsSince(ctx, cfg, hooks.Since{Time: base.Add(10 * time.Hour)}, base.Add(4*time.Hour), all, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyFuture.Events) != 0 || emptyFuture.Cursor != "" {
+		t.Fatalf("emptyFuture = %+v, want [] cursor=\"\"", emptyFuture)
 	}
 }

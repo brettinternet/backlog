@@ -1486,20 +1486,35 @@ func decodeEventStringMap(v any) map[string]string {
 	}
 }
 
-// EventPage is one bounded read of the event log. Cursor is the ID to pass as
-// the next since: the last returned event when More, otherwise the last
-// logged event, or since itself when nothing is newer.
+// EventPage is one bounded read of the event log. Cursor is the event ID to
+// pass as the next since: the last returned event when More, otherwise the last
+// scanned event (or the latest logged event for a non-future time cutoff with
+// no newer events), or since itself when nothing is newer.
 type EventPage struct {
 	Events []hooks.Event
 	Cursor string
 	More   bool
 }
 
-// ReadEvents returns events after since that match, at most limit (0: all).
-// An unknown since is a not-found refusal.
+// ReadEvents returns events after since (event ID cursor, positive duration,
+// RFC3339 timestamp, or YYYY-MM-DD date) that match, at most limit (0: all).
+// Malformed or non-positive durations/timestamps/dates are usage refusals; an
+// unknown cursor ID is a not-found refusal.
 func ReadEvents(ctx context.Context, cfg project.Config, since string, match func(hooks.Event) bool, limit int) (EventPage, error) {
-	page := EventPage{Events: []hooks.Event{}, Cursor: since}
-	err := hooks.New(cfg.Paths.StateDir, cfg.Project.ID).Visit(ctx, since, func(e hooks.Event) bool {
+	now := time.Now()
+	parsed, err := hooks.ParseSince(since, now)
+	if err != nil {
+		return EventPage{}, source.Refuse("usage", err.Error())
+	}
+	return ReadEventsSince(ctx, cfg, parsed, now, match, limit)
+}
+
+// ReadEventsSince reads matching events starting from a pre-parsed hooks.Since
+// at reference time now. Callers such as --follow parse once and keep the fixed
+// cutoff until an event ID cursor is returned.
+func ReadEventsSince(ctx context.Context, cfg project.Config, since hooks.Since, now time.Time, match func(hooks.Event) bool, limit int) (EventPage, error) {
+	page := EventPage{Events: []hooks.Event{}, Cursor: since.Cursor}
+	lastID, err := hooks.New(cfg.Paths.StateDir, cfg.Project.ID).VisitSince(ctx, since, func(e hooks.Event) bool {
 		if match != nil && !match(e) {
 			page.Cursor = e.ID
 			return true
@@ -1517,6 +1532,9 @@ func ReadEvents(ctx context.Context, cfg project.Config, since string, match fun
 	}
 	if err != nil {
 		return EventPage{}, source.Refuse("unavailable", err.Error())
+	}
+	if since.IsTime() && page.Cursor == "" && lastID != "" && !since.Time.After(now) {
+		page.Cursor = lastID
 	}
 	return page, nil
 }

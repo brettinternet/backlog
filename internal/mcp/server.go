@@ -56,7 +56,7 @@ func New(cfg project.Config, version ...string) *Server {
 	mcp.AddTool(s.server, &mcp.Tool{Name: "update", Description: "Update fields on one backlog item."}, s.update)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "append", Description: "Append a note or comment to one backlog item."}, s.append)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "criteria", Description: "Change acceptance criteria or definition-of-done items on one backlog item."}, s.criteria)
-	mcp.AddTool(s.server, &mcp.Tool{Name: "events", Description: "Read project events after a cursor, filtered by an optional event query. Poll with since set to the returned cursor."}, s.events)
+	mcp.AddTool(s.server, &mcp.Tool{Name: "events", Description: "Read project events after a cursor or since a duration, timestamp, or date, filtered by an optional event query. Poll with since set to the returned cursor."}, s.events)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "action", Description: "Run a configured action on one item. Set confirm to acknowledge confirmation."}, s.action)
 	s.server.AddResource(&mcp.Resource{URI: InstructionsURI, Name: "bl instructions", Description: "Version-matched bl agent instructions", MIMEType: "text/markdown"}, s.instructions)
 	return s
@@ -121,7 +121,7 @@ type QueryArgs struct {
 	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of items to return (0 or omitted: all)."`
 }
 type EventsArgs struct {
-	Since string `json:"since,omitempty" jsonschema:"Exclusive event ID; pass the previous cursor to continue."`
+	Since string `json:"since,omitempty" jsonschema:"Exclusive event ID cursor, positive duration (e.g. 30m, 12h, 7d, 2w), RFC3339 timestamp, or YYYY-MM-DD date; pass the previous cursor to continue."`
 	Query string `json:"query,omitempty" jsonschema:"bl events query; event terms changed:, hook:, action:, and outcome: are enabled."`
 	Limit int    `json:"limit,omitempty" jsonschema:"Maximum events to return (0 or omitted: 100)."`
 }
@@ -345,10 +345,14 @@ func (s *Server) events(ctx context.Context, _ *mcp.CallToolRequest, args Events
 	if err != nil {
 		return failed[any]("usage", err.Error())
 	}
+	since, err := hooks.ParseSince(args.Since, time.Now())
+	if err != nil {
+		return failed[any]("usage", err.Error())
+	}
 	if _, err = engine.LoadReads(ctx, s.cfg, false); err != nil {
 		return failed[any](reason(err), err.Error())
 	}
-	page, err := engine.ReadEvents(ctx, s.cfg, args.Since, engine.EventMatcher(s.cfg, q), args.Limit)
+	page, err := engine.ReadEventsSince(ctx, s.cfg, since, time.Now(), engine.EventMatcher(s.cfg, q), args.Limit)
 	if err != nil {
 		return failed[any](reason(err), engine.ErrorMessage(err))
 	}

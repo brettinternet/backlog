@@ -723,11 +723,15 @@ Commits come from `git log --follow` with external diff, textconv, and
 fsmonitor off, in the minimal hook environment, cached by item version and HEAD
 (at most the newest 1,000, reported as `partial`).
 
-### `bl events [--follow|-f] [--since ID] [QUERY]`
+### `bl events [--follow|-f] [--since CURSOR|DURATION|TIME] [QUERY]`
 
 Reads the project event log. JSON returns `data.events`; `--follow` prints one
-envelope per line with `data.event`. `--since` is exclusive; an unknown ID is
-`not-found`. See [Events](events.md).
+envelope per line with `data.event`. `--since` accepts an exclusive event ID
+cursor (an unknown ID is `not-found`), a positive relative duration (`s`, `m`,
+`h`, `d`, `w`, such as `30m`, `12h`, `7d`, `2w`), an RFC3339 timestamp, or a
+`YYYY-MM-DD` local calendar date (inclusive: events with `time >= cutoff`).
+Malformed or non-positive durations, timestamps, or dates fail with `usage`.
+See [Events](events.md).
 
 ## Project commands
 

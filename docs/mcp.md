@@ -103,8 +103,12 @@ and write tools return `item`, each an item summary:
 ```
 
 `events` returns `events` like `bl events --json`, plus `cursor` and `more`.
-Pass `cursor` back as `since` to continue: `more` means another page is ready,
-otherwise poll later. An unknown `since` returns `not-found`.
+`since` accepts an exclusive event ID cursor, a positive relative duration (`s`,
+`m`, `h`, `d`, `w`, e.g. `30m`, `12h`, `7d`, `2w`), an RFC3339 timestamp, or a
+`YYYY-MM-DD` local date (returning events with `time >= cutoff`). Pass the
+returned event-ID `cursor` back as `since` to continue: `more` means another
+page is ready, otherwise poll later. Malformed or non-positive durations,
+timestamps, or dates return `usage`; an unknown cursor ID returns `not-found`.
 
 `history` returns `entries`, `providers`, `cursor`, and `more`, like `bl
 history --json`; read it to pick up earlier sessions' handoffs before starting.

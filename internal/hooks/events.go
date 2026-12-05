@@ -15,7 +15,9 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -416,32 +418,138 @@ func (l Log) ItemEvents(ctx context.Context, ref string) ([]Event, error) {
 // ErrUnknownCursor reports a since ID the log does not hold.
 var ErrUnknownCursor = errors.New("unknown event cursor")
 
+// ErrInvalidSince reports a malformed or non-positive since duration,
+// timestamp, or date.
+var ErrInvalidSince = errors.New("invalid since")
+
+// Since selects the starting point for reading the event log: an exclusive
+// event ID cursor, an inclusive timestamp cutoff, or the start of the log when
+// zero.
+type Since struct {
+	Cursor string
+	Time   time.Time
+}
+
+func (s Since) IsTime() bool { return !s.Time.IsZero() }
+
+var (
+	sinceDurationRe = regexp.MustCompile(`^[+-]?\d+(?:\.\d+)?[smhdwSMHDW]$`)
+	sinceDateRe     = regexp.MustCompile(`^\d{4}-\d{1,2}-\d{1,2}$`)
+	sinceDateTimeRe = regexp.MustCompile(`^\d{4}-\d{1,2}-\d{1,2}[Tt ]`)
+)
+
+// ParseSince parses a since value as a positive relative duration (s, m, h, d,
+// w), an RFC3339 timestamp, a YYYY-MM-DD local calendar date, or an event ID
+// cursor. Malformed or non-positive durations, timestamps, and dates return
+// ErrInvalidSince.
+func ParseSince(raw string, now time.Time) (Since, error) {
+	if raw == "" {
+		return Since{}, nil
+	}
+	if sinceDurationRe.MatchString(raw) {
+		unit := raw[len(raw)-1]
+		num := raw[:len(raw)-1]
+		var scale time.Duration
+		switch unit {
+		case 's', 'S':
+			scale = time.Second
+		case 'm', 'M':
+			scale = time.Minute
+		case 'h', 'H':
+			scale = time.Hour
+		case 'd', 'D':
+			scale = 24 * time.Hour
+		case 'w', 'W':
+			scale = 7 * 24 * time.Hour
+		}
+		if strings.HasPrefix(num, "+") || strings.HasPrefix(num, "-") || strings.Contains(num, ".") {
+			return Since{}, fmt.Errorf("%w duration %q: must be a positive integer duration (s, m, h, d, w)", ErrInvalidSince, raw)
+		}
+		n, err := strconv.ParseUint(num, 10, 64)
+		if err != nil || n == 0 || n > uint64((1<<63-1)/scale) {
+			return Since{}, fmt.Errorf("%w duration %q: must be a positive integer duration (s, m, h, d, w)", ErrInvalidSince, raw)
+		}
+		return Since{Time: now.Add(-time.Duration(n) * scale)}, nil
+	}
+	if sinceDateRe.MatchString(raw) {
+		d, err := time.ParseInLocation(time.DateOnly, raw, now.Location())
+		if err != nil {
+			return Since{}, fmt.Errorf("%w date %q: expected YYYY-MM-DD", ErrInvalidSince, raw)
+		}
+		return Since{Time: d}, nil
+	}
+	if sinceDateTimeRe.MatchString(raw) {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return Since{}, fmt.Errorf("%w timestamp %q: expected RFC3339", ErrInvalidSince, raw)
+		}
+		return Since{Time: t}, nil
+	}
+	return Since{Cursor: raw}, nil
+}
+
 // Visit streams events after since in log order, stopping early when fn
 // returns false. An unknown since returns ErrUnknownCursor.
 func (l Log) Visit(ctx context.Context, since string, fn func(Event) bool) error {
-	return l.Update(ctx, func(tx *Transaction) error {
+	_, err := l.VisitSince(ctx, Since{Cursor: since}, fn)
+	return err
+}
+
+// VisitSince streams events in log order starting from since, stopping early
+// when fn returns false. For a cursor, it streams events strictly after that ID
+// (returning ErrUnknownCursor if absent). For a time cutoff, it streams events
+// with time >= since.Time and returns the latest event ID scanned.
+func (l Log) VisitSince(ctx context.Context, since Since, fn func(Event) bool) (string, error) {
+	var lastID string
+	err := l.Update(ctx, func(tx *Transaction) error {
 		if err := tx.ensureIndex(); err != nil {
 			return err
 		}
-		if since != "" {
+		if since.IsTime() {
+			rows, err := tx.db.QueryContext(ctx, `SELECT id, data FROM events ORDER BY id`)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				var data []byte
+				if err = rows.Scan(&id, &data); err != nil {
+					return err
+				}
+				lastID = id
+				var e Event
+				if err = json.Unmarshal(data, &e); err != nil {
+					return err
+				}
+				if !e.Time.Before(since.Time) && !fn(e) {
+					return nil
+				}
+			}
+			return rows.Err()
+		}
+		if since.Cursor != "" {
 			var exists int
-			if err := tx.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE id=?`, since).Scan(&exists); err != nil {
+			if err := tx.db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE id=?`, since.Cursor).Scan(&exists); err != nil {
 				return err
 			}
 			if exists == 0 {
-				return fmt.Errorf("%w %q", ErrUnknownCursor, since)
+				return fmt.Errorf("%w %q", ErrUnknownCursor, since.Cursor)
 			}
+			lastID = since.Cursor
 		}
-		rows, err := tx.db.QueryContext(ctx, `SELECT data FROM events WHERE id>? ORDER BY id`, since)
+		rows, err := tx.db.QueryContext(ctx, `SELECT id, data FROM events WHERE id>? ORDER BY id`, since.Cursor)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
+			var id string
 			var data []byte
-			if err = rows.Scan(&data); err != nil {
+			if err = rows.Scan(&id, &data); err != nil {
 				return err
 			}
+			lastID = id
 			var e Event
 			if err = json.Unmarshal(data, &e); err != nil {
 				return err
@@ -452,6 +560,7 @@ func (l Log) Visit(ctx context.Context, since string, fn func(Event) bool) error
 		}
 		return rows.Err()
 	})
+	return lastID, err
 }
 
 func (l Log) Read(ctx context.Context, since string) ([]Event, error) {
@@ -461,6 +570,19 @@ func (l Log) Read(ctx context.Context, since string) ([]Event, error) {
 		return true
 	})
 	return result, err
+}
+
+// ReadSince reads events in log order starting from since. For a cursor, it
+// returns events strictly after that ID (and ErrUnknownCursor if absent). For a
+// time cutoff, it returns events with time >= since.Time along with the latest
+// event ID in the log (empty if the log is empty).
+func (l Log) ReadSince(ctx context.Context, since Since) ([]Event, string, error) {
+	var result []Event
+	lastID, err := l.VisitSince(ctx, since, func(e Event) bool {
+		result = append(result, e)
+		return true
+	})
+	return result, lastID, err
 }
 
 // An interrupted append is not an event. Discard only the unterminated tail;

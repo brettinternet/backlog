@@ -264,6 +264,44 @@ func TestEventsMatchCLI(t *testing.T) {
 	if code, out := run("events", "--since", unknown); code != 3 || !strings.Contains(out, `"reason":"not-found"`) {
 		t.Fatalf("CLI unknown since: %d %s", code, out)
 	}
+	for _, invalid := range []string{"0h", "-1h", "2026-02-30"} {
+		if _, failure := call(map[string]any{"since": invalid}); failure["reason"] != "usage" {
+			t.Fatalf("MCP invalid since %q: %v", invalid, failure)
+		}
+		if code, out := run("events", "--since", invalid); code != 2 || !strings.Contains(out, `"reason":"usage"`) {
+			t.Fatalf("CLI invalid since %q: %d %s", invalid, code, out)
+		}
+	}
+	// Duration, RFC3339, and YYYY-MM-DD since match CLI and hand off a pollable event-ID cursor.
+	allPage, failure := call(map[string]any{"since": "12h"})
+	if failure != nil || len(allPage.Events) < 3 || len(allPage.Cursor) != 26 {
+		t.Fatalf("MCP since 12h: page=%+v failure=%v", allPage, failure)
+	}
+	cutoffTS := allPage.Events[len(allPage.Events)-2].Time.Format(time.RFC3339Nano)
+	for _, sinceVal := range []string{"12h", cutoffTS, time.Now().Format(time.DateOnly)} {
+		page, failure := call(map[string]any{"since": sinceVal})
+		if failure != nil {
+			t.Fatalf("MCP since %q: %v", sinceVal, failure)
+		}
+		gotJSON, _ := json.Marshal(page.Events)
+		wantJSON := cliEvents("--since", sinceVal)
+		var a, b any
+		_ = json.Unmarshal(gotJSON, &a)
+		_ = json.Unmarshal(wantJSON, &b)
+		if !reflect.DeepEqual(a, b) {
+			t.Fatalf("since %q differs\nMCP %s\nCLI %s", sinceVal, gotJSON, wantJSON)
+		}
+		if page.Cursor != allPage.Cursor {
+			t.Fatalf("since %q cursor = %q, want %q", sinceVal, page.Cursor, allPage.Cursor)
+		}
+	}
+	if code, out := run("note", "2", "After cursor handoff"); code != 0 {
+		t.Fatalf("note 2: %d %s", code, out)
+	}
+	polled, failure := call(map[string]any{"since": allPage.Cursor})
+	if failure != nil || len(polled.Events) != 1 || polled.Events[0].Ref != "tasks:BL-2" || polled.Cursor == allPage.Cursor {
+		t.Fatalf("poll after time-since cursor: page=%+v failure=%v", polled, failure)
+	}
 
 	// bl history and the MCP history tool return the same entries and provider
 	// statuses, and paging neither skips nor repeats entries.

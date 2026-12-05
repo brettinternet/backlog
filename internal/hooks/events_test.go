@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/hooks"
 )
@@ -228,5 +230,110 @@ func TestEventVisitEarlyStop(t *testing.T) {
 	})
 	if !errors.Is(err, hooks.ErrUnknownCursor) || called {
 		t.Fatalf("unknown cursor: err=%v called=%v", err, called)
+	}
+}
+
+// Catches misclassified since inputs (malformed durations/dates falling through
+// to unknown cursor, or valid cursors rejected as usage) and off-by-one time
+// cutoff filtering in Log.ReadSince.
+func TestParseSinceAndReadSince(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("MST", -7*3600)
+	now := time.Date(2026, 12, 5, 15, 30, 0, 0, loc)
+
+	for _, tc := range []struct {
+		raw  string
+		want time.Time
+	}{
+		{"45s", now.Add(-45 * time.Second)},
+		{"30m", now.Add(-30 * time.Minute)},
+		{"12h", now.Add(-12 * time.Hour)},
+		{"12H", now.Add(-12 * time.Hour)},
+		{"7d", now.Add(-7 * 24 * time.Hour)},
+		{"2w", now.Add(-14 * 24 * time.Hour)},
+		{"2026-12-05", time.Date(2026, 12, 5, 0, 0, 0, 0, loc)},
+		{"2026-12-05T12:00:00Z", time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)},
+		{"2026-12-05T12:00:00-07:00", time.Date(2026, 12, 5, 12, 0, 0, 0, loc)},
+		{"2026-12-05T12:00:00.25Z", time.Date(2026, 12, 5, 12, 0, 0, 250_000_000, time.UTC)},
+	} {
+		got, err := hooks.ParseSince(tc.raw, now)
+		if err != nil {
+			t.Fatalf("ParseSince(%q): %v", tc.raw, err)
+		}
+		if !got.IsTime() || !got.Time.Equal(tc.want) {
+			t.Fatalf("ParseSince(%q) = %+v, want time %v", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, invalid := range []string{
+		"0s", "0m", "0h", "0d", "0w",
+		"-1h", "-30m", "+1h", "1.5h", "99999999999999999999h",
+		"2026-02-30", "2026-13-01", "2026-1-5",
+		"2026-12-05T25:00:00Z", "2026-12-05T12:00:00", "2026-02-30T12:00:00Z",
+	} {
+		if got, err := hooks.ParseSince(invalid, now); !errors.Is(err, hooks.ErrInvalidSince) {
+			t.Fatalf("ParseSince(%q) = (%+v, %v), want ErrInvalidSince", invalid, got, err)
+		}
+	}
+
+	for _, cursor := range []string{"01K8JHW1J00000000000000000", "01ZZZZZZZZZZZZZZZZZZZZZZZZ", "unknown"} {
+		got, err := hooks.ParseSince(cursor, now)
+		if err != nil || got.IsTime() || got.Cursor != cursor {
+			t.Fatalf("ParseSince(%q) = (%+v, %v), want cursor", cursor, got, err)
+		}
+	}
+	if got, err := hooks.ParseSince("", now); err != nil || got.IsTime() || got.Cursor != "" {
+		t.Fatalf("ParseSince(\"\") = (%+v, %v), want zero", got, err)
+	}
+
+	// Write events with controlled timestamps directly to current.jsonl so
+	// ReadSince exercises inclusive time >= cutoff filtering in log order.
+	ctx := context.Background()
+	log := hooks.Log{Dir: t.TempDir()}
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	fixtures := []hooks.Event{
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000001", Type: "item.updated", Time: base.Add(-24 * time.Hour), Ref: "tasks:BL-1", Versions: []string{"1"}},
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000002", Type: "item.updated", Time: base.Add(-1 * time.Nanosecond), Ref: "tasks:BL-1", Versions: []string{"2"}},
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000003", Type: "item.updated", Time: base, Ref: "tasks:BL-1", Versions: []string{"3"}},
+		{SchemaVersion: 1, ID: "01K8JHW1J00000000000000004", Type: "item.updated", Time: base.Add(2 * time.Hour), Ref: "tasks:BL-1", Versions: []string{"4"}},
+	}
+	var buf bytes.Buffer
+	for _, e := range fixtures {
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(log.Dir, "current.jsonl"), buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, lastID, err := log.ReadSince(ctx, hooks.Since{Time: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != fixtures[2].ID || got[1].ID != fixtures[3].ID || lastID != fixtures[3].ID {
+		t.Fatalf("ReadSince(base) = (%+v, %q), want [3,4] last=4", got, lastID)
+	}
+
+	got, lastID, err = log.ReadSince(ctx, hooks.Since{Time: base.Add(10 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 || lastID != fixtures[3].ID {
+		t.Fatalf("ReadSince(after all) = (%+v, %q), want [] last=4", got, lastID)
+	}
+
+	got, lastID, err = log.ReadSince(ctx, hooks.Since{Cursor: fixtures[2].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != fixtures[3].ID || lastID != fixtures[3].ID {
+		t.Fatalf("ReadSince(cursor 3) = (%+v, %q), want [4] last=4", got, lastID)
+	}
+	if _, _, err = log.ReadSince(ctx, hooks.Since{Cursor: "01ZZZZZZZZZZZZZZZZZZZZZZZZ"}); !errors.Is(err, hooks.ErrUnknownCursor) {
+		t.Fatalf("ReadSince(unknown) err = %v, want ErrUnknownCursor", err)
 	}
 }
