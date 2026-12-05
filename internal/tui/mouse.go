@@ -411,7 +411,7 @@ func (m *Model) dropCard() tea.Cmd {
 // openItemMenu opens the ! menu for the selected item, as right-click does.
 func (m Model) openItemMenu() (tea.Model, tea.Cmd) {
 	m.routeSelectedProject()
-	m.actionSession, m.actionChange = "", nil
+	m.actionSession, m.actionChange, m.actionHookEvent = "", nil, ""
 	return m.openConfiguredActions()
 }
 

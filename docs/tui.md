@@ -230,7 +230,7 @@ above partial and fuzzy matches.
 
 Outside them, a key is shown only where it applies and nothing else suggests
 it, in faint text: `m more` and `⌫ back` in the detail header, `g d open` on a diagram's caption,
-and `! resume` on a selected session row in History.
+`! resume` on a selected session row in History, and `! re-run` on a selected failed hook row in History.
 
 ## Detail
 
@@ -447,7 +447,9 @@ lines), and checked or unchecked criteria (`[x]`, `[ ]`). A session's detail
 aligns its fields. `!` on a session row narrows the actions menu's Sessions to
 `Resume` and `Fork` for that session, each disabled with its reason when
 refused; a resumable session row shows `! resume` at its right end while
-selected, and nowhere else. A provider that isn't `ok` shows as one
+selected, and nowhere else. `!` on a failed, timed-out, or refused hook row
+offers `Re-run` for that hook, disabled with its reason when refused; the row
+shows `! re-run` at its right end while selected. A provider that isn't `ok` shows as one
 dim line at the top, such as `claims: unavailable (coordination not
 configured)`. History shows the newest 200 entries; `m` raises it to 2,000.
 It loads on a worker when the tab opens and is cached by item version and

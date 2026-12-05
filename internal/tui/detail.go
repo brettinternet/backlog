@@ -96,6 +96,7 @@ type detailResult struct {
 	commits    []changes.Commit  // the commit each change view Commits entry is
 	ids        []string          // the history entry each History entry is, or each commit's SHA
 	hints      []string          // a key to show on each History entry when selected
+	hooks      []bool            // true for failed/timed-out/refused hook.finished History rows
 	links      []string          // where enter goes from each change Overview entry
 	files      []int             // the Diff tab's line of each file and hunk header
 	hunks      []int
@@ -159,6 +160,7 @@ type rendered struct {
 	ids       []string
 	links     []string // where enter goes from each change Overview entry
 	hints     []string // a key worth showing on each entry when it is selected
+	hooks     []bool   // true for failed/timed-out/refused hook.finished History rows
 	files     []int    // the Diff tab's line of each file and hunk header
 	hunks     []int
 	rows      []diffRow  // what each Diff entry, or each line of a file's diff, shows
@@ -571,7 +573,7 @@ func (worker *detailWorker) prepare(ctx context.Context, request detailRequest) 
 	key.Version = version
 	if value, ok := worker.cache.render(key); ok && !request.fresh {
 		result.identity.Version = version
-		result.lines, result.entries, result.targets, result.ids, result.hints, result.truncated = value.lines, value.entries, value.targets, value.ids, value.hints, value.truncated
+		result.lines, result.entries, result.targets, result.ids, result.hints, result.hooks, result.truncated = value.lines, value.entries, value.targets, value.ids, value.hints, value.hooks, value.truncated
 		result.diagrams = value.diagrams
 		return result
 	}
@@ -593,7 +595,7 @@ func (worker *detailWorker) prepare(ctx context.Context, request detailRequest) 
 		page.lines = []string{request.theme.muted.render("Nothing here yet.")}
 	}
 	result.identity.Version = version
-	result.lines, result.entries, result.targets, result.ids, result.hints, result.truncated = page.lines, page.entries, page.targets, page.ids, page.hints, page.truncated
+	result.lines, result.entries, result.targets, result.ids, result.hints, result.hooks, result.truncated = page.lines, page.entries, page.targets, page.ids, page.hints, page.hooks, page.truncated
 	result.diagrams = page.diagrams
 	worker.cache.putRender(key, page)
 	return result
@@ -716,9 +718,12 @@ func historyLines(r history.Result, request detailRequest, width int) rendered {
 		if e.Actor != "" && e.Span == nil {
 			tail += "  " + textutil.Line(e.Actor)
 		}
+		failedHook := e.Kind == "hook.finished" && !strings.HasSuffix(e.Summary, " ok")
 		hint := ""
 		if e.Resumable {
 			hint = "! resume"
+		} else if failedHook {
+			hint = "! re-run"
 		}
 		column := len(indent) + 2 + ansi.StringWidth(ansi.Strip(stamp))
 		// A row with a hint keeps room for it, so selecting it hides nothing.
@@ -737,7 +742,7 @@ func historyLines(r history.Result, request detailRequest, width int) rendered {
 		if open[e.ID] && cut {
 			parts = strings.Split(ansi.Wrap(summary, room, ""), "\n")
 		}
-		page.entries, page.ids, page.hints = append(page.entries, len(page.lines)), append(page.ids, e.ID), append(page.hints, hint)
+		page.entries, page.ids, page.hints, page.hooks = append(page.entries, len(page.lines)), append(page.ids, e.ID), append(page.hints, hint), append(page.hooks, failedHook)
 		for i, part := range parts {
 			if e.Span != nil {
 				part = t.bold.render(part)

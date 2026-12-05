@@ -27,6 +27,7 @@ type launcherRow struct {
 	action                  action
 	item                    *GoToItem
 	resume                  *engine.ResumeChoice
+	rerun                   *hookRerunChoice
 }
 type launcherState struct {
 	open, help, goTo, loading bool
@@ -223,7 +224,7 @@ func (m Model) receiveGoTo(r goToResult) (tea.Model, tea.Cmd) {
 }
 func (m Model) openActions(help bool) (tea.Model, tea.Cmd) {
 	m.keyPrefix = ""
-	m.actionSession, m.actionChange = "", nil
+	m.actionSession, m.actionChange, m.actionHookEvent = "", nil, ""
 	m.count = 0
 	m.inputSerial++
 	var rows, rest []launcherRow
@@ -382,6 +383,9 @@ func (m Model) updateLauncher(key, text string) (tea.Model, tea.Cmd) {
 		}
 		if row.resume != nil {
 			return m, m.runResume(*row.resume)
+		}
+		if row.rerun != nil {
+			return m, m.runHookRerun(*row.rerun)
 		}
 		if row.actionRef != "" {
 			return m.prepareConfiguredActionForID(strings.TrimPrefix(row.action.id, "action:"), row.actionRef, row.change)

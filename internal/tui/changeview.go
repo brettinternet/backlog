@@ -98,7 +98,7 @@ func (m Model) followChangeLink() (tea.Model, tea.Cmd) {
 		}
 		return m, m.switchDetailTab(tabChangeConversation)
 	case link == linkActions:
-		m.actionSession, m.actionChange = "", new(m.actionTarget(m.shownChange()))
+		m.actionSession, m.actionChange, m.actionHookEvent = "", new(m.actionTarget(m.shownChange())), ""
 		return m.openConfiguredActions()
 	}
 	return m, nil

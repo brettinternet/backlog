@@ -360,7 +360,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 			}
 			return mcp.ServeStreams(ctx, cfg, in, out, build.Version)
 		}},
-		instructionsCommand(&directory, out), adapterCommand(&directory, out), hooksCommand(&directory),
+		instructionsCommand(&directory, out), adapterCommand(&directory, out), hooksCommand(&directory, out),
 		completionCommand(out),
 	)
 	root.Commands = append(root.Commands, claimCommands(&directory, in, out, errOut)...)
@@ -495,7 +495,7 @@ func terminal(stream any) bool {
 func acceptsArguments(command string) bool {
 	switch command {
 	case "help", "claim", "release", "heartbeat", "events", "action", "resume", "instructions", "tui", "ls", "show", "history", "changes", "tour", "next", "new", "set", "move", "start", "done", "note", "comment", "handoff", "ac", "edit", "archive", "unarchive", "renumber",
-		"adapter check", "hooks run", "hooks action", "import backlog-md", "auth status", "auth login", "auth logout":
+		"adapter check", "hooks rerun", "hooks run", "hooks action", "import backlog-md", "auth status", "auth login", "auth logout":
 		return true
 	}
 	return false

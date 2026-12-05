@@ -387,10 +387,12 @@ func (m Model) executeAction(a action) (tea.Model, tea.Cmd) {
 	}
 	switch a.id {
 	case "actions":
-		m.actionSession, m.actionChange = "", nil
+		m.actionSession, m.actionChange, m.actionHookEvent = "", nil, ""
 		if m.detailOpen && m.detailCurrent() && m.detailTab == tabHistory && m.entryCursor >= 0 && m.entryCursor < len(m.detailIDs) {
 			if session, ok := history.SessionOf(m.detailIDs[m.entryCursor]); ok {
 				m.actionSession = session
+			} else if m.entryCursor < len(m.detailHooks) && m.detailHooks[m.entryCursor] {
+				m.actionHookEvent, _ = strings.CutPrefix(m.detailIDs[m.entryCursor], "event:")
 			}
 		}
 		if c, ok := m.selectedChange(); ok {

@@ -16,12 +16,20 @@ import (
 	"github.com/brettinternet/backlog/internal/textutil"
 )
 
+type hookRerunChoice struct {
+	EventID  string
+	Name     string
+	Source   string
+	Disabled string
+}
+
 type actionChoicesMsg struct {
-	serial  uint64
-	key     string
-	choices []engine.ActionChoice
-	resumes []engine.ResumeChoice
-	err     error
+	serial    uint64
+	key       string
+	choices   []engine.ActionChoice
+	resumes   []engine.ResumeChoice
+	hookRerun *hookRerunChoice
+	err       error
 }
 type actionChoicesReveal uint64
 type actionPreparedMsg struct {
@@ -43,7 +51,7 @@ func (m Model) openConfiguredActions() (tea.Model, tea.Cmd) {
 	m.inputSerial++
 	m.launcherSerial++
 	var rows []launcherRow
-	if m.actionSession == "" && m.actionChange == nil {
+	if m.actionSession == "" && m.actionChange == nil && m.actionHookEvent == "" {
 		rows = m.itemMenuRows()
 	}
 	m.launcher = launcherState{open: true, item: true, rows: rows, all: rows}
@@ -88,16 +96,32 @@ func (m Model) choicesKey() string {
 	if m.hasWorkspace() {
 		_, row.Ref.Source = m.opts.Workspace.SourceProject(row.Ref.Source)
 	}
-	key := row.Ref.Source + ":" + row.Ref.ID + "\x00" + m.actionSession
+	key := row.Ref.Source + ":" + row.Ref.ID + "\x00" + m.actionSession + "\x00" + m.actionHookEvent
 	if m.actionChange != nil {
 		key += "\x00" + fmt.Sprintf("%+v", *m.actionChange)
 	}
 	return key
 }
 
+func (m Model) automationConfig(source string) project.Config {
+	cfg := *m.opts.Automation
+	if m.hasWorkspace() {
+		p, _ := m.opts.Workspace.SourceProject(source)
+		if p.Workspace == nil {
+			return p
+		}
+	}
+	return cfg
+}
+
 func (m Model) loadConfiguredActions() tea.Cmd {
 	row, ok := m.selectedRow()
-	cfg, ctx, serial, session, change, key := m.opts.Automation, m.opts.Context, m.actionCatalogSerial, m.actionSession, m.actionChange, m.choicesKey()
+	rawSource := row.Ref.Source
+	cfg, ctx, serial, session, change, hookEvent, key := m.opts.Automation, m.opts.Context, m.actionCatalogSerial, m.actionSession, m.actionChange, m.actionHookEvent, m.choicesKey()
+	var projectCfg project.Config
+	if cfg != nil {
+		projectCfg = m.automationConfig(rawSource)
+	}
 	if m.hasWorkspace() {
 		_, row.Ref.Source = m.opts.Workspace.SourceProject(row.Ref.Source)
 	}
@@ -107,6 +131,18 @@ func (m Model) loadConfiguredActions() tea.Cmd {
 		}
 		if !ok {
 			return actionChoicesMsg{serial: serial, err: fmt.Errorf("select an item")}
+		}
+		if hookEvent != "" {
+			eventID, name, err := hooks.RerunTarget(ctx, projectCfg, hookEvent)
+			if err != nil {
+				return actionChoicesMsg{serial: serial, key: key, hookRerun: &hookRerunChoice{Source: rawSource, Disabled: err.Error()}}
+			}
+			_, previewErr := hooks.PreviewRerun(ctx, projectCfg, eventID, name, m.opts.EditorDir)
+			disabled := ""
+			if previewErr != nil {
+				disabled = previewErr.Error()
+			}
+			return actionChoicesMsg{serial: serial, key: key, hookRerun: &hookRerunChoice{EventID: eventID, Name: name, Source: rawSource, Disabled: disabled}}
 		}
 		ctx, id := engine.WithEventCWD(ctx, m.opts.EditorDir), row.Ref.Source+":"+row.Ref.ID
 		if change != nil {
@@ -169,6 +205,13 @@ func (m Model) withItemChoices(msg actionChoicesMsg) Model {
 	for _, choice := range msg.resumes {
 		label := strings.ToUpper(choice.Command[:1]) + choice.Command[1:] + " " + cmp.Or(choice.Session.Agent, "agent") + " · " + age(choice.Session.LastSeen, m.now())
 		found = append(found, launcherRow{label: textutil.Line(label), reason: textutil.Line(choice.Disabled), resume: &choice, group: "Sessions"})
+	}
+	if msg.hookRerun != nil {
+		label := "Re-run"
+		if msg.hookRerun.Name != "" {
+			label = "Re-run " + msg.hookRerun.Name
+		}
+		found = append(found, launcherRow{label: textutil.Line(label), reason: textutil.Line(msg.hookRerun.Disabled), rerun: msg.hookRerun, group: "Hooks"})
 	}
 	// Menus lead with what only this item has; help keeps them as its last
 	// sections.
@@ -263,6 +306,24 @@ func (m Model) runResume(choice engine.ResumeChoice) tea.Cmd {
 	}
 	command := &attachedAction{ctx: ctx, cfg: cfg, invocation: choice.Invocation, agent: true}
 	return tea.Exec(command, func(err error) tea.Msg { return resumeMessage(choice, command.result, err) })
+}
+
+func (m Model) runHookRerun(choice hookRerunChoice) tea.Cmd {
+	cfg, ctx, cwd := m.automationConfig(choice.Source), m.opts.Context, m.opts.EditorDir
+	return func() tea.Msg {
+		result, err := hooks.Rerun(ctx, cfg, choice.EventID, choice.Name, cwd)
+		if err != nil {
+			return actionFinishedMsg{err: err}
+		}
+		if result.Event.Outcome == "ok" {
+			return actionFinishedMsg{message: "Hook " + choice.Name + " ok."}
+		}
+		msg := "Hook " + choice.Name + " " + result.Event.Outcome
+		if detail := boundedLine(cmp.Or(result.Event.Message, result.Message)); detail != "" {
+			msg += ". " + detail
+		}
+		return actionFinishedMsg{message: msg}
+	}
 }
 
 // resumeMessage reports a failed agent command's exit status and stderr tail.

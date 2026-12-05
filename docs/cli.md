@@ -733,6 +733,19 @@ cursor (an unknown ID is `not-found`), a positive relative duration (`s`, `m`,
 Malformed or non-positive durations, timestamps, or dates fail with `usage`.
 See [Events](events.md).
 
+### `bl hooks rerun EVENT_ID NAME [--dry-run]`
+
+Re-runs one trusted `after` hook `NAME` against the stored triggering event
+`EVENT_ID` and appends a new `hook.finished` event with `cause` = `EVENT_ID`
+and the original run's depth, triggering hooks chained on it. Refuses (exit 5)
+untrusted hooks, `before` hooks, hooks whose `on` or `if` no longer matches the
+stored event, runs past the depth cap of 3, and hooks whose newest
+`hook.finished` for `EVENT_ID` is `ok`. `--dry-run` prints the expanded argv,
+`cwd`, environment names, and hooks that would chain on its outcome without
+running anything. Under `--json`, `--dry-run` returns `{eventId, name, ref,
+argv, cwd, env, depth, chained}` and a run returns `{event, message}`. See
+[Automation](automation.md#hooks).
+
 ## Project commands
 
 ### `bl init [--prefix P] [--path DIR]`

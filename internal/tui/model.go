@@ -180,9 +180,11 @@ type Model struct {
 	detailCommits            []changes.Commit
 	detailIDs                []string        // the history entry of each History entry
 	detailHints              []string        // the key hint of each History entry
+	detailHooks              []bool          // true for failed/timed-out/refused hook.finished History rows
 	historyOpen              map[string]bool // expanded History entries of historyRef
 	historyRef               model.Ref
 	actionSession            string              // the History session row ! opened the actions menu on
+	actionHookEvent          string              // the History hook.finished event ID ! opened the actions menu on
 	actionChange             *hooks.LinkedChange // the Changes entry ! or enter opened the actions menu on
 	detailShownRef           model.Ref
 	detailShownTab           detailTab
@@ -1009,7 +1011,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if keep {
 				place = placeOf(m.detailRows, m.entryCursor)
 			}
-			m.detailEntries, m.detailTargets, m.detailIDs, m.detailHints = result.entries, result.targets, result.ids, result.hints
+			m.detailEntries, m.detailTargets, m.detailIDs, m.detailHints, m.detailHooks = result.entries, result.targets, result.ids, result.hints, result.hooks
 			m.detailChanges, m.detailCommits = result.changes, result.commits
 			m.detailFiles, m.detailHunks = result.files, result.hunks
 			m.detailRows, m.detailHead, m.detailDirty = result.rows, result.head, result.dirty
@@ -1106,6 +1108,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case actionPreparedMsg:
 		return m.receiveActionPrepared(msg)
 	case actionFinishedMsg:
+		m.itemChoices = nil
 		if msg.err != nil {
 			m.notice = "Action: " + boundedLine(msg.err.Error())
 		} else {
@@ -1119,6 +1122,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.opts.Changes != nil {
 				m.opts.Changes.Refresh()
 			}
+			return m, cmd
+		}
+		if m.detailOpen && m.detailTab == tabHistory {
+			cmd := m.scheduleDetail()
+			m.submitDetail(true)
 			return m, cmd
 		}
 		return m, nil
@@ -1768,7 +1776,7 @@ func (m *Model) closeDetail() {
 	m.detailGeneration++
 	m.detailLoading = false
 	m.detailLines = nil
-	m.detailEntries, m.detailTargets, m.detailIDs, m.detailHints = nil, nil, nil, nil
+	m.detailEntries, m.detailTargets, m.detailIDs, m.detailHints, m.detailHooks = nil, nil, nil, nil, nil
 	m.detailLinks, m.changeFacts = nil, nil
 	m.detailChanges, m.detailCommits = nil, nil
 	m.detailFiles, m.detailHunks = nil, nil

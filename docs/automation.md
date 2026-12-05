@@ -118,17 +118,25 @@ time out after 30 seconds and are refused beyond causal depth 3.
 | Phase | Behavior |
 | --- | --- |
 | `before` | Only for `item.created`, `item.updated`, `item.archived`. Runs in order with the proposed event on stdin. The first nonzero exit or timeout rejects the write (exit 5) with the hook's first stderr line. |
-| `after` | Handed to a detached `bl` runner by the process that appended the event. Up to four run concurrently per event. Each appends a `hook.finished` event with `outcome` (`ok`, `failed`, `timeout`, `refused`), exit code, duration, result, and `message`. Nothing retries. |
+| `after` | Handed to a detached `bl` runner by the process that appended the event. Up to four run concurrently per event. Each appends a `hook.finished` event with `outcome` (`ok`, `failed`, `timeout`, `refused`), exit code, duration, result, and `message`. Nothing retries automatically; use `bl hooks rerun` to re-run one failed, timed-out, or refused `after` hook by hand. |
 
 Chain dependent steps on `hook.finished` with `if: "hook:NAME outcome:ok"`. No
 hook runs for an event deeper than 3; nested `bl` calls inherit cause and depth.
 A hook ends when its process exits; `bl` stops reading output a backgrounded
 child holds open after one second, and the child keeps running.
 
+`bl hooks rerun EVENT_ID NAME [--dry-run]` re-runs one trusted `after` hook
+against the stored triggering event `EVENT_ID` and appends a new `hook.finished`
+with `cause` set to `EVENT_ID` and the original run's depth, triggering any
+hooks chained on it. It refuses untrusted hooks, `before` hooks, hooks whose
+`on` or `if` no longer matches the stored event (evaluated against the event's
+recorded item), runs past the depth cap, and hooks whose newest `hook.finished`
+for that event is `ok`. `--dry-run` prints the expanded argv, `cwd`,
+environment names, and chained hooks without running or logging anything.
+
 `bl doctor` checks trusted hooks and actions statically: `run[0]` on `PATH`,
 known placeholders, timeouts, queries, and `on` event types. Untrusted ones are
-reported as inert and not inspected. Hooks have no dry run; use the doctor
-check and `bl action --dry-run`. See [cli.md](cli.md#bl-doctor---online).
+reported as inert and not inspected. See [cli.md](cli.md#bl-doctor---online).
 
 `cwd` defaults to where the originating command ran, through the whole chain;
 for sync-originated chains, the control root.
