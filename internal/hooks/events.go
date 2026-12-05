@@ -416,9 +416,10 @@ func (l Log) ItemEvents(ctx context.Context, ref string) ([]Event, error) {
 // ErrUnknownCursor reports a since ID the log does not hold.
 var ErrUnknownCursor = errors.New("unknown event cursor")
 
-func (l Log) Read(ctx context.Context, since string) ([]Event, error) {
-	var result []Event
-	err := l.Update(ctx, func(tx *Transaction) error {
+// Visit streams events after since in log order, stopping early when fn
+// returns false. An unknown since returns ErrUnknownCursor.
+func (l Log) Visit(ctx context.Context, since string, fn func(Event) bool) error {
+	return l.Update(ctx, func(tx *Transaction) error {
 		if err := tx.ensureIndex(); err != nil {
 			return err
 		}
@@ -445,9 +446,19 @@ func (l Log) Read(ctx context.Context, since string) ([]Event, error) {
 			if err = json.Unmarshal(data, &e); err != nil {
 				return err
 			}
-			result = append(result, e)
+			if !fn(e) {
+				return nil
+			}
 		}
 		return rows.Err()
+	})
+}
+
+func (l Log) Read(ctx context.Context, since string) ([]Event, error) {
+	var result []Event
+	err := l.Visit(ctx, since, func(e Event) bool {
+		result = append(result, e)
+		return true
 	})
 	return result, err
 }

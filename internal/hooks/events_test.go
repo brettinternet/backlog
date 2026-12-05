@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -174,5 +175,58 @@ func TestEventAppendProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Catches Visit scanning past an early stop, mis-ordering rotated segments,
+// or failing to reject an unknown cursor with ErrUnknownCursor.
+func TestEventVisitEarlyStop(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	log := hooks.Log{Dir: t.TempDir(), MaxBytes: 300}
+	var ids []string
+	for n := range 12 {
+		err := log.Update(ctx, func(tx *hooks.Transaction) error {
+			_, err := tx.Append(hooks.Event{Type: "item.updated", Ref: fmt.Sprintf("tasks:BL-%d", n+1), Origin: "cli", Versions: []string{strconv.Itoa(n)}})
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := log.Read(ctx, "")
+	if err != nil || len(all) != 12 {
+		t.Fatalf("read all: %d %v", len(all), err)
+	}
+	for _, e := range all {
+		ids = append(ids, e.ID)
+	}
+	var seen []string
+	if err := log.Visit(ctx, "", func(e hooks.Event) bool {
+		seen = append(seen, e.ID)
+		return len(seen) < 3
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 3 || seen[0] != ids[0] || seen[1] != ids[1] || seen[2] != ids[2] {
+		t.Fatalf("early stop from start: got %v, want %v", seen, ids[:3])
+	}
+	seen = nil
+	if err := log.Visit(ctx, ids[2], func(e hooks.Event) bool {
+		seen = append(seen, e.ID)
+		return len(seen) < 2
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != ids[3] || seen[1] != ids[4] {
+		t.Fatalf("early stop from cursor: got %v, want %v", seen, ids[3:5])
+	}
+	called := false
+	err = log.Visit(ctx, "01ZZZZZZZZZZZZZZZZZZZZZZZZ", func(hooks.Event) bool {
+		called = true
+		return true
+	})
+	if !errors.Is(err, hooks.ErrUnknownCursor) || called {
+		t.Fatalf("unknown cursor: err=%v called=%v", err, called)
 	}
 }
