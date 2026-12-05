@@ -39,6 +39,14 @@ esac
 	if err := os.Chmod(filepath.Join(bin, "worklease"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	// Session "running" holds no claim, but its agent still answers. Using a fake
+	// herdr binary invokes one process per Resolve instead of one per session,
+	// avoiding 8 concurrent shell forks inside contact.Budget (100ms).
+	herdrScript := "#!/bin/sh\necho '{\"result\":{\"agents\":[{\"agent_session\":{\"value\":\"a-running\"},\"agent_status\":\"idle\",\"pane_id\":\"p1\"},{\"agent_session\":{\"value\":\"a-held\"},\"agent_status\":\"idle\",\"pane_id\":\"p1\"}]}}'\n"
+	put(t, filepath.Join(bin, "herdr"), herdrScript)
+	if err := os.Chmod(filepath.Join(bin, "herdr"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	work, _ := filepath.EvalSymlinks(t.TempDir())
 	ran := filepath.Join(t.TempDir(), "ran")
@@ -55,9 +63,6 @@ esac
 		},
 		"failing": map[string]any{"resume": []string{"/bin/sh", "-c", "echo boom >&2; exit 3"}},
 	}, "contact": map[string]any{
-		// Session "running" holds no claim, but its agent still answers.
-		"pane":        []string{"/bin/sh", "-c", `case "$0" in a-running|a-held) printf '[\173"channel":"pane","handle":"p1","status":"idle"\175]';; *) echo '[]';; esac`, "{agentSession}"},
-		"herdr":       false,
 		"claude-peer": false,
 	}})
 	put(t, cfg.Paths.ConfigFile, string(agents))
@@ -103,9 +108,9 @@ esac
 	for session, want := range map[string]string{
 		"gone":    `"reason":"checkout-removed","message":"checkout no longer exists: ` + filepath.Join(work, "removed"),
 		"remote":  `"reason":"other-host"`,
-		"held":    `"reason":"live","message":"session held still holds its claim; message it instead via pane p1`,
+		"held":    `"reason":"live","message":"session held still holds its claim; message it instead via herdr p1`,
 		"handoff": `"reason":"live","message":"session held still holds its claim`,
-		"running": `"reason":"live","message":"agent is still running; message it instead via pane p1`,
+		"running": `"reason":"live","message":"agent is still running; message it instead via herdr p1`,
 		"unknown": `"reason":"no-agent-config"`,
 	} {
 		if code, out, _ := writeRun(root, "", "resume", "12", session); code != 4 || !strings.Contains(out, want) {
@@ -151,7 +156,7 @@ esac
 
 	// History's session rows show live channels, and ! on one offers both
 	// commands for that session alone.
-	if code, out, _ := writeRun(root, "", "history", "12"); code != 0 || !strings.Contains(out, "via pane p1") {
+	if code, out, _ := writeRun(root, "", "history", "12"); code != 0 || !strings.Contains(out, "via herdr p1") {
 		t.Fatalf("history contact: %d %s", code, out)
 	}
 	paths, err := project.UserPaths()
