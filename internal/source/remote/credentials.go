@@ -4,13 +4,16 @@ package remote
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,8 +27,10 @@ import (
 // Secrets holds credentials only in memory. Share one instance across the
 // client's adapters so old credentials remain redacted after a refresh.
 type Secrets struct {
-	mu     sync.RWMutex
-	values []string
+	mu       sync.RWMutex
+	values   []string
+	variants []string
+	replacer *strings.Replacer
 }
 
 func (*Secrets) String() string   { return "[REDACTED]" }
@@ -35,51 +40,99 @@ func (*Secrets) GoString() string { return "[REDACTED]" }
 // lifecycle commands so rotated tokens remain redacted for the process lifetime.
 var ProcessSecrets = &Secrets{}
 
+func redactionVariants(value string) []string {
+	var variants []string
+	addVariant := func(v string) {
+		if v == "" || slices.Contains(variants, v) {
+			return
+		}
+		variants = append(variants, v)
+	}
+	addVariant(value)
+
+	var noHTML bytes.Buffer
+	enc := json.NewEncoder(&noHTML)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(value); err == nil {
+		raw := bytes.TrimSuffix(noHTML.Bytes(), []byte("\n"))
+		if len(raw) >= 2 {
+			addVariant(string(raw[1 : len(raw)-1]))
+		}
+	}
+
+	if encoded, err := json.Marshal(value); err == nil && len(encoded) >= 2 {
+		addVariant(string(encoded[1 : len(encoded)-1]))
+	}
+
+	addVariant(url.QueryEscape(value))
+	return variants
+}
+
 func (s *Secrets) add(value string) {
 	if s == nil || value == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, old := range s.values {
-		if old == value {
-			return
-		}
+	if slices.Contains(s.values, value) {
+		return
 	}
 	s.values = append(s.values, value)
+
+	next := make([]string, len(s.variants), len(s.variants)+4)
+	copy(next, s.variants)
+	for _, v := range redactionVariants(value) {
+		if !slices.Contains(next, v) {
+			next = append(next, v)
+		}
+	}
+	slices.SortFunc(next, func(a, b string) int {
+		if len(a) != len(b) {
+			return cmp.Compare(len(b), len(a))
+		}
+		return cmp.Compare(a, b)
+	})
+	pairs := make([]string, 0, len(next)*2)
+	for _, v := range next {
+		pairs = append(pairs, v, "[REDACTED]")
+	}
+	s.variants = next
+	s.replacer = strings.NewReplacer(pairs...)
 }
+
 func (s *Secrets) Redact(text string) string {
-	if s == nil {
+	if s == nil || text == "" {
 		return text
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, value := range s.values {
-		encoded, _ := json.Marshal(value)
-		text = strings.ReplaceAll(text, string(encoded[1:len(encoded)-1]), "[REDACTED]")
-		text = strings.ReplaceAll(text, value, "[REDACTED]")
+	replacer := s.replacer
+	s.mu.RUnlock()
+	if replacer == nil {
+		return text
 	}
-	return text
+	return replacer.Replace(text)
 }
 
 // RedactCut redacts text that was cut short, also dropping a trailing
 // fragment that may begin a secret the cut split.
 func (s *Secrets) RedactCut(text string) string {
-	text = s.Redact(text)
-	if s == nil {
+	if s == nil || text == "" {
 		return text
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	replacer := s.replacer
+	variants := s.variants
+	s.mu.RUnlock()
+	if replacer == nil {
+		return text
+	}
+	text = replacer.Replace(text)
 	end := len(text)
-	for _, value := range s.values {
-		encoded, _ := json.Marshal(value)
-		for _, v := range []string{value, string(encoded[1 : len(encoded)-1])} {
-			for n := min(len(v)-1, len(text)); n > 0; n-- {
-				if strings.HasSuffix(text, v[:n]) {
-					end = min(end, len(text)-n)
-					break
-				}
+	for _, v := range variants {
+		for n := min(len(v)-1, len(text)); n > 0; n-- {
+			if strings.HasSuffix(text, v[:n]) {
+				end = min(end, len(text)-n)
+				break
 			}
 		}
 	}

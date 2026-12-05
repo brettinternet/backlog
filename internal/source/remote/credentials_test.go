@@ -1,7 +1,9 @@
 package remote
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/brettinternet/backlog/internal/project"
@@ -105,4 +108,111 @@ func TestRejectedTokenNamesRenewal(t *testing.T) {
 	if err == nil || err.Error() != "unavailable: credentials: the provider rejected the token; renew it" {
 		t.Fatalf("rejected token: %v", err)
 	}
+}
+
+// Catches JSON HTML-escaping mismatches (literal &, <, > alongside escaped
+// quotes/backslashes), URL-encoded secret reflections, truncated trailing
+// prefixes in RedactCut, and concurrent Register/Redact data races.
+func TestSecretsRedactEscapingAndCut(t *testing.T) {
+	const secret = `tok"a\b&c<d>e`
+
+	var noHTMLBuf bytes.Buffer
+	enc := json.NewEncoder(&noHTMLBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(secret); err != nil {
+		t.Fatal(err)
+	}
+	noHTMLRaw := bytes.TrimSuffix(noHTMLBuf.Bytes(), []byte("\n"))
+	jsonNoHTML := string(noHTMLRaw[1 : len(noHTMLRaw)-1])
+
+	htmlRaw, err := json.Marshal(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonHTML := string(htmlRaw[1 : len(htmlRaw)-1])
+	urlEscaped := url.QueryEscape(secret)
+
+	secrets := &Secrets{}
+	secrets.Register(secret)
+
+	forms := []struct {
+		name string
+		form string
+		cut  string
+	}{
+		{name: "raw", form: secret, cut: `tok"a\b&`},
+		{name: "json-no-html", form: jsonNoHTML, cut: `tok\"a\\b&c<`},
+		{name: "json-html", form: jsonHTML, cut: `tok\"a\\b\u002`},
+		{name: "url", form: urlEscaped, cut: `tok%22a%5Cb%26c%3`},
+	}
+
+	for _, tc := range forms {
+		t.Run("Redact/"+tc.name, func(t *testing.T) {
+			got := secrets.Redact("before " + tc.form + " after")
+			if got != "before [REDACTED] after" {
+				t.Fatalf("Redact(%s) = %q, want %q", tc.name, got, "before [REDACTED] after")
+			}
+		})
+		t.Run("RedactCut/full/"+tc.name, func(t *testing.T) {
+			got := secrets.RedactCut("before " + tc.form + " after")
+			if got != "before [REDACTED] after" {
+				t.Fatalf("RedactCut(full %s) = %q, want %q", tc.name, got, "before [REDACTED] after")
+			}
+		})
+		t.Run("RedactCut/split/"+tc.name, func(t *testing.T) {
+			got := secrets.RedactCut("before " + tc.cut)
+			if got != "before " {
+				t.Fatalf("RedactCut(split %s) = %q, want %q", tc.name, got, "before ")
+			}
+		})
+	}
+
+	// Full secret followed by a split trailing prefix in another encoding.
+	combined := secrets.RedactCut("first " + jsonNoHTML + " second " + urlEscaped[:10])
+	if combined != "first [REDACTED] second " {
+		t.Fatalf("RedactCut(combined) = %q, want %q", combined, "first [REDACTED] second ")
+	}
+
+	// Longest variant matches first so shorter prefixes or unescaped forms do not
+	// leave trailing escape characters behind.
+	ordered := &Secrets{}
+	ordered.Register("short")
+	ordered.Register("short-extended")
+	ordered.Register(`end\`)
+	if got := ordered.Redact(`short-extended and end\\`); got != "[REDACTED] and [REDACTED]" {
+		t.Fatalf("longest-first redaction = %q", got)
+	}
+
+	// Nil and empty registries are safe no-ops.
+	var nilSecrets *Secrets
+	if nilSecrets.Redact("x") != "x" || nilSecrets.RedactCut("x") != "x" {
+		t.Fatal("nil Secrets mutated input")
+	}
+	empty := &Secrets{}
+	if empty.Redact("x") != "x" || empty.RedactCut("x") != "x" {
+		t.Fatal("empty Secrets mutated input")
+	}
+
+	// Concurrent Register, Redact, and RedactCut must be race-free.
+	concurrent := &Secrets{}
+	concurrent.Register(secret)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := range 50 {
+				if j%10 == 0 {
+					concurrent.Register(fmt.Sprintf("rot-%d-%d&<\"\\", i, j))
+				}
+				if got := concurrent.Redact("hdr " + jsonNoHTML); got != "hdr [REDACTED]" {
+					t.Errorf("concurrent Redact = %q", got)
+				}
+				if got := concurrent.RedactCut("hdr " + urlEscaped[:8]); got != "hdr " {
+					t.Errorf("concurrent RedactCut = %q", got)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }
