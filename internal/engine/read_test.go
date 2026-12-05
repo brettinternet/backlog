@@ -580,3 +580,97 @@ func TestEventReconciliationCrossSourceAndArchiveSafety(t *testing.T) {
 		t.Fatalf("stale in-flight load emitted reversed events: %+v", got[afterNew:])
 	}
 }
+
+// Catches a corrupt disposable cache/events/<hash>.sqlite (or WAL sidecar)
+// permanently breaking LoadReads and ApplyWrite instead of rebuilding cleanly.
+func TestEventDBCorruptionRecovery(t *testing.T) {
+	ctx := context.Background()
+	cfg := eventTestConfig(t, project.SourceConfig{
+		ID:     "tasks",
+		Type:   "native",
+		Path:   "backlog",
+		Prefix: "BL",
+	})
+	if err := os.MkdirAll(filepath.Join(cfg.Discovery.ControlRoot, "backlog"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify openEventDB configures busy_timeout=5000, WAL, and synchronous=NORMAL.
+	dbPath := eventDBPath(cfg)
+	db, err := openEventDB(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("openEventDB: %v", err)
+	}
+	var busyTimeout, synchronous int
+	var journalMode string
+	if err := db.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if busyTimeout != 5000 || strings.ToLower(journalMode) != "wal" || synchronous != 1 {
+		t.Fatalf("pragmas = (busy_timeout=%d, journal_mode=%q, synchronous=%d), want (5000, wal, 1)", busyTimeout, journalMode, synchronous)
+	}
+
+	// Seed an initial item and establish the event baseline.
+	created, err := ApplyWrite(ctx, cfg, model.Mutation{
+		Op:   model.Create,
+		Ref:  model.Ref{Source: "tasks"},
+		Item: &model.Item{Title: "Recoverable", Status: "todo"},
+	})
+	if err != nil {
+		t.Fatalf("initial ApplyWrite: %v", err)
+	}
+	if _, err := LoadReads(ctx, cfg, false); err != nil {
+		t.Fatalf("initial LoadReads: %v", err)
+	}
+	if needsEventBaseline(ctx, cfg, "tasks") {
+		t.Fatal("expected initialized event baseline after initial LoadReads")
+	}
+
+	corruptDB := func() {
+		t.Helper()
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.WriteFile(dbPath+suffix, []byte("not a sqlite database\x00corrupt"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Corrupt DB + sidecars; next LoadReads must recover and rebuild baseline.
+	corruptDB()
+	snap, err := LoadReads(ctx, cfg, false)
+	if err != nil {
+		t.Fatalf("LoadReads after corruption failed: %v", err)
+	}
+	if len(snap.Query.Items) != 1 || snap.Query.Items[0].Ref != created.Ref {
+		t.Fatalf("LoadReads items after corruption = %+v, want [%v]", snap.Query.Items, created.Ref)
+	}
+	if needsEventBaseline(ctx, cfg, "tasks") {
+		t.Fatal("event baseline was not rebuilt by LoadReads after corruption")
+	}
+
+	// 2. Corrupt DB + sidecars again; next ApplyWrite must recover, mutate, and rebuild baseline.
+	corruptDB()
+	updated, err := ApplyWrite(ctx, cfg, model.Mutation{
+		Op:              model.Set,
+		Ref:             created.Ref,
+		Field:           "status",
+		Value:           "done",
+		ExpectedVersion: created.Version,
+	})
+	if err != nil {
+		t.Fatalf("ApplyWrite after corruption failed: %v", err)
+	}
+	if updated.Status != "done" {
+		t.Fatalf("updated status = %q, want done", updated.Status)
+	}
+	if needsEventBaseline(ctx, cfg, "tasks") {
+		t.Fatal("event baseline was not rebuilt by ApplyWrite after corruption")
+	}
+}

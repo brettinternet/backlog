@@ -337,6 +337,7 @@ func readEventSourceSeqs(ctx context.Context, cfg project.Config) map[string]int
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
+	_, _ = db.ExecContext(ctx, `PRAGMA busy_timeout=5000;`)
 	rows, err := db.QueryContext(ctx, `SELECT source, seq FROM event_sources`)
 	if err != nil {
 		return seqs
@@ -372,6 +373,7 @@ func needsEventBaseline(ctx context.Context, cfg project.Config, sourceID string
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
+	_, _ = db.ExecContext(ctx, `PRAGMA busy_timeout=5000;`)
 	var count int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM event_sources WHERE source=? AND initialized > 0`, sourceID).Scan(&count); err == nil && count > 0 {
 		return false
@@ -436,22 +438,54 @@ func seedUninitializedSources(ctx context.Context, cfg project.Config, log *hook
 	return reconcileSourceDeltas(ctx, cfg, log, db, deltas, "sync", true)
 }
 
+const eventDBSchema = `CREATE TABLE IF NOT EXISTS event_records (ref TEXT PRIMARY KEY, version TEXT NOT NULL, archived INTEGER NOT NULL, item BLOB NOT NULL, graph BLOB NOT NULL); CREATE TABLE IF NOT EXISTS event_metadata (initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS event_sources (source TEXT PRIMARY KEY, initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '', include_archive INTEGER NOT NULL DEFAULT 0, archive_initialized INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS event_edges (item TEXT NOT NULL, owner TEXT NOT NULL, target TEXT NOT NULL); CREATE INDEX IF NOT EXISTS event_edge_target ON event_edges(target); CREATE INDEX IF NOT EXISTS event_edge_owner ON event_edges(owner); CREATE INDEX IF NOT EXISTS event_edge_item ON event_edges(item);`
+
+func openEventDB(ctx context.Context, path string) (*sql.DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(1)
+		// WAL with NORMAL synchronization keeps transactions atomic, and
+		// busy_timeout avoids transient SQLITE_BUSY under concurrent access.
+		// This baseline database is disposable cache and rebuilds from sources.
+		_, err = db.ExecContext(ctx, `PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`)
+		if err == nil {
+			_, err = db.ExecContext(ctx, eventDBSchema)
+		}
+		if err == nil {
+			return db, nil
+		}
+		_ = db.Close()
+		if attempt > 0 || !corruptEventDB(err) {
+			return nil, err
+		}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if e := os.Remove(path + suffix); e != nil && !errors.Is(e, os.ErrNotExist) {
+				return nil, e
+			}
+		}
+	}
+	return nil, fmt.Errorf("cannot open event baseline database")
+}
+
+func corruptEventDB(err error) bool {
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "malformed") || strings.Contains(message, "not a database")
+}
+
 func eventTransaction(ctx context.Context, cfg project.Config, fn func(*hooks.Transaction, *sql.DB) error) ([]hooks.Event, error) {
 	var appended []hooks.Event
 	err := hooks.New(cfg.Paths.StateDir, cfg.Project.ID).Update(ctx, func(log *hooks.Transaction) error {
-		path := eventDBPath(cfg)
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return err
-		}
-		db, err := sql.Open("sqlite", path)
+		db, err := openEventDB(ctx, eventDBPath(cfg))
 		if err != nil {
 			return err
 		}
 		defer db.Close()
-		db.SetMaxOpenConns(1)
-		if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS event_records (ref TEXT PRIMARY KEY, version TEXT NOT NULL, archived INTEGER NOT NULL, item BLOB NOT NULL, graph BLOB NOT NULL); CREATE TABLE IF NOT EXISTS event_metadata (initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS event_sources (source TEXT PRIMARY KEY, initialized INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '', include_archive INTEGER NOT NULL DEFAULT 0, archive_initialized INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS event_edges (item TEXT NOT NULL, owner TEXT NOT NULL, target TEXT NOT NULL); CREATE INDEX IF NOT EXISTS event_edge_target ON event_edges(target); CREATE INDEX IF NOT EXISTS event_edge_owner ON event_edges(owner); CREATE INDEX IF NOT EXISTS event_edge_item ON event_edges(item);`); err != nil {
-			return err
-		}
 		if err := fn(log, db); err != nil {
 			return err
 		}

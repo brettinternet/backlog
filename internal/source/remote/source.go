@@ -216,7 +216,7 @@ func (s *Source) Activity(ctx context.Context, item model.Item) ([]model.Activit
 	}
 	if path != "" {
 		if data, err := json.Marshal(activityCache{item.Version, truncated, activity}); err == nil {
-			writeFile(path, data)
+			_ = cache.WriteFile(path, data)
 		}
 	}
 	return activity, truncated, nil
@@ -231,27 +231,6 @@ func (s *Source) redactActivity(activity []model.Activity) ([]model.Activity, er
 		}
 	}
 	return nil, source.Refuse("rejected", "invalid provider activity")
-}
-
-// writeFile replaces path atomically, best effort: the cache is disposable.
-func writeFile(path string, data []byte) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".activity-*")
-	if err != nil {
-		return
-	}
-	_, err = f.Write(data)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-	}
 }
 
 func (s *Source) Watch(ctx context.Context, notify func()) error {

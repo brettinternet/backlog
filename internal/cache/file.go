@@ -3,6 +3,8 @@ package cache
 import (
 	"os"
 	"path/filepath"
+
+	"github.com/brettinternet/backlog/internal/atomicfile"
 )
 
 // WriteFile replaces a file only its owner can read through a temporary file
@@ -21,7 +23,7 @@ func WriteFile(path string, data []byte) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), path)
+		err = atomicfile.Rename(f.Name(), path)
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
