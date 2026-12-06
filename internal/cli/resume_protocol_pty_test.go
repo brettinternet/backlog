@@ -112,6 +112,12 @@ func extractOSC7577(t *testing.T, output, token string) []parsedOSC7577 {
 
 func oscFixtureProject(t *testing.T) (string, string) {
 	t.Helper()
+	// Build before testkit.Isolate overrides HOME/XDG so Go keeps the caller's toolchain caches.
+	binary := filepath.Join(t.TempDir(), "bl")
+	if out, err := exec.Command("go", "build", "-o", binary, "../../cmd/bl").CombinedOutput(); err != nil {
+		t.Fatalf("build bl: %v\n%s", err, out)
+	}
+	testkit.Isolate(t)
 	root := t.TempDir()
 	// Resolve symlinks (macOS /var -> /private/var) so cwd matches os.Getwd().
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
@@ -130,10 +136,6 @@ func oscFixtureProject(t *testing.T) (string, string) {
 	item := "---\nid: BL-1\ntitle: Resume target\nstatus: todo\ncreated: 2026-10-21T00:00:00Z\nupdated: 2026-10-21T00:00:00Z\n---\n\nBody.\n"
 	if err := os.WriteFile(filepath.Join(root, "backlog", "BL-1.md"), []byte(item), 0644); err != nil {
 		t.Fatal(err)
-	}
-	binary := filepath.Join(t.TempDir(), "bl")
-	if out, err := exec.Command("go", "build", "-o", binary, "../../cmd/bl").CombinedOutput(); err != nil {
-		t.Fatalf("build bl: %v\n%s", err, out)
 	}
 	return root, binary
 }
@@ -158,7 +160,6 @@ func waitForOSC(t *testing.T, session *ptytest.Session, token string, match func
 // exit, clearing on user quit, and keeping the record while saving UI state on
 // SIGTERM and SIGHUP.
 func TestTUIOSC7577Lifecycle(t *testing.T) {
-	testkit.Isolate(t)
 	root, binary := oscFixtureProject(t)
 	const token = "tui-test-token-0123456789abcdef"
 
@@ -315,7 +316,6 @@ func TestTUIOSC7577Lifecycle(t *testing.T) {
 // terminal, clearing on SIGINT, preserving on SIGTERM, and staying silent under
 // --json.
 func TestEventsFollowOSC7577(t *testing.T) {
-	testkit.Isolate(t)
 	root, binary := oscFixtureProject(t)
 	const token = "events-test-token-0123456789abc"
 
