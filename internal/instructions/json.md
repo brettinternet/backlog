@@ -17,7 +17,8 @@ Each read command's data:
   (root omitted when non-local).
 - next: items (summaries) and summary (readyUnclaimed, activeClaims,
   blockedByInFlight, blockedExternally); --workspace adds projects; --claim
-  adds attempts, resumed, claim, and status.
+  adds attempts, resumed, claim, and status; --wait adds waited and reason
+  (ready, timeout, empty, or all-blocked).
 - show: item (a summary), metadata, and sections; criteria and dod when
   present; resource, claims, and sessions with coordination.
 - changes: changes (each with id, stage, state, and link) and providers.

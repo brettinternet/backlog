@@ -35,6 +35,7 @@ type ReadSnapshot struct {
 	Warnings  []string
 	searchers []func(context.Context, string) (map[model.Ref]bool, error)
 	stale     map[model.Ref]bool
+	claims    map[model.Ref]model.ClaimInfo
 	ctx       context.Context
 	input     Input
 }
@@ -149,7 +150,7 @@ func loadReads(ctx context.Context, cfg project.Config, archived, skipUntrusted,
 	claims := map[model.Ref]Claim{}
 	if coordination {
 		var err error
-		claims, _, err = ClaimStates(ctx, s.Query.Items, s.Query.Now)
+		claims, s.claims, err = claimStatesWithInfo(ctx, s.Query.Items, s.Query.Now)
 		if err != nil {
 			s.Warnings = append(s.Warnings, err.Error())
 		}

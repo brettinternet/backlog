@@ -201,7 +201,7 @@ several have one or CHANGE isn't linked. Nothing to remove succeeds and says
 so. JSON returns `data.item`, `change`, and `removed`; the TUI Diff drops the
 tour on its next render.
 
-### `bl next [QUERY] [-n N] [--explain] [--claim [--start]] [--workspace NAME]`
+### `bl next [QUERY] [-n N] [--explain] [--claim [--start]] [--wait [--timeout D] [--poll D] [--exit-when-settled]] [--workspace NAME]`
 
 Returns ready items in [ranking order](readiness.md). QUERY narrows the
 candidates, but blockers outside the query still count. `-n` defaults to 1;
@@ -218,6 +218,19 @@ object computed from the [D12 readiness graph](design.md#6-readiness-and-next):
 blocked only by in-flight work), and `blockedExternally` (open eligible items
 excluded by labels, assignee, sprint, unknown/stale state, cycles, or external
 blockers).
+
+`--wait` blocks until a ready unclaimed item is available, `--timeout DURATION`
+elapses, or (with `--exit-when-settled`) no ready unclaimed items or active
+claims remain. When a ready item already exists it returns immediately with
+`waited: false`. While waiting, it watches native directories, watches active
+Worklease claims (`worklease watch`), wakes on claim expiry, and polls remote
+sources or fallback state every `--poll DURATION` (default `5s`), without a
+daemon. `--timeout`, `--poll`, and `--exit-when-settled` require `--wait`;
+`--timeout` and `--poll` must be positive durations. With `--wait --json`,
+`data` adds `waited` (boolean), `reason` (`ready`, `timeout`, `empty`, or
+`all-blocked`), and always includes `summary`. Combined with `--claim [--start]
+--session S`, `--wait` atomically claims the item once ready and continues
+waiting within the remaining timeout when all candidates are contended.
 
 `--explain` adds `explanations` for **every** item, included or not, in ranking
 order (omitted on an empty snapshot):

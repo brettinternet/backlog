@@ -55,6 +55,8 @@ type nextData struct {
 	Summary      *engine.ReadinessSummary `json:"summary,omitempty"`
 	Projects     []workspaceProject       `json:"projects,omitempty"`
 	Explanations []nextExplanation        `json:"explanations,omitempty"`
+	Waited       *bool                    `json:"waited,omitempty"`
+	Reason       string                   `json:"reason,omitempty"`
 	*engine.NextOutcome
 }
 
@@ -332,9 +334,35 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 			_, err = fmt.Fprintf(out, "Stored a %d-step tour for %s on %s at %s.\n", result.Steps, result.Item, textutil.Line(result.Change), result.Ref[:7])
 			return err
 		}},
-		{Name: "next", Usage: "Rank ready items", ArgsUsage: "[QUERY]", Flags: []urfave.Flag{limitFlag(1), &urfave.BoolFlag{Name: "explain", Usage: "Explain every included and excluded item"}, &urfave.BoolFlag{Name: "claim", Usage: "Claim the top ready item for --session, resuming its claim first"}, &urfave.BoolFlag{Name: "start", Usage: "Start the claimed item"}}, Action: func(ctx context.Context, cmd *urfave.Command) error {
+		{Name: "next", Usage: "Rank ready items", ArgsUsage: "[QUERY]", Flags: []urfave.Flag{
+			limitFlag(1),
+			&urfave.BoolFlag{Name: "explain", Usage: "Explain every included and excluded item"},
+			&urfave.BoolFlag{Name: "claim", Usage: "Claim the top ready item for --session, resuming its claim first"},
+			&urfave.BoolFlag{Name: "start", Usage: "Start the claimed item"},
+			&urfave.BoolFlag{Name: "wait", Usage: "Block until a ready item appears, timeout elapses, or the backlog settles"},
+			&urfave.DurationFlag{Name: "timeout", Usage: "Maximum `DURATION` to wait with --wait"},
+			&urfave.DurationFlag{Name: "poll", Usage: "Poll `DURATION` for remote sources and fallback with --wait"},
+			&urfave.BoolFlag{Name: "exit-when-settled", Usage: "Exit cleanly when no ready items or active claims remain (requires --wait)"},
+		}, Action: func(ctx context.Context, cmd *urfave.Command) error {
 			if cmd.Int("n") < 0 {
 				return &Error{Reason: "usage", Message: "-n must be nonnegative"}
+			}
+			if !cmd.Bool("wait") {
+				if cmd.IsSet("timeout") {
+					return &Error{Reason: "usage", Message: "--timeout requires --wait"}
+				}
+				if cmd.IsSet("poll") {
+					return &Error{Reason: "usage", Message: "--poll requires --wait"}
+				}
+				if cmd.Bool("exit-when-settled") {
+					return &Error{Reason: "usage", Message: "--exit-when-settled requires --wait"}
+				}
+			}
+			if cmd.IsSet("timeout") && cmd.Duration("timeout") <= 0 {
+				return &Error{Reason: "usage", Message: "--timeout must be positive"}
+			}
+			if cmd.IsSet("poll") && cmd.Duration("poll") <= 0 {
+				return &Error{Reason: "usage", Message: "--poll must be positive"}
 			}
 			cfg, err := loadBrowseConfig(cmd, *directory, false)
 			if err != nil {
@@ -345,6 +373,51 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 			}
 			if cmd.Bool("start") && !cmd.Bool("claim") {
 				return &Error{Reason: "usage", Message: "--start requires --claim"}
+			}
+			if cmd.Bool("wait") {
+				result, err := engine.NextWait(ctx, cfg, engine.NextWaitOptions{
+					Query:           strings.Join(cmd.Args().Slice(), " "),
+					Limit:           cmd.Int("n"),
+					Explain:         cmd.Bool("explain"),
+					Claim:           cmd.Bool("claim"),
+					Start:           cmd.Bool("start"),
+					Timeout:         cmd.Duration("timeout"),
+					Poll:            cmd.Duration("poll"),
+					ExitWhenSettled: cmd.Bool("exit-when-settled"),
+				})
+				for _, warning := range append(cfg.Discovery.Warnings, result.Warnings...) {
+					fmt.Fprintf(errOut, "bl: warning: %s\n", textutil.Line(warning))
+				}
+				for _, detected := range cfg.Discovery.Detected {
+					fmt.Fprintf(errOut, "bl: detected %s (read-only); use bl import or an explicit source\n", textutil.Line(detected.Type))
+				}
+				waited := result.Waited
+				summary := result.Summary
+				data := nextData{
+					Items:        []readItem{},
+					Summary:      &summary,
+					Projects:     workspaceProjects(cfg),
+					Explanations: result.Explanations,
+					Waited:       &waited,
+					Reason:       string(result.Reason),
+					NextOutcome:  result.NextOutcome,
+				}
+				for _, item := range result.Items {
+					data.Items = append(data.Items, itemjson.NewSummary(item))
+				}
+				if err != nil {
+					if auth := oauthCLIError(err); auth != nil {
+						return auth
+					}
+					if cmd.Bool("claim") {
+						return &Error{Reason: engine.ErrorReason(err), Message: engine.ErrorMessage(err), Data: data}
+					}
+					return &Error{Reason: engine.ErrorReason(err), Message: engine.ErrorMessage(err)}
+				}
+				if cmd.Bool("json") {
+					return success(out, "next", data)
+				}
+				return writeNext(out, errOut, cfg, data)
 			}
 			if cmd.Bool("claim") {
 				result, err := engine.NextClaim(ctx, cfg, engine.NextClaimOptions{Query: strings.Join(cmd.Args().Slice(), " "), Start: cmd.Bool("start"), Explain: cmd.Bool("explain")})

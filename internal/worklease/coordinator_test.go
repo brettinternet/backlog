@@ -428,3 +428,49 @@ func cliFixtureWithConfig(t *testing.T, cfg project.Config, steps []step) *Coord
 	})
 	return New(cfg)
 }
+
+func TestCoordinatorWatchClaims(t *testing.T) {
+	testkit.Unix(t, "a shell-script Worklease fake")
+	c := cliFixture(t, []step{
+		{
+			Argv: []string{"--json", "watch", "--resource", "r1", "--until", "free", "--timeout", "10s"},
+			Response: map[string]any{
+				"schemaVersion": 2,
+				"ok":            true,
+				"operation":     "watch",
+				"free":          true,
+				"changed":       true,
+				"timedOut":      false,
+				"resources":     []map[string]any{{"resource": "r1", "state": "free", "expiresAt": "0001-01-01T00:00:00Z"}},
+			},
+		},
+		{
+			Argv: []string{"--json", "watch", "--resource", "r1", "--resource", "r2", "--until", "change", "--timeout", "1h0m0s"},
+			Response: map[string]any{
+				"schemaVersion": 2,
+				"ok":            true,
+				"operation":     "watch",
+				"free":          false,
+				"changed":       true,
+				"timedOut":      false,
+				"resources": []map[string]any{
+					{"resource": "r1", "state": "free", "expiresAt": "0001-01-01T00:00:00Z"},
+					{"resource": "r2", "state": "claimed", "expiresAt": "2030-01-01T00:00:00Z"},
+				},
+			},
+		},
+		{
+			Argv:     []string{"--json", "watch", "--resource", "r1", "--until", "free", "--timeout", "5s"},
+			Response: map[string]any{"schemaVersion": 2, "ok": false, "error": map[string]any{"reason": "unavailable", "message": "watch unsupported"}},
+		},
+	})
+	if err := c.WatchClaims(context.Background(), []string{"r1"}, 10*time.Second); err != nil {
+		t.Fatalf("single watch: %v", err)
+	}
+	if err := c.WatchClaims(context.Background(), []string{"r1", "r2"}, 2*time.Hour); err != nil {
+		t.Fatalf("multi watch: %v", err)
+	}
+	if err := c.WatchClaims(context.Background(), []string{"r1"}, 5*time.Second); err == nil {
+		t.Fatal("expected error on non-ok watch response")
+	}
+}

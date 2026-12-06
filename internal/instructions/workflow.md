@@ -10,6 +10,7 @@ Plain `bl next --explain --json` is read-only.
 
 ```sh
 bl next --claim --start --session SESSION --explain --json
+bl next --wait --exit-when-settled --timeout 5m --claim --start --session SESSION --json
 bl show ID --json
 bl heartbeat --session SESSION --json
 ```

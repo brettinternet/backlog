@@ -128,15 +128,18 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
-func (c *Coordinator) call(ctx context.Context, caller model.CallerContext, args ...string) (envelope, error) {
+func (c *Coordinator) runCLI(ctx context.Context, timeout time.Duration, caller model.CallerContext, args ...string) ([]byte, error) {
 	if message := c.Unsupported(); message != "" {
-		return envelope{}, errors.New(message)
+		return nil, errors.New(message)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	argv := append([]string{"--json"}, args...)
-	// runs/list/profile/history have no selector flag; all contextual commands select explicitly.
-	if len(args) > 0 && !slices.Contains([]string{"runs", "list", "profile", "history"}, args[0]) {
+	// runs/list/profile/history/watch have no selector flag; all contextual commands select explicitly.
+	if len(args) > 0 && !slices.Contains([]string{"runs", "list", "profile", "history", "watch"}, args[0]) {
 		argv = append(argv, "--session", caller.Session)
 	}
 	cmd := exec.CommandContext(ctx, "worklease", argv...)
@@ -153,9 +156,16 @@ func (c *Coordinator) call(ctx context.Context, caller model.CallerContext, args
 	cmd.Stderr = io.Discard
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
-		return envelope{}, fmt.Errorf("worklease execution canceled: %w", ctx.Err())
+		return nil, fmt.Errorf("worklease execution canceled: %w", ctx.Err())
 	}
-	v, decodeErr := decodeEnvelope(out.Bytes())
+	return out.Bytes(), runErr
+}
+func (c *Coordinator) call(ctx context.Context, caller model.CallerContext, args ...string) (envelope, error) {
+	data, runErr := c.runCLI(ctx, 15*time.Second, caller, args...)
+	if data == nil && runErr != nil {
+		return envelope{}, runErr
+	}
+	v, decodeErr := decodeEnvelope(data)
 	if decodeErr != nil {
 		if runErr != nil {
 			return v, fmt.Errorf("worklease execution failed: %w", runErr)
@@ -646,4 +656,61 @@ func (c *Coordinator) VerifyRun(ctx context.Context, caller model.CallerContext,
 		return mismatch
 	}
 	return model.ClaimResult{Outcome: "run-managed", Claim: status.Claim.info(), ExpiresAt: status.Claim.ExpiresAt}
+}
+
+type watchEnvelope struct {
+	SchemaVersion int  `json:"schemaVersion"`
+	OK            bool `json:"ok"`
+	Error         struct {
+		Reason, Message string
+	} `json:"error"`
+	Changed   bool `json:"changed"`
+	Free      bool `json:"free"`
+	TimedOut  bool `json:"timedOut"`
+	Resources []struct {
+		Resource string `json:"resource"`
+		State    string `json:"state"`
+	} `json:"resources"`
+}
+
+// WatchClaims blocks until any watched resource changes (or becomes free when
+// watching a single resource), timeout elapses, or ctx is canceled.
+func (c *Coordinator) WatchClaims(ctx context.Context, resources []string, timeout time.Duration) error {
+	if len(resources) == 0 {
+		return nil
+	}
+	if timeout <= 0 || timeout > time.Hour {
+		timeout = time.Hour
+	}
+	args := make([]string, 0, 5+2*len(resources))
+	args = append(args, "watch")
+	for _, r := range resources {
+		args = append(args, "--resource", r)
+	}
+	until := "change"
+	if len(resources) == 1 {
+		until = "free"
+	}
+	args = append(args, "--until", until, "--timeout", timeout.String())
+	data, runErr := c.runCLI(ctx, timeout+5*time.Second, model.CallerContext{}, args...)
+	if data == nil && runErr != nil {
+		return runErr
+	}
+	if len(data) > 4<<20 {
+		return fmt.Errorf("worklease output exceeds 4 MiB")
+	}
+	var v watchEnvelope
+	if err := json.Unmarshal(data, &v); err != nil || v.SchemaVersion != 2 {
+		if runErr != nil {
+			return fmt.Errorf("worklease execution failed: %w", runErr)
+		}
+		return fmt.Errorf("worklease unavailable or invalid schema-v2 watch response")
+	}
+	if runErr != nil && v.OK {
+		return fmt.Errorf("worklease returned contradictory outcome")
+	}
+	if !v.OK {
+		return fmt.Errorf("worklease watch unavailable: %s", v.Error.Message)
+	}
+	return nil
 }

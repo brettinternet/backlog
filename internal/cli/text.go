@@ -156,6 +156,14 @@ func writeNext(out, errOut io.Writer, cfg project.Config, data nextData) error {
 	}
 	if len(data.Items) == 0 && len(data.Explanations) == 0 {
 		message := "No ready items. Run bl next --explain to see why."
+		switch data.Reason {
+		case string(engine.NextWaitTimeout):
+			message = "Timed out waiting for a ready item."
+		case string(engine.NextWaitEmpty):
+			message = "Backlog settled: no ready or active items remain."
+		case string(engine.NextWaitAllBlocked):
+			message = "Backlog settled: all remaining items are blocked. Run bl next --explain to see why."
+		}
 		if !terminal(out) {
 			out = errOut
 		}

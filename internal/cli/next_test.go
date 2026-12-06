@@ -258,3 +258,84 @@ func TestNextClaimDoneThenNextCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestNextWaitCLI(t *testing.T) {
+	root := writeFixture(t)
+	put(t, filepath.Join(root, "items/BL-13.md"), "---\nid: BL-13\ntitle: Blocked\nstatus: todo\nblocked_by: [BL-012]\ncreated: 2026-10-21T00:00:00Z\nupdated: 2026-10-21T00:00:00Z\n---\n")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"next", "--timeout", "1s"}, "--timeout requires --wait"},
+		{[]string{"next", "--poll", "1s"}, "--poll requires --wait"},
+		{[]string{"next", "--exit-when-settled"}, "--exit-when-settled requires --wait"},
+		{[]string{"next", "--wait", "--timeout", "0s"}, "--timeout must be positive"},
+		{[]string{"next", "--wait", "--poll", "-1s"}, "--poll must be positive"},
+	} {
+		code, out, _ := run(append([]string{"-C", root, "--json"}, tc.args...)...)
+		if code != 2 || !strings.Contains(out, tc.want) {
+			t.Fatalf("%v: %d %s", tc.args, code, out)
+		}
+	}
+
+	// Immediate ready item returns waited:false, reason:ready.
+	code, out, stderr := run("-C", root, "next", "--wait", "--timeout", "2s", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"waited":false`) || !strings.Contains(out, `"reason":"ready"`) || !strings.Contains(out, `"id":"BL-012"`) {
+		t.Fatalf("immediate ready: %d %s %s", code, out, stderr)
+	}
+
+	// Make BL-012 doing so BL-13 is blocked; verify timeout then native unblock.
+	code, _, stderr = run("-C", root, "set", "12", "status=doing")
+	if code != 0 || stderr != "" {
+		t.Fatalf("set in-progress: %d %s", code, stderr)
+	}
+	code, out, stderr = run("-C", root, "next", "--wait", "--timeout", "80ms", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"waited":true`) || !strings.Contains(out, `"reason":"timeout"`) || !strings.Contains(out, `"items":[]`) {
+		t.Fatalf("timeout: %d %s %s", code, out, stderr)
+	}
+
+	done := make(chan struct {
+		code        int
+		out, stderr string
+	}, 1)
+	go func() {
+		c, o, e := run("-C", root, "next", "--wait", "--timeout", "5s", "--poll", "5s", "--json")
+		done <- struct {
+			code        int
+			out, stderr string
+		}{c, o, e}
+	}()
+	time.Sleep(80 * time.Millisecond)
+	code, _, stderr = run("-C", root, "done", "12")
+	if code != 0 || stderr != "" {
+		t.Fatalf("done 12: %d %s", code, stderr)
+	}
+	select {
+	case res := <-done:
+		if res.code != 0 || res.stderr != "" || !strings.Contains(res.out, `"waited":true`) || !strings.Contains(res.out, `"reason":"ready"`) || !strings.Contains(res.out, `"id":"BL-13"`) {
+			t.Fatalf("native unblock: %d %s %s", res.code, res.out, res.stderr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for CLI native unblock")
+	}
+
+	// Assign BL-13 to someone else so it is externally blocked -> --exit-when-settled exits all-blocked.
+	code, _, stderr = run("-C", root, "set", "13", "assignees=other")
+	if code != 0 || stderr != "" {
+		t.Fatalf("set assignees: %d %s", code, stderr)
+	}
+	code, out, stderr = run("-C", root, "next", "--wait", "--exit-when-settled", "--timeout", "5s", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"waited":false`) || !strings.Contains(out, `"reason":"all-blocked"`) {
+		t.Fatalf("settled all-blocked: %d %s %s", code, out, stderr)
+	}
+
+	// Mark BL-13 done -> --exit-when-settled exits immediately with reason:empty.
+	code, _, stderr = run("-C", root, "done", "13")
+	if code != 0 || stderr != "" {
+		t.Fatalf("done 13: %d %s", code, stderr)
+	}
+	code, out, stderr = run("-C", root, "next", "--wait", "--exit-when-settled", "--timeout", "5s", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"waited":false`) || !strings.Contains(out, `"reason":"empty"`) {
+		t.Fatalf("settled empty: %d %s %s", code, out, stderr)
+	}
+}

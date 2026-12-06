@@ -303,7 +303,7 @@ func loadWorkspaceReads(ctx context.Context, cfg project.Config, archived, sprin
 	}
 	s.Query.Items = workspaceItems(cfg, s.Query.Items)
 	var warnings []string
-	s.Ranking, _, _, warnings = workspaceRanking(ctx, cfg, s.Query.Items, archives, stale, s.Query.Sprints, s.Query.Now)
+	s.Ranking, _, s.claims, warnings = workspaceRanking(ctx, cfg, s.Query.Items, archives, stale, s.Query.Sprints, s.Query.Now)
 	s.Warnings = append(s.Warnings, warnings...)
 	for _, e := range s.Ranking.Items {
 		s.Query.Next = append(s.Query.Next, e.Ref)

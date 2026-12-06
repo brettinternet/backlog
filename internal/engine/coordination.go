@@ -664,18 +664,28 @@ func coordinatedWrite(ctx context.Context, cfg project.Config, backend source.So
 
 // ClaimStates builds a single bulk overlay for readiness and query projections.
 func ClaimStates(ctx context.Context, items []model.Item, now time.Time) (map[model.Ref]Claim, map[model.Ref]string, error) {
+	states, matched, err := claimStatesWithInfo(ctx, items, now)
+	if err != nil {
+		return states, map[model.Ref]string{}, err
+	}
+	labels := make(map[model.Ref]string, len(matched))
+	for ref, claim := range matched {
+		labels[ref] = claimLabel(states[ref], claim, now)
+	}
+	return states, labels, nil
+}
+func claimStatesWithInfo(ctx context.Context, items []model.Item, now time.Time) (map[model.Ref]Claim, map[model.Ref]model.ClaimInfo, error) {
 	c, caller := Coordination(ctx)
 	states := map[model.Ref]Claim{}
-	labels := map[model.Ref]string{}
 	if c == nil {
-		return states, labels, fmt.Errorf("coordinator unavailable")
+		return states, nil, fmt.Errorf("coordinator unavailable")
 	}
 	claims, err := c.List(ctx)
 	if err != nil {
-		return states, labels, err
+		return states, nil, err
 	}
-	states, labels = OverlayStates(c, caller, items, claims, now)
-	return states, labels, nil
+	states, matched := ClaimOverlay(c, caller, items, claims, now)
+	return states, matched, nil
 }
 func OverlayStates(c model.Coordinator, caller model.CallerContext, items []model.Item, claims []model.ClaimInfo, now time.Time) (map[model.Ref]Claim, map[model.Ref]string) {
 	states, matched := ClaimOverlay(c, caller, items, claims, now)
