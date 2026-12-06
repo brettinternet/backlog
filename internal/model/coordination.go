@@ -69,7 +69,7 @@ type ItemSession struct {
 	Claim        *ClaimEpoch `json:"claim,omitempty"`
 	// Handoff is the session's newest handoff text.
 	Handoff string `json:"handoff,omitempty"`
-	// Ended is done, released, or lapsed; empty while the session is open.
+	// Ended is done, released, transferred, or lapsed; empty while the session is open.
 	Ended string `json:"ended,omitempty"`
 	// Contact is looked up when the session is read, never recorded.
 	Contact []ContactResult `json:"contact,omitempty"`
@@ -101,6 +101,7 @@ const (
 	ClaimUnavailable ClaimOutcome = "unavailable"
 	ClaimHeld        ClaimOutcome = "held"
 	ClaimReleased    ClaimOutcome = "released"
+	ClaimTransferred ClaimOutcome = "transferred"
 	ClaimNotHeld     ClaimOutcome = "not-held"
 	ClaimRenewed     ClaimOutcome = "renewed"
 	ClaimRunManaged  ClaimOutcome = "run-managed"
@@ -142,6 +143,9 @@ type Coordinator interface {
 	Acquire(context.Context, CallerContext, Item) ClaimResult
 	// Release must guard the mutation with the previously verified claim ID.
 	Release(context.Context, CallerContext, Item, string) ClaimResult
+	// Transfer atomically moves a previously verified claim to toSession (and
+	// optional toAgent) while keeping contextual handles under the control root.
+	Transfer(context.Context, CallerContext, Item, string, string, string) ClaimResult
 	Heartbeat(context.Context, CallerContext) ClaimResult
 	List(context.Context) ([]ClaimInfo, error)
 	// History lists retained claim epochs for one resource, oldest first.

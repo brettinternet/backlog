@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/brettinternet/backlog/internal/format"
 	"github.com/brettinternet/backlog/internal/model"
@@ -181,6 +184,120 @@ func ReleaseItem(ctx context.Context, item model.Item) (result model.ClaimResult
 	result.Claim = state.Claim
 	result.Resource = resource
 	return result
+}
+
+// TransferItem atomically transfers the caller's verified held claim on item to
+// toSession (and optional toAgent), failing closed when the claim is unheld,
+// contended, expired, run-managed, or unverifiable, or when toSession already
+// holds a claim.
+func TransferItem(ctx context.Context, item model.Item, toSession, toAgent string) (result model.ClaimResult) {
+	predecessorID := ""
+	defer func() {
+		if result.Outcome == model.ClaimTransferred {
+			recordClaimEventWithID(ctx, item, "claim.transferred", predecessorID, &result)
+		}
+	}()
+	c, caller := Coordination(ctx)
+	if c == nil {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Message: "coordination is not configured"}
+	}
+	if message := claimsUnsupported(c); message != "" {
+		return unsupportedClaim(message)
+	}
+	if err := RequireSession(caller); err != nil {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: ErrorReason(err), Message: ErrorMessage(err)}
+	}
+	toSession = strings.TrimSpace(toSession)
+	if err := RequireSession(model.CallerContext{Session: toSession}); err != nil {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: ErrorReason(err), Message: "destination " + ErrorMessage(err)}
+	}
+	toAgent = strings.TrimSpace(toAgent)
+	if toAgent != "" && !validTransferAgent(toAgent) {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "rejected", Message: "invalid destination agent"}
+	}
+	resource, err := c.Resource(item)
+	if err != nil {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Message: err.Error()}
+	}
+	caller = caller.For(resource)
+	if toSession == caller.Session {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "rejected", Resource: resource, Message: "destination session must differ from source session"}
+	}
+	if caller.Run != "" {
+		r := c.VerifyRun(ctx, caller, resource)
+		if r.Outcome != model.ClaimRunManaged {
+			return r
+		}
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "rejected", Resource: resource, Claim: r.Claim, Message: "cannot transfer a supervisor-managed run claim"}
+	}
+	state := c.InspectSession(ctx, caller)
+	switch state.State {
+	case model.SessionAbsent:
+		if holder := contendedHolder(ctx, c, resource, caller.Session); holder != nil {
+			return model.ClaimResult{Outcome: model.ClaimContended, Reason: "contention", Resource: resource, Claim: holder, Message: "resource is already claimed (holder " + holder.Agent + ")"}
+		}
+		return model.ClaimResult{Outcome: model.ClaimNotHeld, Reason: "unavailable", Resource: resource, Message: "session has no verified held claim on this item"}
+	case model.SessionHeld:
+		if state.Claim == nil || state.Claim.ID == "" {
+			return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "unavailable", Resource: resource, Message: "session ownership unresolved; no transfer attempted"}
+		}
+		if !slices.Equal(state.Claim.Resources, []string{resource}) {
+			if holder := contendedHolder(ctx, c, resource, caller.Session); holder != nil {
+				return model.ClaimResult{Outcome: model.ClaimContended, Reason: "contention", Resource: resource, Claim: holder, Message: "resource is already claimed (holder " + holder.Agent + ")"}
+			}
+			held := cmp.Or(state.Claim.Item, strings.Join(state.Claim.Resources, ", "), "another item")
+			return model.ClaimResult{Outcome: model.ClaimNotHeld, Reason: "claim-held", Resource: resource, Claim: state.Claim, Message: "session holds " + held + ", not this item"}
+		}
+	default:
+		return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "unavailable", Resource: resource, Message: cmp.Or(state.Message, "session ownership unresolved; no transfer attempted")}
+	}
+	destState := c.InspectSession(ctx, model.CallerContext{Session: toSession})
+	switch destState.State {
+	case model.SessionAbsent:
+	case model.SessionHeld:
+		held := "another item"
+		if destState.Claim != nil {
+			held = cmp.Or(destState.Claim.Item, strings.Join(destState.Claim.Resources, ", "), held)
+		}
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "claim-held", Resource: resource, Claim: destState.Claim, Message: "destination session already holds " + held}
+	case model.SessionPending:
+		return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "claim-held", Resource: resource, Claim: destState.Claim, Message: "destination session has a pending claim"}
+	default:
+		return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "unavailable", Resource: resource, Message: cmp.Or(destState.Message, "destination session ownership unresolved; no transfer attempted")}
+	}
+	predecessorID = state.Claim.ID
+	result = c.Transfer(ctx, caller, item, predecessorID, toSession, toAgent)
+	if result.Resource == "" {
+		result.Resource = resource
+	}
+	return result
+}
+
+func contendedHolder(ctx context.Context, c model.Coordinator, resource, session string) *model.ClaimInfo {
+	claims, err := c.List(ctx)
+	if err != nil {
+		return nil
+	}
+	now := time.Now()
+	for _, claim := range claims {
+		if slices.Contains(claim.Resources, resource) && claim.ExpiresAt.After(now) && claim.Session != session {
+			holder := claim
+			return &holder
+		}
+	}
+	return nil
+}
+
+func validTransferAgent(agent string) bool {
+	if len(agent) > 128 || !utf8.ValidString(agent) {
+		return false
+	}
+	for _, r := range agent {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
 }
 func Heartbeat(ctx context.Context) model.ClaimResult {
 	c, caller := Coordination(ctx)

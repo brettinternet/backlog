@@ -137,7 +137,7 @@ func eventEntries(events []hooks.Event) []Entry {
 			if c.Reason != nil {
 				entry.Detail = textutil.Line(display(c.Reason))
 			}
-		case "claim.acquired", "claim.released":
+		case "claim.acquired", "claim.released", "claim.transferred":
 			if len(e.Versions) > 0 {
 				entry.ID = "claim:" + e.Versions[0] + ":" + strings.TrimPrefix(e.Type, "claim.")
 			}
@@ -162,6 +162,9 @@ func claimEntries(claims []model.ClaimEpoch, now time.Time) []Entry {
 		out = append(out, acquired)
 		ended := base
 		ended.ID, ended.Kind = "claim:"+c.ID+":released", "claim.released"
+		if c.EndReason == "transferred" {
+			ended.ID, ended.Kind = "claim:"+c.ID+":transferred", "claim.transferred"
+		}
 		switch {
 		case !c.EndedAt.IsZero():
 			ended.Time, ended.Summary = c.EndedAt, cmp.Or(c.EndReason, "ended")

@@ -88,13 +88,14 @@ func TestItemSessionsFold(t *testing.T) {
 	claims := []model.ClaimEpoch{
 		{ID: "k1", Session: "b", Agent: "me@other", AcquiredAt: at(0), ExpiresAt: at(5)},
 		{ID: "k2", Session: "c", AcquiredAt: at(3), EndedAt: at(4), EndReason: "released"},
+		{ID: "k3", Session: "d", Agent: "pi", AcquiredAt: at(4), EndedAt: at(5), EndReason: "transferred"},
 	}
 	got := foldSessions(events, claims, at(10))
 	summary := []string{}
 	for _, s := range got {
 		summary = append(summary, s.ID+"|"+s.Agent+"|"+s.CWD+"|"+strings.Join(s.Phases, ",")+"|"+s.Ended)
 	}
-	if want := []string{"b||||lapsed", "a|claude|/wt|todo,done|done", "c|||done|released"}; !slices.Equal(summary, want) {
+	if want := []string{"b||||lapsed", "a|claude|/wt|todo,done|done", "c|||done|released", "d||||transferred"}; !slices.Equal(summary, want) {
 		t.Fatalf("sessions:\n%q\nwant\n%q", summary, want)
 	}
 	if got[0].Claim == nil || got[0].Claim.Agent != "me@other" || !got[0].LastSeen.Equal(at(0)) {
@@ -105,7 +106,7 @@ func TestItemSessionsFold(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessions, message := ItemSessions(context.Background(), cfg, model.Item{Ref: model.Ref{Source: "tasks", ID: "BL-1"}}, claims)
-	if len(sessions) != 2 || !strings.HasPrefix(message, "event history unavailable: ") {
+	if len(sessions) != 3 || !strings.HasPrefix(message, "event history unavailable: ") {
 		t.Fatalf("failed read: %+v %q", sessions, message)
 	}
 }

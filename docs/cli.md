@@ -120,7 +120,7 @@ metadata and only that section key. A missing section is `""`.
   oldest first: `{id, agent?, agentSession?, host?, cwd?, branch?, firstSeen,
   lastSeen, phases?, claim?, handoff?, ended?, contact?}`. `phases` are the
   status categories the session's events saw. `ended` is `done` (the session
-  closed the item), `released`, or `lapsed`; open sessions omit it. A
+  closed the item), `released`, `transferred`, or `lapsed`; open sessions omit it. A
   claim-only session, such as one from another host, has only `claim`. If
   events can't be read, `data.sessionsError` says why and `show` still
   succeeds. Text output adds a Sessions section, one line per session.
@@ -590,10 +590,11 @@ selection. Don't switch sessions to get past it. `--claim` without a session
 exits 2 (`session-required`). `--start` needs `--claim`; a failed start keeps
 the claim. JSON lists every attempt with separate claim and status outcomes.
 
-### `bl claim`, `bl heartbeat`, `bl release`
+### `bl claim`, `bl transfer`, `bl heartbeat`, `bl release`
 
 ```sh
 bl claim 12 --session loop-a --json
+bl transfer 12 --to-session loop-b --to-agent pi --session loop-a --json
 bl heartbeat --session loop-a --json
 bl heartbeat --session loop-a --session loop-b --json
 bl heartbeat --session loop-a -- task ci
@@ -603,13 +604,18 @@ bl release 12 --session loop-a --json
 | Result | Exit | Reason |
 | --- | --- | --- |
 | Claimed by someone else | 7 | `contention` (names the holder) |
-| Session already holds another item | 4 | `claim-held` |
+| Session or transfer destination holds another item | 4 | `claim-held` |
 | No session | 2 | `session-required` |
 | Run doesn't verify | 4 | `run-mismatch` |
-| Verified run owns the claim | 0 | outcome `run-managed`; nothing changes |
-| Release of a claim you don't hold | | outcome `not-held` |
+| Verified run owns the claim | 0 | outcome `run-managed`; nothing changes (`transfer` refuses with exit 5 `rejected`) |
+| Release of a claim you don't hold | 0 | outcome `not-held` |
+| Transfer of an unheld, expired, or unverifiable claim | 6 | `unavailable` (item is not mutated) |
 
-`claim` never waits. `heartbeat` reports `expiresAt`. Repeating `--session`
+`claim` never waits. `transfer` atomically hands a verified held claim from
+`--session` to `--to-session` (defaulting `--to-agent` to the current claim's
+agent), placing the successor's contextual handle under the control root so the
+destination session can `heartbeat`, update, and `done` the item from any linked
+worktree or MCP. `heartbeat` reports `expiresAt`. Repeating `--session`
 renews each named session in input order and returns per-session
 `data.outcomes` (attempting every session; `ok` is `false` if any fails while
 retaining all outcomes). Combining multiple `--session` flags with
@@ -623,6 +629,7 @@ renewal fails, the command doesn't run. Text output looks like
 
 ```json
 {"schemaVersion":1,"ok":false,"command":"claim","data":{"outcome":"contended","reason":"contention","message":"resource claimed (holder agent@host)","claim":{"claimId":"holder","resources":["RESOURCE"],"session":"other","agent":"agent@host","expiresAt":"2030-01-01T00:00:00Z"}},"error":{"reason":"contention","message":"resource claimed (holder agent@host)","details":{}}}
+{"schemaVersion":1,"ok":true,"command":"transfer","data":{"outcome":"transferred","resource":"RESOURCE","claim":{"claimId":"next","resources":["RESOURCE"],"session":"loop-b","agent":"pi","item":"project BL-12","expiresAt":"2030-01-01T00:00:00Z"},"expiresAt":"2030-01-01T00:00:00Z"}}
 {"schemaVersion":1,"ok":true,"command":"release","data":{"outcome":"released","resource":"RESOURCE","claim":{"claimId":"claim","resources":["RESOURCE"],"session":"loop-a","agent":"agent@host","expiresAt":"2030-01-01T00:00:00Z"}}}
 {"schemaVersion":1,"ok":true,"command":"heartbeat","data":{"outcome":"renewed","expiresAt":"2030-01-01T00:00:00Z"}}
 {"schemaVersion":1,"ok":true,"command":"heartbeat","data":{"outcomes":[{"session":"loop-a","outcome":"renewed","expiresAt":"2030-01-01T00:00:00Z"},{"session":"loop-b","outcome":"renewed","expiresAt":"2030-01-01T00:00:00Z"}]}}

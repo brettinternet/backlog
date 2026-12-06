@@ -220,7 +220,7 @@ func (c *completer) snapshot() query.Snapshot {
 
 func (c *completer) arguments(root *urfave.Command, path string, args []string, current string) []candidate {
 	switch path {
-	case "show", "history", "changes", "claim", "release", "start", "done", "edit", "renumber", "tour", "note", "comment", "handoff", "resume":
+	case "show", "history", "changes", "claim", "release", "transfer", "start", "done", "edit", "renumber", "tour", "note", "comment", "handoff", "resume":
 		if len(args) == 0 {
 			return c.ids(current)
 		}

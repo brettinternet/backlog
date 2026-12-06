@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -102,6 +103,46 @@ func claimCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		}
 		commands = append(commands, command)
 	}
+	commands = append(commands, &urfave.Command{
+		Name:      "transfer",
+		Usage:     "Transfer this session's claim on an item to another session",
+		ArgsUsage: "ID",
+		Category:  categoryCoordination,
+		Flags: []urfave.Flag{
+			&urfave.StringFlag{Name: "to-session", Usage: "Destination session ID"},
+			&urfave.StringFlag{Name: "to-agent", Usage: "Destination agent kind (defaults to current claim's agent)"},
+		},
+		Action: func(ctx context.Context, cmd *urfave.Command) error {
+			if cmd.Args().Len() != 1 {
+				return writeUsage("transfer requires exactly one ID")
+			}
+			toSession := strings.TrimSpace(cmd.String("to-session"))
+			if toSession == "" {
+				return writeUsage("transfer requires --to-session")
+			}
+			cfg, err := loadConfig(cmd, *directory)
+			if err != nil {
+				return err
+			}
+			item, e := writeItem(ctx, cfg, cmd.Args().First())
+			if e != nil {
+				return e
+			}
+			label := refsFor(cfg).ref(item.Ref, item.Ref.Source) + " "
+			result := engine.TransferItem(ctx, item, toSession, cmd.String("to-agent"))
+			if result.Reason != "" {
+				return &Error{Reason: result.Reason, Message: result.Message, Data: result}
+			}
+			if cmd.Bool("json") {
+				return success(out, cmd.Name, result)
+			}
+			text := label + string(result.Outcome) + " to " + toSession
+			if !result.ExpiresAt.IsZero() {
+				text += " until " + result.ExpiresAt.Local().Format(time.DateTime)
+			}
+			return writeLine(out, text)
+		},
+	})
 	return commands
 }
 

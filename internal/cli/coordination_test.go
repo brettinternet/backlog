@@ -944,3 +944,104 @@ esac
 		}
 	}
 }
+
+// End-to-end verification against the real Worklease CLI: a claim acquired in
+// the primary checkout and transferred to a worker session must be usable from
+// a linked worktree for heartbeat, start, and done, appear cleanly in show and
+// history, and fail closed without mutating the item when unheld or contended.
+func TestTransferAcrossLinkedWorktreeWithWorklease(t *testing.T) {
+	if _, err := exec.LookPath("worklease"); err != nil {
+		t.Skip("worklease not on PATH")
+	}
+	root := writeFixture(t)
+	enableCoordination(t, root)
+	linked := linkedCoordinationFixture(t, root)
+	wlHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WORKLEASE_HOME", filepath.Join(wlHome, "worklease"))
+	t.Setenv("WORKLEASE_PROFILE", "")
+	t.Setenv("WORKLEASE_HANDLE", "foreign")
+	t.Setenv("WORKLEASE_SESSION_ID", "foreign")
+
+	beforeItem := get(t, filepath.Join(root, "items/BL-012.md"))
+	// Unheld claim fails closed (exit 6) without mutating the item.
+	if code, out, _ := writeRun(root, "", "transfer", "12", "--to-session", "worker", "--session", "sup"); code != 6 || !strings.Contains(out, `"reason":"unavailable"`) || !strings.Contains(out, `"outcome":"not-held"`) {
+		t.Fatalf("unheld transfer: %d %s", code, out)
+	}
+	if get(t, filepath.Join(root, "items/BL-012.md")) != beforeItem {
+		t.Fatal("unheld transfer mutated item")
+	}
+
+	// Claim in primary checkout under supervisor session.
+	if code, out, stderr := writeRun(root, "", "claim", "12", "--session", "sup"); code != 0 || !strings.Contains(out, `"outcome":"acquired"`) {
+		t.Fatalf("claim: %d %s %s", code, out, stderr)
+	}
+	// Contended transfer from another session fails closed with exit 7.
+	if code, out, _ := writeRun(root, "", "transfer", "12", "--to-session", "worker", "--session", "other"); code != 7 || !strings.Contains(out, `"reason":"contention"`) {
+		t.Fatalf("contended transfer: %d %s", code, out)
+	}
+	// Transfer from sup to worker.
+	if code, out, stderr := writeRun(root, "", "transfer", "12", "--to-session", "worker", "--to-agent", "pi", "--session", "sup"); code != 0 || !strings.Contains(out, `"outcome":"transferred"`) || !strings.Contains(out, `"session":"worker"`) {
+		t.Fatalf("transfer: %d %s %s", code, out, stderr)
+	}
+	// Worker can heartbeat, start, and close the item from the linked worktree.
+	if code, out, stderr := writeRun(linked, "", "heartbeat", "--session", "worker"); code != 0 || !strings.Contains(out, `"outcome":"renewed"`) {
+		t.Fatalf("worker heartbeat in linked worktree: %d %s %s", code, out, stderr)
+	}
+	if code, out, stderr := writeRun(linked, "", "start", "12", "--session", "worker"); code != 0 || !strings.Contains(out, `"outcome":"held"`) {
+		t.Fatalf("worker start in linked worktree: %d %s %s", code, out, stderr)
+	}
+	if code, out, stderr := writeRun(linked, "", "done", "12", "--session", "worker"); code != 0 || !strings.Contains(out, `"outcome":"released"`) {
+		t.Fatalf("worker done in linked worktree: %d %s %s", code, out, stderr)
+	}
+	// Show and history both reflect the transferred supervisor session and the
+	// worker session cleanly, with claim.transferred deduplicated.
+	code, out, stderr := writeRun(linked, "", "show", "12")
+	if code != 0 {
+		t.Fatalf("show: %d %s %s", code, out, stderr)
+	}
+	var shown struct {
+		Data struct {
+			Sessions []struct {
+				ID    string `json:"id"`
+				Ended string `json:"ended"`
+			} `json:"sessions"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &shown); err != nil {
+		t.Fatalf("decode show: %v %s", err, out)
+	}
+	endedBySession := map[string]string{}
+	for _, s := range shown.Data.Sessions {
+		endedBySession[s.ID] = s.Ended
+	}
+	if endedBySession["sup"] != "transferred" || endedBySession["worker"] != "done" {
+		t.Fatalf("show sessions: %+v", endedBySession)
+	}
+	code, out, stderr = writeRun(linked, "", "history", "12")
+	if code != 0 {
+		t.Fatalf("history: %d %s %s", code, out, stderr)
+	}
+	var hist struct {
+		Data struct {
+			Entries []struct {
+				Kind    string `json:"kind"`
+				Session string `json:"session"`
+			} `json:"entries"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &hist); err != nil {
+		t.Fatalf("decode history: %v %s", err, out)
+	}
+	transferredEvents := 0
+	for _, e := range hist.Data.Entries {
+		if e.Kind == "claim.transferred" && e.Session == "sup" {
+			transferredEvents++
+		}
+	}
+	if transferredEvents != 1 {
+		t.Fatalf("expected 1 deduplicated claim.transferred entry for sup, got %d in %s", transferredEvents, out)
+	}
+}

@@ -53,6 +53,7 @@ by the configured source IDs and types for `source:` filters.
 | `changes` | `id`, `detail` | `bl changes`, `bl changes --detail` |
 | `tour` | `id`, and `file` or `tour` to store, or `remove` and optional `change` | `bl tour`, `bl tour --remove` |
 | `claim`, `release` | `id`, `session`, `run`, `agent`, `agentSession` | `bl claim`, `bl release` |
+| `transfer` | `id`, `session`, `toSession`, `toAgent`, `run`, `agent`, `agentSession` | `bl transfer` |
 | `heartbeat` | `session`, `run` | `bl heartbeat` |
 
 ```json
@@ -144,13 +145,13 @@ are always `source:id`. With coordination, a status `update` adds `transition`.
 The server never takes a session, handle, or run from its environment or an
 earlier call, because one server can outlive the agent loop that started it.
 Pass `session` (required) and `run` (optional) on every call that can claim,
-renew, or release: `next` with `claim`, `claim`, `release`, `heartbeat`, and a
-status `update` while coordination is on.
+renew, transfer, or release: `next` with `claim`, `claim`, `release`,
+`transfer`, `heartbeat`, and a status `update` while coordination is on.
 
 Events record the caller's session ([events.md](events.md#wire-format)). Pass
 `agent` (your kind, such as `claude`) and `agentSession` (your harness session
-ID; defaults to `session`) beside `session` on `next`, writes, `claim`, and
-`release`. `create`, `append`, and `criteria` also accept `session`, `agent`, and
+ID; defaults to `session`) beside `session` on `next`, writes, `claim`,
+`transfer`, and `release`. `create`, `append`, and `criteria` also accept `session`, `agent`, and
 `agentSession` for their events.
 
 `append` with `kind: "handoff"` records the session's handoff like

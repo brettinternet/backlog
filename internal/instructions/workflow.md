@@ -27,6 +27,9 @@ bl heartbeat --session S1 --session S2 --json
 Repeat `--session` on `bl heartbeat` (without `-- COMMAND`) to renew several
 sessions in one call; JSON returns `data.outcomes` in input order. Use the
 same session on subsequent calls, via BL_SESSION or the global --session flag.
+To hand a held claim from a supervisor or staging session to a worker's real
+harness session ID, run `bl transfer ID --to-session DEST [--to-agent AGENT] --session SRC --json`
+(or MCP `transfer`).
 Never invent resource keys; use the resource returned by show.
 
 Claimed selection skips confirmed contention in one ranked snapshot, holds at

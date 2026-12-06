@@ -23,6 +23,9 @@ func (contendedCoordinator) Acquire(context.Context, model.CallerContext, model.
 func (contendedCoordinator) Release(context.Context, model.CallerContext, model.Item, string) model.ClaimResult {
 	panic("unexpected release")
 }
+func (contendedCoordinator) Transfer(context.Context, model.CallerContext, model.Item, string, string, string) model.ClaimResult {
+	panic("unexpected transfer")
+}
 func (contendedCoordinator) Heartbeat(context.Context, model.CallerContext) model.ClaimResult {
 	panic("unexpected renewal")
 }

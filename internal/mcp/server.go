@@ -45,6 +45,7 @@ func New(cfg project.Config, version ...string) *Server {
 	s := &Server{cfg: cfg, coordinator: engine.NewCoordinator(cfg), server: mcp.NewServer(&mcp.Implementation{Name: "bl", Version: cmp.Or(ver, "dev")}, nil)}
 	mcp.AddTool(s.server, &mcp.Tool{Name: "claim", Description: "Claim an item with explicit caller ownership."}, s.claim)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "release", Description: "Release the caller matching claim."}, s.release)
+	mcp.AddTool(s.server, &mcp.Tool{Name: "transfer", Description: "Transfer a held claim to another session."}, s.transfer)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "heartbeat", Description: "Renew a caller-managed claim."}, s.heartbeat)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "next", Description: "Return ready backlog items in readiness order."}, s.next)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "query", Description: "Search backlog items using the bl query language."}, s.query)

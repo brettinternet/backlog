@@ -79,7 +79,7 @@ func withContact(ctx context.Context, cfg project.Config, sessions []model.ItemS
 func foldSessions(events []hooks.Event, claims []model.ClaimEpoch, now time.Time) []model.ItemSession {
 	var order []string
 	byID := map[string]*model.ItemSession{}
-	done, released := map[string]bool{}, map[string]bool{}
+	done, released, transferred := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	row := func(id string, at time.Time) *model.ItemSession {
 		s := byID[id]
 		if s == nil {
@@ -122,6 +122,8 @@ func foldSessions(events []hooks.Event, claims []model.ClaimEpoch, now time.Time
 			s.Handoff = e.Handoff
 		case e.Type == "claim.released":
 			released[s.ID] = true
+		case e.Type == "claim.transferred":
+			transferred[s.ID] = true
 		case closed == string(model.Done) || closed == string(model.Canceled):
 			done[s.ID] = true
 		}
@@ -147,10 +149,14 @@ func foldSessions(events []hooks.Event, claims []model.ClaimEpoch, now time.Time
 			s.Ended = "done"
 		case c != nil && c.EndReason == "released":
 			s.Ended = "released"
+		case c != nil && c.EndReason == "transferred":
+			s.Ended = "transferred"
 		case c != nil && (!c.EndedAt.IsZero() || !c.ExpiresAt.IsZero() && c.ExpiresAt.Before(now)):
 			s.Ended = "lapsed"
 		case c == nil && released[id]:
 			s.Ended = "released"
+		case c == nil && transferred[id]:
+			s.Ended = "transferred"
 		}
 		out = append(out, *s)
 	}

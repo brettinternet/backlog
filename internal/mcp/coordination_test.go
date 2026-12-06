@@ -58,6 +58,21 @@ func (c *callCoordinator) Release(_ context.Context, caller model.CallerContext,
 	delete(c.claims, caller.Session)
 	return model.ClaimResult{Outcome: "released"}
 }
+func (c *callCoordinator) Transfer(_ context.Context, caller model.CallerContext, item model.Item, expectedClaimID, toSession, toAgent string) model.ClaimResult {
+	claim := c.claims[caller.Session]
+	if claim == nil || claim.ID != expectedClaimID {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Message: "claim identity changed"}
+	}
+	resource, _ := c.Resource(item)
+	agent := toAgent
+	if agent == "" {
+		agent = claim.Agent
+	}
+	next := &model.ClaimInfo{ID: "transferred-" + toSession, Resources: []string{resource}, Session: toSession, Agent: agent, ExpiresAt: time.Unix(2000, 0)}
+	delete(c.claims, caller.Session)
+	c.claims[toSession] = next
+	return model.ClaimResult{Outcome: model.ClaimTransferred, Resource: resource, Claim: next, ExpiresAt: next.ExpiresAt}
+}
 func (c *callCoordinator) Heartbeat(_ context.Context, caller model.CallerContext) model.ClaimResult {
 	c.renewed = append(c.renewed, caller.Session)
 	return model.ClaimResult{Outcome: "renewed", ExpiresAt: time.Unix(2000, 0)}
@@ -183,4 +198,16 @@ func TestInterleavedExplicitOwnership(t *testing.T) {
 	if err := json.Unmarshal(data, &detail); err != nil || len(detail.Sessions) != 1 || detail.Sessions[0].Agent != "codex" || detail.Sessions[0].Ended != "released" {
 		t.Fatalf("show sessions: %s %v", data, err)
 	}
+	// MCP transfer hands a held claim to another session and fails closed on
+	// unheld or same-session transfers.
+	call("claim", map[string]any{"id": "BL-3", "session": "sup", "agent": "claude"}, false)
+	call("transfer", map[string]any{"id": "BL-3", "session": "sup", "toSession": "sup"}, true)
+	transferred := call("transfer", map[string]any{"id": "BL-3", "session": "sup", "toSession": "worker", "toAgent": "pi"}, false)
+	data, _ = json.Marshal(transferred.StructuredContent)
+	var tr model.ClaimResult
+	if err := json.Unmarshal(data, &tr); err != nil || tr.Outcome != model.ClaimTransferred || tr.Claim == nil || tr.Claim.Session != "worker" || tr.Claim.Agent != "pi" {
+		t.Fatalf("mcp transfer: %s %v", data, err)
+	}
+	// Source no longer holds BL-3; another transfer from sup fails closed with contention.
+	call("transfer", map[string]any{"id": "BL-3", "session": "sup", "toSession": "other"}, true)
 }

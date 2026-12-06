@@ -3,12 +3,15 @@ package worklease
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -412,6 +415,131 @@ func (c *Coordinator) Release(ctx context.Context, caller model.CallerContext, i
 		return mutationFailure(v, err)
 	}
 	return model.ClaimResult{Outcome: "released"}
+}
+
+func (c *Coordinator) Transfer(ctx context.Context, caller model.CallerContext, item model.Item, expectedClaimID, toSession, toAgent string) model.ClaimResult {
+	if expectedClaimID == "" {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Message: "verified claim identity required; no transfer attempted"}
+	}
+	key, err := c.Resource(item)
+	if err != nil {
+		return failure(envelope{}, err)
+	}
+	if refused := c.refuseHostLocal(ctx, item); refused != nil {
+		return *refused
+	}
+	inspected, err := c.call(ctx, caller, "handle", "inspect")
+	if err != nil || !inspected.OK ||
+		inspected.SelectorType != "contextual" ||
+		inspected.SelectorProvenance != "resolved" ||
+		inspected.SelectorSession != caller.Session ||
+		!inspected.AuthorityMatchesSelection ||
+		inspected.AuthorityID == "" ||
+		inspected.AuthorityID != inspected.SelectedAuthorityID ||
+		inspected.RecordedState != "ready" ||
+		inspected.PendingRequestPresent ||
+		inspected.RecoveryRequestPresent ||
+		inspected.HandlePath == "" ||
+		inspected.ClaimID != expectedClaimID ||
+		!slices.Equal(inspected.Resources, []string{key}) {
+		return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "unavailable", Resource: key, Message: "predecessor handle changed or is unverifiable; no transfer attempted"}
+	}
+	successorPath, ok := resolveSuccessorHandlePath(ctx, c.Config.Discovery.ControlRoot, inspected.HandlePath, caller.Session, toSession, inspected.AuthorityID)
+	if !ok {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Resource: key, Message: "cannot verify Worklease contextual handle path; transfer requires a compatible Worklease version"}
+	}
+	agent := strings.TrimSpace(toAgent)
+	if agent == "" {
+		agent = strings.TrimSpace(inspected.AgentID)
+	}
+	if agent == "" {
+		agent = strings.TrimSpace(caller.Agent)
+	}
+	if agent == "" || len(agent) > 128 || printable(agent) != agent {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "rejected", Resource: key, Message: "invalid or missing destination agent"}
+	}
+	label := workKey(c.Config.Project.ID, item.Ref.ID, key)
+	res, err := c.call(ctx, caller, "transfer", "--successor-handle", successorPath, "--to-session", toSession, "--to-agent="+agent, "--to-work-key", label)
+	if err != nil || !res.OK {
+		return mutationFailure(res, err)
+	}
+	if res.ClaimID == "" || res.SessionID != toSession || res.ExpiresAt.IsZero() {
+		return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "unavailable", Resource: key, Message: "invalid transfer grant"}
+	}
+	claim := res.wireClaim.info()
+	claim.Resources = []string{key}
+	claim.Item = label
+	return model.ClaimResult{Outcome: model.ClaimTransferred, Resource: key, Claim: claim, ExpiresAt: res.ExpiresAt}
+}
+
+// contextualHandlePath mirrors Worklease's authority-scoped contextual handle
+// naming under handlesDir so a transferred claim is found from any worktree or
+// MCP running at the control root.
+func contextualHandlePath(handlesDir, root, session, authorityID string) string {
+	encoded, _ := json.Marshal([]string{root, session, authorityID})
+	sum := sha256.Sum256(encoded)
+	return filepath.Join(handlesDir, "ctx-"+hex.EncodeToString(sum[:])+".json")
+}
+
+// resolveSuccessorHandlePath derives the destination contextual handle path
+// only after proving the predecessor handle path matches the same root and
+// authority formula. Any mismatch fails closed.
+func resolveSuccessorHandlePath(ctx context.Context, controlRoot, predecessorPath, srcSession, dstSession, authorityID string) (string, bool) {
+	cleanPred := filepath.Clean(predecessorPath)
+	handlesDir := filepath.Dir(cleanPred)
+	candidates := []string{}
+	add := func(p string) {
+		if p != "" && !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
+		}
+	}
+	if abs, err := filepath.Abs(controlRoot); err == nil {
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			if absResolved, err := filepath.Abs(resolved); err == nil {
+				add(absResolved)
+			}
+		}
+		add(abs)
+	}
+	for _, root := range candidates {
+		if contextualHandlePath(handlesDir, root, srcSession, authorityID) == cleanPred {
+			return contextualHandlePath(handlesDir, root, dstSession, authorityID), true
+		}
+	}
+	// Fallback when controlRoot is a subdirectory inside a Git worktree.
+	if top := gitTopLevel(ctx, controlRoot); top != "" {
+		if contextualHandlePath(handlesDir, top, srcSession, authorityID) == cleanPred {
+			return contextualHandlePath(handlesDir, top, dstSession, authorityID), true
+		}
+	}
+	return "", false
+}
+
+func gitTopLevel(ctx context.Context, dir string) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
+	cmd.Dir = dir
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "GIT_") {
+			cmd.Env = append(cmd.Env, e)
+		}
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	top := strings.TrimSpace(string(out))
+	if top == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(top); err == nil {
+		if abs, err := filepath.Abs(resolved); err == nil {
+			return abs
+		}
+	}
+	abs, _ := filepath.Abs(top)
+	return abs
 }
 func (c *Coordinator) Heartbeat(ctx context.Context, caller model.CallerContext) model.ClaimResult {
 	v, err := c.call(ctx, caller, "heartbeat")

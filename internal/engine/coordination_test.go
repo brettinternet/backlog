@@ -63,6 +63,20 @@ func (c *coordinator) Release(_ context.Context, _ model.CallerContext, _ model.
 	c.state = model.SessionState{State: "absent"}
 	return model.ClaimResult{Outcome: "released"}
 }
+func (c *coordinator) Transfer(_ context.Context, _ model.CallerContext, i model.Item, expectedClaimID, toSession, toAgent string) model.ClaimResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state.Claim == nil || c.state.Claim.ID != expectedClaimID {
+		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Message: "claim identity changed"}
+	}
+	agent := toAgent
+	if agent == "" {
+		agent = c.state.Claim.Agent
+	}
+	claim := &model.ClaimInfo{ID: "transferred-" + toSession, Resources: []string{i.Ref.Source + ":" + i.Ref.ID}, Session: toSession, Agent: agent, ExpiresAt: time.Unix(300, 0)}
+	c.state = model.SessionState{State: model.SessionAbsent}
+	return model.ClaimResult{Outcome: model.ClaimTransferred, Resource: i.Ref.Source + ":" + i.Ref.ID, Claim: claim, ExpiresAt: claim.ExpiresAt}
+}
 func (c *coordinator) Heartbeat(context.Context, model.CallerContext) model.ClaimResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -629,5 +643,97 @@ func TestHeartbeatSessionsOrderAndPartialFailure(t *testing.T) {
 	}
 	if !slices.Equal(c.renewed, []string{"s1", "s3"}) {
 		t.Fatalf("renewed order: %v", c.renewed)
+	}
+}
+
+type multiSessionCoordinator struct {
+	states map[string]model.SessionState
+	claims []model.ClaimInfo
+	run    model.ClaimResult
+}
+
+func (*multiSessionCoordinator) Resource(i model.Item) (string, error) {
+	return i.Ref.Source + ":" + i.Ref.ID, nil
+}
+func (c *multiSessionCoordinator) InspectSession(_ context.Context, caller model.CallerContext) model.SessionState {
+	if s, ok := c.states[caller.Session]; ok {
+		return s
+	}
+	return model.SessionState{State: model.SessionAbsent}
+}
+func (*multiSessionCoordinator) Acquire(context.Context, model.CallerContext, model.Item) model.ClaimResult {
+	panic("unexpected acquire")
+}
+func (*multiSessionCoordinator) ResumeAcquire(context.Context, model.CallerContext, model.RecoveryRef) model.ClaimResult {
+	panic("unexpected resume")
+}
+func (*multiSessionCoordinator) Release(context.Context, model.CallerContext, model.Item, string) model.ClaimResult {
+	panic("unexpected release")
+}
+func (*multiSessionCoordinator) Heartbeat(context.Context, model.CallerContext) model.ClaimResult {
+	panic("unexpected heartbeat")
+}
+func (*multiSessionCoordinator) History(context.Context, string) ([]model.ClaimEpoch, error) {
+	return nil, nil
+}
+func (c *multiSessionCoordinator) List(context.Context) ([]model.ClaimInfo, error) {
+	return slices.Clone(c.claims), nil
+}
+func (c *multiSessionCoordinator) VerifyRun(context.Context, model.CallerContext, string) model.ClaimResult {
+	return c.run
+}
+func (c *multiSessionCoordinator) Transfer(_ context.Context, caller model.CallerContext, item model.Item, expectedClaimID, toSession, toAgent string) model.ClaimResult {
+	s := c.states[caller.Session]
+	if s.Claim == nil || s.Claim.ID != expectedClaimID {
+		return model.ClaimResult{Outcome: model.ClaimUncertain, Reason: "unavailable", Message: "changed"}
+	}
+	resource, _ := c.Resource(item)
+	agent := toAgent
+	if agent == "" {
+		agent = s.Claim.Agent
+	}
+	next := &model.ClaimInfo{ID: "claim-2", Resources: []string{resource}, Session: toSession, Agent: agent, ExpiresAt: time.Now().Add(time.Hour)}
+	delete(c.states, caller.Session)
+	c.states[toSession] = model.SessionState{State: model.SessionHeld, Claim: next}
+	return model.ClaimResult{Outcome: model.ClaimTransferred, Resource: resource, Claim: next, ExpiresAt: next.ExpiresAt}
+}
+
+// TransferItem must fail closed on unheld, contended, wrong-item, unresolved,
+// occupied-destination, same-session, and run-managed claims, and succeed only
+// for a verified held claim on the item.
+func TestTransferItemFailClosedAndSuccess(t *testing.T) {
+	t.Parallel()
+	item := model.Item{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Title: "T", Status: "doing", Category: model.Active}
+	heldClaim := &model.ClaimInfo{ID: "claim-1", Resources: []string{"tasks:BL-1"}, Session: "src", Agent: "claude", ExpiresAt: time.Now().Add(time.Hour)}
+	otherClaim := &model.ClaimInfo{ID: "other", Resources: []string{"tasks:BL-2"}, Session: "src", Agent: "claude", ExpiresAt: time.Now().Add(time.Hour)}
+	contender := model.ClaimInfo{ID: "other-holder", Resources: []string{"tasks:BL-1"}, Session: "someone", Agent: "codex", ExpiresAt: time.Now().Add(time.Hour)}
+	for _, tc := range []struct {
+		name        string
+		caller      model.CallerContext
+		toSession   string
+		toAgent     string
+		coord       *multiSessionCoordinator
+		wantOutcome model.ClaimOutcome
+		wantReason  string
+	}{
+		{"unheld", model.CallerContext{Session: "src"}, "dst", "", &multiSessionCoordinator{states: map[string]model.SessionState{}}, model.ClaimNotHeld, "unavailable"},
+		{"contended", model.CallerContext{Session: "src"}, "dst", "", &multiSessionCoordinator{states: map[string]model.SessionState{}, claims: []model.ClaimInfo{contender}}, model.ClaimContended, "contention"},
+		{"src-holds-other", model.CallerContext{Session: "src"}, "dst", "", &multiSessionCoordinator{states: map[string]model.SessionState{"src": {State: model.SessionHeld, Claim: otherClaim}}}, model.ClaimNotHeld, "claim-held"},
+		{"unresolved", model.CallerContext{Session: "src"}, "dst", "", &multiSessionCoordinator{states: map[string]model.SessionState{"src": {State: model.SessionUnresolved, Message: "corrupt"}}}, model.ClaimUncertain, "unavailable"},
+		{"dest-holds-other", model.CallerContext{Session: "src"}, "dst", "", &multiSessionCoordinator{states: map[string]model.SessionState{"src": {State: model.SessionHeld, Claim: heldClaim}, "dst": {State: model.SessionHeld, Claim: otherClaim}}}, model.ClaimUnavailable, "claim-held"},
+		{"same-session", model.CallerContext{Session: "src"}, "src", "", &multiSessionCoordinator{states: map[string]model.SessionState{"src": {State: model.SessionHeld, Claim: heldClaim}}}, model.ClaimUnavailable, "rejected"},
+		{"run-managed", model.CallerContext{Session: "src", Run: "r1"}, "dst", "", &multiSessionCoordinator{run: model.ClaimResult{Outcome: model.ClaimRunManaged, Claim: heldClaim}}, model.ClaimUnavailable, "rejected"},
+		{"success", model.CallerContext{Session: "src"}, "dst", "pi", &multiSessionCoordinator{states: map[string]model.SessionState{"src": {State: model.SessionHeld, Claim: heldClaim}}}, model.ClaimTransferred, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := engine.WithCoordination(context.Background(), tc.coord, tc.caller)
+			got := engine.TransferItem(ctx, item, tc.toSession, tc.toAgent)
+			if got.Outcome != tc.wantOutcome || got.Reason != tc.wantReason {
+				t.Fatalf("got outcome=%q reason=%q (%s), want outcome=%q reason=%q", got.Outcome, got.Reason, got.Message, tc.wantOutcome, tc.wantReason)
+			}
+			if tc.wantOutcome == model.ClaimTransferred && (got.Claim == nil || got.Claim.Session != "dst" || got.Claim.Agent != "pi") {
+				t.Fatalf("transferred claim: %+v", got.Claim)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -335,4 +336,95 @@ func TestHistoryKeepsReleasedClaims(t *testing.T) {
 	if current.Session != "loop-b" || !current.EndedAt.IsZero() || !current.ExpiresAt.Equal(time.Date(2030, 1, 2, 0, 15, 0, 0, time.UTC)) {
 		t.Fatalf("open epoch: %+v", current)
 	}
+}
+
+// Transfer must derive the destination's authority-scoped contextual handle
+// under the control root only after proving the predecessor handle matches the
+// same formula; a mismatched layout or changed claim ID must fail closed
+// without invoking worklease transfer.
+func TestTransferDerivesControlRootSuccessorHandle(t *testing.T) {
+	item := model.Item{Ref: model.Ref{Source: "tasks", ID: "BL-12"}}
+	root := t.TempDir()
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := project.Config{
+		Settings:  project.Settings{Project: project.ProjectConfig{ID: "github.com/acme/repo"}, Sources: []project.SourceConfig{{ID: "tasks", Type: "native"}}},
+		Discovery: project.Discovery{ControlRoot: root},
+	}
+	key, err := New(cfg).Resource(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlesDir := filepath.Join(t.TempDir(), "handles")
+	srcHandle := contextualHandlePath(handlesDir, resolvedRoot, "loop", "authority")
+	dstHandle := contextualHandlePath(handlesDir, resolvedRoot, "worker", "authority")
+	inspectOK := func(claimID, handlePath string) map[string]any {
+		return successFixture(map[string]any{
+			"claimId": claimID, "authorityId": "authority", "selectedAuthorityId": "authority",
+			"authorityMatchesSelection": true, "selectorType": "contextual",
+			"selectorProvenance": "resolved", "selectorSession": "loop",
+			"recordedState": "ready", "resources": []string{key},
+			"handlePath": handlePath, "agentId": "claude",
+		})
+	}
+	transferResp := successFixture(map[string]any{
+		"claimId": "next-claim", "authorityId": "authority", "sessionId": "worker",
+		"agentId": "pi", "expiresAt": "2030-01-01T00:15:00Z",
+	})
+	plan := []step{
+		{command("handle", "inspect"), inspectOK("claim-1", srcHandle)},
+		{[]string{"--json", "transfer", "--successor-handle", dstHandle, "--to-session", "worker", "--to-agent=pi", "--to-work-key", "github.com/acme/repo BL-12", "--session", "loop"}, transferResp},
+	}
+	c := cliFixtureWithConfig(t, cfg, plan)
+	got := c.Transfer(context.Background(), model.CallerContext{Session: "loop"}, item, "claim-1", "worker", "pi")
+	if got.Outcome != model.ClaimTransferred || got.Reason != "" || got.Claim == nil || got.Claim.ID != "next-claim" || got.Claim.Session != "worker" || got.Claim.Agent != "pi" || !slices.Equal(got.Claim.Resources, []string{key}) {
+		t.Fatalf("transfer result: %+v", got)
+	}
+
+	// Incompatible handle path fails closed without calling worklease transfer.
+	badPath := filepath.Join(handlesDir, "ctx-unknown-format.json")
+	cBad := cliFixtureWithConfig(t, cfg, []step{{command("handle", "inspect"), inspectOK("claim-1", badPath)}})
+	if res := cBad.Transfer(context.Background(), model.CallerContext{Session: "loop"}, item, "claim-1", "worker", "pi"); res.Outcome != model.ClaimUnavailable || res.Reason != "unavailable" {
+		t.Fatalf("mismatched handle path did not fail closed: %+v", res)
+	}
+
+	// Replaced predecessor claim fails closed without calling worklease transfer.
+	cChanged := cliFixtureWithConfig(t, cfg, []step{{command("handle", "inspect"), inspectOK("claim-replaced", srcHandle)}})
+	if res := cChanged.Transfer(context.Background(), model.CallerContext{Session: "loop"}, item, "claim-1", "worker", "pi"); res.Outcome != model.ClaimUncertain || res.Reason != "unavailable" {
+		t.Fatalf("replaced claim did not fail closed: %+v", res)
+	}
+}
+
+func cliFixtureWithConfig(t *testing.T, cfg project.Config, steps []step) *Coordinator {
+	t.Helper()
+	dir := t.TempDir()
+	planPath := filepath.Join(dir, "plan.json")
+	raw, err := json.Marshal(map[string]any{"root": cfg.Discovery.ControlRoot, "steps": steps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile("testdata/cli.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "worklease")
+	if err := os.WriteFile(bin, script, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BL_FAKE_PLAN", planPath)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WORKLEASE_SESSION_ID", "leaked")
+	t.Setenv("WORKLEASE_HANDLE", "leaked")
+	t.Setenv("WORKLEASE_RUN_ID", "leaked")
+	t.Cleanup(func() {
+		if failure, err := os.ReadFile(planPath + ".failure"); err == nil {
+			t.Fatalf("fake worklease rejected invocation: %s", failure)
+		}
+	})
+	return New(cfg)
 }

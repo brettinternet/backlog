@@ -16,6 +16,14 @@ type ClaimArgs struct {
 	Run     string `json:"run,omitempty"`
 	AgentArgs
 }
+type TransferArgs struct {
+	ID        string `json:"id"`
+	Session   string `json:"session"`
+	ToSession string `json:"toSession" jsonschema:"Destination session ID."`
+	ToAgent   string `json:"toAgent,omitempty" jsonschema:"Destination agent kind; defaults to the current claim's agent."`
+	Run       string `json:"run,omitempty"`
+	AgentArgs
+}
 type HeartbeatArgs struct {
 	Session string `json:"session"`
 	Run     string `json:"run,omitempty"`
@@ -26,6 +34,18 @@ func (s *Server) claim(ctx context.Context, _ *sdk.CallToolRequest, args ClaimAr
 }
 func (s *Server) release(ctx context.Context, _ *sdk.CallToolRequest, args ClaimArgs) (*sdk.CallToolResult, any, error) {
 	return s.coordinate(ctx, args, true)
+}
+func (s *Server) transfer(ctx context.Context, _ *sdk.CallToolRequest, args TransferArgs) (*sdk.CallToolResult, any, error) {
+	caller := callerContext(args.Session, args.Run, args.AgentArgs)
+	if err := engine.RequireSession(caller); err != nil {
+		return failed[any](reason(err), err.Error())
+	}
+	ctx = engine.WithClaimEvents(engine.WithEventOrigin(engine.WithCoordination(ctx, s.coordinator, caller), "mcp"), s.cfg)
+	item, err := readItem(ctx, s.cfg, args.ID)
+	if err != nil {
+		return failed[any](reason(err), err.Error())
+	}
+	return claimResponse(engine.TransferItem(ctx, item, args.ToSession, args.ToAgent))
 }
 func (s *Server) coordinate(ctx context.Context, args ClaimArgs, release bool) (*sdk.CallToolResult, any, error) {
 	caller := callerContext(args.Session, args.Run, args.AgentArgs)

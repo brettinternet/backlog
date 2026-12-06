@@ -30,10 +30,11 @@ func TestComposeIsolatesProvidersAndGroupsSessions(t *testing.T) {
 				{ID: "event:1", Time: at(1), Kind: "item.created", Summary: "created"},
 				{ID: "claim:c1:acquired", Time: at(2), Kind: "claim.acquired", Session: "s1", Summary: "acquired"},
 				{ID: "event:3", Time: at(3), Kind: "item.updated", Session: "s1", Summary: "status todo → doing"},
+				{ID: "claim:c1:transferred", Time: at(5), Kind: "claim.transferred", Session: "s1", Summary: "transferred"},
 			}, nil
 		}},
 		Provider{Name: "claims", Load: func(context.Context) ([]Entry, error) {
-			return claimEntries([]model.ClaimEpoch{{ID: "c1", Session: "s1", AcquiredAt: at(2), EndedAt: at(5), EndReason: "released"}}, at(9)), nil
+			return claimEntries([]model.ClaimEpoch{{ID: "c1", Session: "s1", AcquiredAt: at(2), EndedAt: at(5), EndReason: "transferred"}}, at(9)), nil
 		}},
 		Provider{Name: "sessions", Load: func(context.Context) ([]Entry, error) {
 			return []Entry{{ID: "session:s1", Time: at(2), Kind: "session", Session: "s1", Span: &Span{Start: at(2), End: at(5), State: "released"}, Summary: "claude"}}, nil
@@ -48,7 +49,7 @@ func TestComposeIsolatesProvidersAndGroupsSessions(t *testing.T) {
 	for _, e := range result.Entries {
 		ids = append(ids, e.ID+"<"+e.Group)
 	}
-	want := []string{"event:1<", "session:s1<", "claim:c1:acquired<session:s1", "event:3<session:s1", "claim:c1:released<session:s1", "p:1<"}
+	want := []string{"event:1<", "session:s1<", "claim:c1:acquired<session:s1", "event:3<session:s1", "claim:c1:transferred<session:s1", "p:1<"}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("entries\n got %v\nwant %v", ids, want)
 	}
