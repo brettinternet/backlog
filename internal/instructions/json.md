@@ -47,7 +47,8 @@ Login reasons need a person to run `bl auth login`; rate-limited reports
 error.details.retryAt.
 
 Session-required (2), claim-held/run-mismatch (4), and contention (7) are
-coordination reasons. Claim/release/heartbeat return separate claim outcomes;
+coordination reasons. Claim/release/heartbeat return separate claim outcomes
+(repeating --session on heartbeat returns data.outcomes in input order);
 status writes include transition.status and transition.claim. Show includes
 resource and claim history (claims, or claimsError) when coordination is enabled. Redacted provider membership is unknown,
 never permission to write or acquire again.

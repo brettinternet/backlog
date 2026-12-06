@@ -21,9 +21,11 @@ renews while it runs; bl exits with the command's status:
 
 ```sh
 bl heartbeat --session SESSION -- task ci
+bl heartbeat --session S1 --session S2 --json
 ```
 
-Use the
+Repeat `--session` on `bl heartbeat` (without `-- COMMAND`) to renew several
+sessions in one call; JSON returns `data.outcomes` in input order. Use the
 same session on subsequent calls, via BL_SESSION or the global --session flag.
 Never invent resource keys; use the resource returned by show.
 

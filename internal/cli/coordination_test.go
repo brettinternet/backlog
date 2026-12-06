@@ -782,3 +782,165 @@ func TestProviderRemoteAuthority(t *testing.T) {
 		t.Fatalf("doctor with host-local ID and remote profile: %d %s", code, out)
 	}
 }
+
+// Multi-session heartbeat renews every named session in input order, preserves
+// all outcomes on partial failure, keeps single-session output unchanged, and
+// rejects combining multiple --session flags with -- COMMAND.
+func TestHeartbeatMultiSessionAndValidation(t *testing.T) {
+	testkit.Unix(t, "a shell-script Worklease fake")
+	root := writeFixture(t)
+	enableCoordination(t, root)
+	script := `#!/bin/sh
+set -eu
+op="$2"
+session=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--session" ]; then session="$arg"; fi
+  prev="$arg"
+done
+case "$op" in
+handle)
+  case "$session" in
+    s1) printf '{"schemaVersion":2,"ok":true,"claimId":"c1","authorityId":"a","selectedAuthorityId":"a","authorityMatchesSelection":true,"selectorType":"contextual","selectorProvenance":"resolved","selectorSession":"s1","recordedState":"ready","resources":["r1"]}\n';;
+    s2) printf '{"schemaVersion":2,"ok":true,"claimId":"c2","authorityId":"a","selectedAuthorityId":"a","authorityMatchesSelection":true,"selectorType":"contextual","selectorProvenance":"resolved","selectorSession":"s2","recordedState":"ready","resources":["r2"]}\n';;
+    "a,b") printf '{"schemaVersion":2,"ok":true,"claimId":"cab","authorityId":"a","selectedAuthorityId":"a","authorityMatchesSelection":true,"selectorType":"contextual","selectorProvenance":"resolved","selectorSession":"a,b","recordedState":"ready","resources":["rab"]}\n';;
+    *) printf '{"schemaVersion":2,"ok":false,"error":{"reason":"handle-malformed","message":"handle is missing"}}\n'; exit 2;;
+  esac;;
+status|verify)
+  case "$session" in
+    s1) printf '{"schemaVersion":2,"ok":true,"claim":{"claimId":"c1","resources":["r1"],"authorityId":"a","sessionId":"s1","agentId":"agent@host","expiresAt":"2030-01-01T00:00:00Z","active":true}}\n';;
+    s2) printf '{"schemaVersion":2,"ok":true,"claim":{"claimId":"c2","resources":["r2"],"authorityId":"a","sessionId":"s2","agentId":"agent@host","expiresAt":"2030-01-02T00:00:00Z","active":true}}\n';;
+    "a,b") printf '{"schemaVersion":2,"ok":true,"claim":{"claimId":"cab","resources":["rab"],"authorityId":"a","sessionId":"a,b","agentId":"agent@host","expiresAt":"2030-01-03T00:00:00Z","active":true}}\n';;
+    *) exit 2;;
+  esac;;
+runs)
+  printf '{"schemaVersion":2,"ok":true,"runs":[]}\n';;
+heartbeat)
+  case "$session" in
+    s1) printf '{"schemaVersion":2,"ok":true,"receipt":{"result":{"expiresAt":"2030-01-01T00:00:00Z"}}}\n';;
+    s2) printf '{"schemaVersion":2,"ok":true,"receipt":{"result":{"expiresAt":"2030-01-02T00:00:00Z"}}}\n';;
+    "a,b") printf '{"schemaVersion":2,"ok":true,"receipt":{"result":{"expiresAt":"2030-01-03T00:00:00Z"}}}\n';;
+    *) exit 2;;
+  esac;;
+*) exit 1;;
+esac
+`
+	bin := t.TempDir()
+	path := filepath.Join(bin, "worklease")
+	put(t, path, script)
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	type outcomeJSON struct {
+		Session   string `json:"session"`
+		Outcome   string `json:"outcome"`
+		Reason    string `json:"reason"`
+		Message   string `json:"message"`
+		ExpiresAt string `json:"expiresAt"`
+	}
+	type multiEnvelope struct {
+		OK      bool   `json:"ok"`
+		Command string `json:"command"`
+		Data    struct {
+			Outcomes []outcomeJSON `json:"outcomes"`
+		} `json:"data"`
+		Error *struct {
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+
+	// All-renewed multi-session JSON.
+	code, out, stderr := writeRun(root, "", "heartbeat", "--session", "s2", "--session", "s1")
+	if code != 0 || stderr != "" {
+		t.Fatalf("all-renewed json: %d %s %s", code, out, stderr)
+	}
+	var all multiEnvelope
+	if err := json.Unmarshal([]byte(out), &all); err != nil {
+		t.Fatalf("decode all-renewed: %v %s", err, out)
+	}
+	if !all.OK || all.Command != "heartbeat" || all.Error != nil || len(all.Data.Outcomes) != 2 {
+		t.Fatalf("all-renewed envelope: %+v", all)
+	}
+	if all.Data.Outcomes[0].Session != "s2" || all.Data.Outcomes[0].Outcome != "renewed" || all.Data.Outcomes[0].ExpiresAt != "2030-01-02T00:00:00Z" ||
+		all.Data.Outcomes[1].Session != "s1" || all.Data.Outcomes[1].Outcome != "renewed" || all.Data.Outcomes[1].ExpiresAt != "2030-01-01T00:00:00Z" {
+		t.Fatalf("all-renewed order/values: %+v", all.Data.Outcomes)
+	}
+
+	// All-renewed multi-session text output.
+	code, out, stderr = runCLI(root, "heartbeat", "--session", "s1", "--session", "s2")
+	if code != 0 || stderr != "" {
+		t.Fatalf("all-renewed text: %d %s %s", code, out, stderr)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "s1: renewed until ") || !strings.HasPrefix(lines[1], "s2: renewed until ") {
+		t.Fatalf("all-renewed text lines: %q", out)
+	}
+
+	// Partial failure retains all outcomes in input order and sets ok: false.
+	code, out, stderr = writeRun(root, "", "heartbeat", "--session", "s1", "--session", "missing", "--session", "s2")
+	if code != 6 || stderr != "" {
+		t.Fatalf("partial failure json: %d %s %s", code, out, stderr)
+	}
+	var partial multiEnvelope
+	if err := json.Unmarshal([]byte(out), &partial); err != nil {
+		t.Fatalf("decode partial: %v %s", err, out)
+	}
+	if partial.OK || partial.Error == nil || partial.Error.Reason != "unavailable" || len(partial.Data.Outcomes) != 3 {
+		t.Fatalf("partial envelope: %+v", partial)
+	}
+	if partial.Data.Outcomes[0].Session != "s1" || partial.Data.Outcomes[0].Outcome != "renewed" ||
+		partial.Data.Outcomes[1].Session != "missing" || partial.Data.Outcomes[1].Outcome != "unavailable" || partial.Data.Outcomes[1].Reason != "unavailable" ||
+		partial.Data.Outcomes[2].Session != "s2" || partial.Data.Outcomes[2].Outcome != "renewed" {
+		t.Fatalf("partial outcomes: %+v", partial.Data.Outcomes)
+	}
+
+	// Partial failure text output prints each session line and exits with the first error.
+	code, out, stderr = runCLI(root, "heartbeat", "--session", "s1", "--session", "missing", "--session", "s2")
+	if code != 6 || !strings.Contains(stderr, "session has no verified held claim") {
+		t.Fatalf("partial failure text: %d %q %q", code, out, stderr)
+	}
+	lines = strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "s1: renewed until ") || lines[1] != "missing: session has no verified held claim" || !strings.HasPrefix(lines[2], "s2: renewed until ") {
+		t.Fatalf("partial text lines: %q", out)
+	}
+
+	// Single-session keeps flat JSON (no outcomes wrapper), overrides BL_SESSION,
+	// and does not split commas inside a session ID.
+	for _, tc := range []struct {
+		args    []string
+		expires string
+	}{
+		{[]string{"heartbeat", "--session", "s1"}, "2030-01-01T00:00:00Z"},
+		{[]string{"--session", "s1", "heartbeat"}, "2030-01-01T00:00:00Z"},
+		{[]string{"heartbeat", "--session", "a,b"}, "2030-01-03T00:00:00Z"},
+	} {
+		code, out, stderr = writeRun(root, "", tc.args...)
+		if code != 0 || stderr != "" || strings.Contains(out, `"outcomes"`) || !strings.Contains(out, `"outcome":"renewed"`) || !strings.Contains(out, tc.expires) {
+			t.Fatalf("single-session %v: %d %s %s", tc.args, code, out, stderr)
+		}
+	}
+	code, out, stderr = runCLI(root, "heartbeat", "--session", "s1")
+	if code != 0 || stderr != "" || !strings.HasPrefix(out, "renewed until ") {
+		t.Fatalf("single-session text: %d %q %q", code, out, stderr)
+	}
+
+	// Usage validation: multiple --session flags with -- COMMAND fails with exit 2
+	// and never runs the command.
+	marker := filepath.Join(t.TempDir(), "ran")
+	for _, args := range [][]string{
+		{"heartbeat", "--session", "s1", "--session", "s2", "--", "sh", "-c", "echo ran > " + marker},
+		{"--session", "s1", "heartbeat", "--session", "s2", "--", "sh", "-c", "echo ran > " + marker},
+	} {
+		code, out, stderr = writeRun(root, "", args...)
+		if code != 2 || stderr != "" || !strings.Contains(out, `"reason":"usage"`) {
+			t.Fatalf("multi+command %v: %d %s %s", args, code, out, stderr)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("multi+command %v executed command", args)
+		}
+	}
+}

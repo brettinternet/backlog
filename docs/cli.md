@@ -584,6 +584,7 @@ the claim. JSON lists every attempt with separate claim and status outcomes.
 ```sh
 bl claim 12 --session loop-a --json
 bl heartbeat --session loop-a --json
+bl heartbeat --session loop-a --session loop-b --json
 bl heartbeat --session loop-a -- task ci
 bl release 12 --session loop-a --json
 ```
@@ -597,18 +598,23 @@ bl release 12 --session loop-a --json
 | Verified run owns the claim | 0 | outcome `run-managed`; nothing changes |
 | Release of a claim you don't hold | | outcome `not-held` |
 
-`claim` never waits. `heartbeat` reports `expiresAt`. With `-- COMMAND`, it
-renews, runs the command with bl's streams, renews again at half the remaining
-lease until the command exits, and exits with the command's status. A failed
-renewal warns on stderr and retries sooner, never stopping the command; after the
-lease lapses it stops renewing. If the first renewal fails, the command doesn't
-run. Text output looks like
+`claim` never waits. `heartbeat` reports `expiresAt`. Repeating `--session`
+renews each named session in input order and returns per-session
+`data.outcomes` (attempting every session; `ok` is `false` if any fails while
+retaining all outcomes). Combining multiple `--session` flags with
+`-- COMMAND` fails with a usage error (exit 2). With a single session and
+`-- COMMAND`, `heartbeat` renews, runs the command with bl's streams, renews
+again at half the remaining lease until the command exits, and exits with the
+command's status. A failed renewal warns on stderr and retries sooner, never
+stopping the command; after the lease lapses it stops renewing. If the first
+renewal fails, the command doesn't run. Text output looks like
 `BL-12 acquired until 2030-01-01 00:00:00`.
 
 ```json
 {"schemaVersion":1,"ok":false,"command":"claim","data":{"outcome":"contended","reason":"contention","message":"resource claimed (holder agent@host)","claim":{"claimId":"holder","resources":["RESOURCE"],"session":"other","agent":"agent@host","expiresAt":"2030-01-01T00:00:00Z"}},"error":{"reason":"contention","message":"resource claimed (holder agent@host)","details":{}}}
 {"schemaVersion":1,"ok":true,"command":"release","data":{"outcome":"released","resource":"RESOURCE","claim":{"claimId":"claim","resources":["RESOURCE"],"session":"loop-a","agent":"agent@host","expiresAt":"2030-01-01T00:00:00Z"}}}
 {"schemaVersion":1,"ok":true,"command":"heartbeat","data":{"outcome":"renewed","expiresAt":"2030-01-01T00:00:00Z"}}
+{"schemaVersion":1,"ok":true,"command":"heartbeat","data":{"outcomes":[{"session":"loop-a","outcome":"renewed","expiresAt":"2030-01-01T00:00:00Z"},{"session":"loop-b","outcome":"renewed","expiresAt":"2030-01-01T00:00:00Z"}]}}
 ```
 
 ### Status changes

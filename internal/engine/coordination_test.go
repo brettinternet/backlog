@@ -580,3 +580,54 @@ func TestStatusEntryResolvesPerSource(t *testing.T) {
 		t.Fatalf("entry write: %v status=%q", err, backend.current().Status)
 	}
 }
+
+type sessionCoordinator struct {
+	*coordinator
+	held    map[string]time.Time
+	renewed []string
+}
+
+func (c *sessionCoordinator) InspectSession(_ context.Context, caller model.CallerContext) model.SessionState {
+	if exp, ok := c.held[caller.Session]; ok {
+		return model.SessionState{State: model.SessionHeld, Claim: &model.ClaimInfo{ID: "claim-" + caller.Session, Session: caller.Session, ExpiresAt: exp}}
+	}
+	return model.SessionState{State: model.SessionAbsent}
+}
+
+func (c *sessionCoordinator) Heartbeat(_ context.Context, caller model.CallerContext) model.ClaimResult {
+	c.renewed = append(c.renewed, caller.Session)
+	return model.ClaimResult{Outcome: model.ClaimRenewed, ExpiresAt: c.held[caller.Session]}
+}
+
+// Multi-session heartbeat must attempt every named session in input order and
+// keep renewing remaining sessions after an individual failure.
+func TestHeartbeatSessionsOrderAndPartialFailure(t *testing.T) {
+	t.Parallel()
+	t1 := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC)
+	c := &sessionCoordinator{
+		coordinator: &coordinator{},
+		held:        map[string]time.Time{"s1": t1, "s3": t2},
+	}
+	ctx := engine.WithCoordination(context.Background(), c, model.CallerContext{Session: "ignored"})
+
+	outcomes := engine.HeartbeatSessions(ctx, []string{"s1", "missing", "", "s3"})
+	if len(outcomes) != 4 {
+		t.Fatalf("got %d outcomes: %+v", len(outcomes), outcomes)
+	}
+	if outcomes[0].Session != "s1" || outcomes[0].Outcome != model.ClaimRenewed || !outcomes[0].ExpiresAt.Equal(t1) || outcomes[0].Reason != "" {
+		t.Fatalf("outcomes[0]: %+v", outcomes[0])
+	}
+	if outcomes[1].Session != "missing" || outcomes[1].Outcome != model.ClaimUnavailable || outcomes[1].Reason != "unavailable" {
+		t.Fatalf("outcomes[1]: %+v", outcomes[1])
+	}
+	if outcomes[2].Session != "" || outcomes[2].Outcome != model.ClaimUnavailable || outcomes[2].Reason != "session-required" {
+		t.Fatalf("outcomes[2]: %+v", outcomes[2])
+	}
+	if outcomes[3].Session != "s3" || outcomes[3].Outcome != model.ClaimRenewed || !outcomes[3].ExpiresAt.Equal(t2) || outcomes[3].Reason != "" {
+		t.Fatalf("outcomes[3]: %+v", outcomes[3])
+	}
+	if !slices.Equal(c.renewed, []string{"s1", "s3"}) {
+		t.Fatalf("renewed order: %v", c.renewed)
+	}
+}

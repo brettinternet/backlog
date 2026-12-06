@@ -203,6 +203,28 @@ func Heartbeat(ctx context.Context) model.ClaimResult {
 	return c.Heartbeat(ctx, caller)
 }
 
+// HeartbeatOutcome pairs a named session with its renewal result.
+type HeartbeatOutcome struct {
+	Session string `json:"session"`
+	model.ClaimResult
+}
+
+// HeartbeatSessions renews each named session in input order without stopping
+// on individual failures.
+func HeartbeatSessions(ctx context.Context, sessions []string) []HeartbeatOutcome {
+	c, base := Coordination(ctx)
+	outcomes := make([]HeartbeatOutcome, 0, len(sessions))
+	for _, session := range sessions {
+		caller := base
+		caller.Session = session
+		outcomes = append(outcomes, HeartbeatOutcome{
+			Session:     session,
+			ClaimResult: Heartbeat(WithCoordination(ctx, c, caller)),
+		})
+	}
+	return outcomes
+}
+
 // ClaimKey names a held claim: its session, and its project in a workspace.
 type ClaimKey struct{ Project, Session string }
 

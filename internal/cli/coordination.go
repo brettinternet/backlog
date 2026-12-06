@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
@@ -16,6 +17,21 @@ import (
 	urfave "github.com/urfave/cli/v3"
 )
 
+type heartbeatData struct {
+	Outcomes []engine.HeartbeatOutcome `json:"outcomes"`
+}
+
+func heartbeatSessions(cmd *urfave.Command) []string {
+	var sessions []string
+	if root := cmd.Root(); root != nil && root != cmd && root.IsSet("session") {
+		sessions = append(sessions, root.String("session"))
+	}
+	if slices.Contains(cmd.LocalFlagNames(), "session") {
+		sessions = append(sessions, cmd.StringSlice("session")...)
+	}
+	return sessions
+}
+
 func claimCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urfave.Command {
 	commands := []*urfave.Command{}
 	for _, c := range [][3]string{
@@ -23,9 +39,16 @@ func claimCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		{"release", "Release this session's claim on an item", "ID"},
 		{"heartbeat", "Renew this session's claim, or keep renewing it while COMMAND runs", "[-- COMMAND [ARGS...]]"},
 	} {
-		commands = append(commands, &urfave.Command{Name: c[0], Usage: c[1], ArgsUsage: c[2], Category: categoryCoordination, Action: func(ctx context.Context, cmd *urfave.Command) error {
+		command := &urfave.Command{Name: c[0], Usage: c[1], ArgsUsage: c[2], Category: categoryCoordination, Action: func(ctx context.Context, cmd *urfave.Command) error {
 			if cmd.Name != "heartbeat" && cmd.Args().Len() != 1 {
 				return writeUsage(cmd.Name + " requires exactly one ID")
+			}
+			var sessions []string
+			if cmd.Name == "heartbeat" {
+				sessions = heartbeatSessions(cmd)
+				if len(sessions) > 1 && cmd.Args().Len() != 0 {
+					return writeUsage("heartbeat with multiple --session flags does not accept a command")
+				}
 			}
 			cfg, err := loadConfig(cmd, *directory)
 			if err != nil {
@@ -34,6 +57,14 @@ func claimCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 			var result model.ClaimResult
 			var label string
 			if cmd.Name == "heartbeat" {
+				if len(sessions) > 1 {
+					return runMultiHeartbeat(ctx, cmd, sessions, out)
+				}
+				if len(sessions) == 1 && sessions[0] != "" {
+					coord, caller := engine.Coordination(ctx)
+					caller.Session = sessions[0]
+					ctx = engine.WithCoordination(ctx, coord, caller)
+				}
 				result = engine.Heartbeat(ctx)
 				if result.Reason == "" && cmd.Args().Len() != 0 {
 					return renewWhile(ctx, result.ExpiresAt, cmd.Args().Slice(), in, out, errOut)
@@ -61,9 +92,50 @@ func claimCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 				text += " until " + result.ExpiresAt.Local().Format(time.DateTime)
 			}
 			return writeLine(out, text)
-		}})
+		}}
+		if c[0] == "heartbeat" {
+			// Session IDs are opaque strings, so a comma must not split one --session into several.
+			command.DisableSliceFlagSeparator = true
+			command.Flags = []urfave.Flag{
+				&urfave.StringSliceFlag{Name: "session", Usage: "Coordinate as session `ID` (repeatable without -- COMMAND; default: $BL_SESSION, then $WORKLEASE_SESSION_ID)"},
+			}
+		}
+		commands = append(commands, command)
 	}
 	return commands
+}
+
+func runMultiHeartbeat(ctx context.Context, cmd *urfave.Command, sessions []string, out io.Writer) error {
+	outcomes := engine.HeartbeatSessions(ctx, sessions)
+	data := heartbeatData{Outcomes: outcomes}
+	var first *Error
+	for _, o := range outcomes {
+		if o.Reason != "" && first == nil {
+			first = &Error{Reason: o.Reason, Message: o.Message}
+		}
+		if !cmd.Bool("json") {
+			line := o.Session + ": "
+			if o.Reason != "" {
+				line += o.Message
+			} else {
+				line += string(o.Outcome)
+				if !o.ExpiresAt.IsZero() {
+					line += " until " + o.ExpiresAt.Local().Format(time.DateTime)
+				}
+			}
+			if err := writeLine(out, line); err != nil {
+				return err
+			}
+		}
+	}
+	if first != nil {
+		first.Data = data
+		return first
+	}
+	if cmd.Bool("json") {
+		return success(out, cmd.Name, data)
+	}
+	return nil
 }
 
 // exitStatus carries a child's exit code through Run without an error message.
