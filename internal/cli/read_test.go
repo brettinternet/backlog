@@ -89,6 +89,78 @@ func TestWorkspaceReadFlags(t *testing.T) {
 	if code != 0 || stderr != "" || !strings.Contains(out, `"id":"BL-012"`) {
 		t.Fatalf("workspace claim query: %d %s %s", code, out, stderr)
 	}
+
+	// Multi-project workspaces must expose each local project's control root
+	// at top level for both ls and next without altering frozen item fields.
+	second := t.TempDir()
+	for _, d := range []string{".git", "items"} {
+		if err := os.MkdirAll(filepath.Join(second, d), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(second, ".git", "config"), []byte("[core]\n bare = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, "backlog.yaml"), []byte("version: 1\nproject: {id: second-proj}\nsources: [{id: tasks, type: native, path: items, prefix: SEC}]\nstatuses: [{key: todo, name: To Do, category: todo}, {key: done, name: Done, category: done}]\nready: {excludeLabels: [human]}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, "items", "SEC-1.md"), []byte("---\nid: SEC-1\ntitle: Human task\nstatus: todo\nlabels: [human]\ncreated: 2026-10-21T00:00:00Z\nupdated: 2026-10-21T00:00:00Z\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte("workspaces: [{name: multi, projects: ["+strconv.Quote(root)+", "+strconv.Quote(second)+"]}]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantRoot, _ := filepath.EvalSymlinks(root)
+	wantSecond, _ := filepath.EvalSymlinks(second)
+	for _, command := range []string{"ls", "next"} {
+		code, out, stderr := run("-C", root, command, "--workspace", "multi", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("%s multi workspace: %d %s %s", command, code, out, stderr)
+		}
+		var env struct {
+			Data struct {
+				Projects []struct {
+					ID   string `json:"id"`
+					Root string `json:"root"`
+				} `json:"projects"`
+				Summary *struct {
+					ReadyUnclaimed    int `json:"readyUnclaimed"`
+					ActiveClaims      int `json:"activeClaims"`
+					BlockedByInFlight int `json:"blockedByInFlight"`
+					BlockedExternally int `json:"blockedExternally"`
+				} `json:"summary"`
+				Items  []map[string]any `json:"items"`
+				Groups []struct {
+					Items []map[string]any `json:"items"`
+				} `json:"groups"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatalf("%s multi json: %v\n%s", command, err, out)
+		}
+		if len(env.Data.Projects) != 2 {
+			t.Fatalf("%s projects: %+v", command, env.Data.Projects)
+		}
+		got0, _ := filepath.EvalSymlinks(env.Data.Projects[0].Root)
+		got1, _ := filepath.EvalSymlinks(env.Data.Projects[1].Root)
+		if got0 != wantRoot || env.Data.Projects[1].ID != "second-proj" || got1 != wantSecond {
+			t.Fatalf("%s project roots: %+v (want %s, %s)", command, env.Data.Projects, wantRoot, wantSecond)
+		}
+		var items []map[string]any
+		if command == "next" {
+			items = env.Data.Items
+			if env.Data.Summary == nil || env.Data.Summary.ReadyUnclaimed != 1 || env.Data.Summary.BlockedExternally != 1 || env.Data.Summary.ActiveClaims != 0 || env.Data.Summary.BlockedByInFlight != 0 {
+				t.Fatalf("next multi summary: %+v", env.Data.Summary)
+			}
+		} else if len(env.Data.Groups) > 0 {
+			items = env.Data.Groups[0].Items
+		}
+		for _, item := range items {
+			if _, hasRoot := item["root"]; hasRoot {
+				t.Fatalf("%s item must not add root field: %+v", command, item)
+			}
+		}
+	}
 }
 
 // Cache failures must not turn a valid read command into an unavailable error.

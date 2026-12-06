@@ -63,8 +63,10 @@ spaces. Put `--` before a negated first term: `bl ls -- -label:wontfix`.
   grouping. An item with several labels or assignees appears in each group.
 - `-n` defaults to 0 (all). Negative values are usage errors.
 - `--workspace NAME` reads every project in a [workspace](design.md#5-projects-configuration-and-trust)
-  with its own statuses and trust. Items gain `project`, and `source` becomes
-  `url.QueryEscape(project.id)/source-id`.
+  with its own statuses and trust. Items gain `project`, `source` becomes
+  `url.QueryEscape(project.id)/source-id`, and JSON adds top-level `projects`
+  (`[{id, root?}]`, omitting `root` when a project has no local control root)
+  without altering item fields.
 
 Partial remote scans still return results: fresh rows can be ready, but stale
 rows and missing or stale blockers never are. Unknown coverage or error findings
@@ -207,14 +209,21 @@ candidates, but blockers outside the query still count. `-n` defaults to 1;
 with `items: []`.
 
 ```json
-{"items":[{"source":"tasks","id":"BL-012","title":"Ready","status":"todo","category":"todo","priority":"high","version":"opaque-content-hash"}]}
+{"items":[{"source":"tasks","id":"BL-012","title":"Ready","status":"todo","category":"todo","priority":"high","version":"opaque-content-hash"}],"summary":{"readyUnclaimed":1,"activeClaims":0,"blockedByInFlight":0,"blockedExternally":0}}
 ```
+
+Read-only `bl next --json` (and MCP `next`) also include a top-level `summary`
+object computed from the [D12 readiness graph](design.md#6-readiness-and-next):
+`readyUnclaimed`, `activeClaims`, `blockedByInFlight` (open eligible items
+blocked only by in-flight work), and `blockedExternally` (open eligible items
+excluded by labels, assignee, sprint, unknown/stale state, cycles, or external
+blockers).
 
 `--explain` adds `explanations` for **every** item, included or not, in ranking
 order (omitted on an empty snapshot):
 
 ```json
-{"items":[],"explanations":[{"ref":{"source":"tasks","id":"BL-13"},"readiness":"blocked","reasons":[{"code":"blocker","refs":[{"source":"tasks","id":"BL-012"}]}],"priority":"","unblockImpact":0,"included":false}]}
+{"items":[],"summary":{"readyUnclaimed":0,"activeClaims":0,"blockedByInFlight":0,"blockedExternally":1},"explanations":[{"ref":{"source":"tasks","id":"BL-13"},"readiness":"blocked","reasons":[{"code":"blocker","refs":[{"source":"tasks","id":"BL-012"}]}],"priority":"","unblockImpact":0,"included":false}]}
 ```
 
 Entries may also carry `rank` and `unblocks` (up to two refs); reasons may carry
@@ -230,8 +239,10 @@ BL-2  ineligible  unset · unblocks 0 · status: active; blocker: BL-1
 BL-3  blocked     unset · unblocks 0 · blocker: BL-1
 ```
 
-`--workspace NAME` ranks each item by its own project's policy and is read-only;
-claim from the owning project. For `--claim`, see [Coordination](#coordination).
+`--workspace NAME` ranks each item by its own project's policy, adds top-level
+`projects` (`[{id, root?}]`, omitting `root` when non-local) in `--json`
+without altering item fields, and is read-only; claim from the owning project.
+For `--claim`, see [Coordination](#coordination).
 
 ## Write commands
 

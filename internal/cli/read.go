@@ -29,13 +29,32 @@ type readGroup struct {
 	Items []readItem `json:"items"`
 	name  string     // provider display name of an opaque Value, for text only
 }
+type workspaceProject struct {
+	ID   string `json:"id"`
+	Root string `json:"root,omitempty"`
+}
+
+func workspaceProjects(cfg project.Config) []workspaceProject {
+	if cfg.Workspace == nil {
+		return nil
+	}
+	out := make([]workspaceProject, 0, len(cfg.Workspace.Projects))
+	for _, p := range cfg.Workspace.Projects {
+		out = append(out, workspaceProject{ID: p.Project.ID, Root: p.Discovery.ControlRoot})
+	}
+	return out
+}
+
 type listData struct {
-	Groups []readGroup `json:"groups"`
+	Groups   []readGroup        `json:"groups"`
+	Projects []workspaceProject `json:"projects,omitempty"`
 }
 type nextExplanation = engine.NextExplanation
 type nextData struct {
-	Items        []readItem        `json:"items"`
-	Explanations []nextExplanation `json:"explanations,omitempty"`
+	Items        []readItem               `json:"items"`
+	Summary      *engine.ReadinessSummary `json:"summary,omitempty"`
+	Projects     []workspaceProject       `json:"projects,omitempty"`
+	Explanations []nextExplanation        `json:"explanations,omitempty"`
 	*engine.NextOutcome
 }
 
@@ -125,7 +144,7 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 			if n := cmd.Int("n"); n > 0 && len(items) > n {
 				items = items[:n]
 			}
-			data := listData{Groups: []readGroup{}}
+			data := listData{Groups: []readGroup{}, Projects: workspaceProjects(cfg)}
 			groups := []query.Group{{Items: items}}
 			if q.Group != "" && q.Group != "none" {
 				groups = s.Query.Group(items, q.Group)
@@ -356,7 +375,8 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 			for n, i := range s.Query.Items {
 				byRef[i.Ref] = n
 			}
-			data := nextData{Items: []readItem{}}
+			summary := s.Ranking.Summary
+			data := nextData{Items: []readItem{}, Summary: &summary, Projects: workspaceProjects(cfg)}
 			for _, e := range s.Ranking.Items {
 				i := s.Query.Items[byRef[e.Ref]]
 				match := q.Match(i, s.Query, nil)

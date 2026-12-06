@@ -71,5 +71,11 @@
       "title": "Ready",
       "version": "8640e6d4db6ac379496716c5e180e4e171cc400ce5641547eaa5bf102ce0947c"
     }
-  ]
+  ],
+  "summary": {
+    "activeClaims": 0,
+    "blockedByInFlight": 0,
+    "blockedExternally": 0,
+    "readyUnclaimed": 1
+  }
 }

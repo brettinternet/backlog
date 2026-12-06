@@ -5,15 +5,19 @@ stdout; diagnostics belong on stderr. Check ok and the process exit code.
 Do not parse human tables. Envelope schemaVersion is 1.
 
 ```json
-{"schemaVersion":1,"ok":true,"command":"next","data":{"items":[]}}
+{"schemaVersion":1,"ok":true,"command":"next","data":{"items":[],"summary":{"readyUnclaimed":0,"activeClaims":0,"blockedByInFlight":0,"blockedExternally":0}}}
 {"schemaVersion":1,"ok":false,"command":"show","error":{"reason":"not-found","message":"item not found: 999","details":{}}}
 ```
 
 Read summaries include source, id, title, status, category, priority, and version.
 Each read command's data:
 - ls: groups, each with value and items (summaries). Without --group there is
-  one group whose value is empty; there is no top-level data.items.
-- next: items (summaries); --claim adds attempts, resumed, claim, and status.
+  one group whose value is empty; there is no top-level data.items. With
+  --workspace, projects lists each resolved project's id and local control root
+  (root omitted when non-local).
+- next: items (summaries) and summary (readyUnclaimed, activeClaims,
+  blockedByInFlight, blockedExternally); --workspace adds projects; --claim
+  adds attempts, resumed, claim, and status.
 - show: item (a summary), metadata, and sections; criteria and dod when
   present; resource, claims, and sessions with coordination.
 - changes: changes (each with id, stage, state, and link) and providers.

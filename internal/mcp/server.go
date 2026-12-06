@@ -101,6 +101,11 @@ type ItemResult struct {
 type ItemsResult struct {
 	Items []itemjson.Summary `json:"items"`
 }
+type NextResult struct {
+	Items        []itemjson.Summary       `json:"items"`
+	Summary      engine.ReadinessSummary  `json:"summary"`
+	Explanations []engine.NextExplanation `json:"explanations,omitempty"`
+}
 type NextClaimResult struct {
 	Items        []itemjson.Summary       `json:"items"`
 	Explanations []engine.NextExplanation `json:"explanations,omitempty"`
@@ -277,6 +282,7 @@ func (s *Server) next(ctx context.Context, _ *mcp.CallToolRequest, args NextArgs
 			}
 		}
 	}
+	result := NextResult{Items: itemjson.Summaries(items), Summary: snap.Ranking.Summary}
 	if args.Explain {
 		included := map[model.Ref]bool{}
 		for _, item := range items {
@@ -293,12 +299,9 @@ func (s *Server) next(ctx context.Context, _ *mcp.CallToolRequest, args NextArgs
 			}
 			explanations = append(explanations, engine.NextExplanation{Explanation: explanation, Included: included[explanation.Ref]})
 		}
-		return nil, struct {
-			ItemsResult
-			Explanations []engine.NextExplanation `json:"explanations"`
-		}{ItemsResult{itemjson.Summaries(items)}, explanations}, nil
+		result.Explanations = explanations
 	}
-	return nil, ItemsResult{itemjson.Summaries(items)}, nil
+	return nil, result, nil
 }
 func (s *Server) query(ctx context.Context, _ *mcp.CallToolRequest, args QueryArgs) (*mcp.CallToolResult, any, error) {
 	if args.Limit < 0 {

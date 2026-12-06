@@ -119,11 +119,11 @@ func TestFoundationToolsAndWriteGuards(t *testing.T) {
 	if got := call("next", map[string]any{}); got.IsError {
 		t.Fatalf("next: %#v", got)
 	} else {
-		var result ItemsResult
+		var result NextResult
 		b, _ := json.Marshal(got.StructuredContent)
 		_ = json.Unmarshal(b, &result)
-		if len(result.Items) != 0 {
-			t.Fatalf("draft was ready: %#v", result.Items)
+		if len(result.Items) != 0 || result.Summary != (engine.ReadinessSummary{}) {
+			t.Fatalf("draft was ready or summary nonzero: %#v", result)
 		}
 	}
 	originalSources := server.cfg.Sources
@@ -157,6 +157,23 @@ func TestFoundationToolsAndWriteGuards(t *testing.T) {
 	}
 	if got := call("next", map[string]any{}); got.IsError {
 		t.Fatalf("next: %#v", got)
+	} else {
+		var result NextResult
+		b, _ := json.Marshal(got.StructuredContent)
+		_ = json.Unmarshal(b, &result)
+		if len(result.Items) != 1 || result.Summary.ReadyUnclaimed != 1 || result.Summary.ActiveClaims != 0 || result.Summary.BlockedByInFlight != 0 || result.Summary.BlockedExternally != 0 {
+			t.Fatalf("next summary: %#v", result)
+		}
+	}
+	if got := call("next", map[string]any{"explain": true}); got.IsError {
+		t.Fatalf("next explain: %#v", got)
+	} else {
+		var result NextResult
+		b, _ := json.Marshal(got.StructuredContent)
+		_ = json.Unmarshal(b, &result)
+		if len(result.Explanations) == 0 || result.Summary.ReadyUnclaimed != 1 {
+			t.Fatalf("next explain summary: %#v", result)
+		}
 	}
 	q := call("query", map[string]any{"query": "status:todo"})
 	if q.IsError {

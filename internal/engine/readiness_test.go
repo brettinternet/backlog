@@ -279,3 +279,129 @@ func TestResolveSprint(t *testing.T) {
 		}
 	}
 }
+
+// Supervisors rely on readiness summary counts to decide whether to spawn
+// workers, wait on in-flight work, or escalate external blockers.
+func TestReadinessSummary(t *testing.T) {
+	t.Parallel()
+	t.Run("mixed coordinated graph", func(t *testing.T) {
+		t.Parallel()
+		ready := item("BL-1")
+		waitReady := item("BL-2")
+		waitReady.BlockedBy = []model.Ref{ready.Ref}
+
+		claimedActive := item("BL-3")
+		claimedActive.Category = model.Active
+		claimedMine := item("BL-4")
+		blockedDirect := item("BL-5")
+		blockedDirect.BlockedBy = []model.Ref{claimedActive.Ref}
+		blockedTransitive := item("BL-6")
+		blockedTransitive.BlockedBy = []model.Ref{blockedDirect.Ref}
+
+		human := item("BL-7")
+		human.Labels = []string{"human"}
+		blockedByHuman := item("BL-8")
+		blockedByHuman.BlockedBy = []model.Ref{human.Ref}
+		blockedMixed := item("BL-9")
+		blockedMixed.BlockedBy = []model.Ref{claimedActive.Ref, human.Ref}
+		blockedUnknown := item("BL-10")
+		blockedUnknown.BlockedBy = []model.Ref{ref("BL-999")}
+		assignedOther := item("BL-11")
+		assignedOther.Assignees = []string{"@other"}
+		cycleA, cycleB := item("BL-12"), item("BL-13")
+		cycleA.BlockedBy = []model.Ref{cycleB.Ref}
+		cycleB.BlockedBy = []model.Ref{cycleA.Ref}
+
+		container := item("BL-14")
+		container.Children = []model.Ref{ready.Ref}
+		draft := item("BL-15")
+		draft.Category = model.Backlog
+		done := item("BL-16")
+		done.Category = model.Done
+		archived := item("BL-17")
+
+		in := input(
+			ready, waitReady,
+			claimedActive, claimedMine, blockedDirect, blockedTransitive,
+			human, blockedByHuman, blockedMixed, blockedUnknown, assignedOther, cycleA, cycleB,
+			container, draft, done, archived,
+		)
+		in.Config.ExcludeLabels = []string{"human"}
+		in.Archived = map[model.Ref]bool{archived.Ref: true}
+		in.Coordination = true
+		in.Claims = map[model.Ref]engine.Claim{
+			ready.Ref:             engine.ClaimNone,
+			waitReady.Ref:         engine.ClaimNone,
+			claimedActive.Ref:     engine.ClaimOthers,
+			claimedMine.Ref:       engine.ClaimMine,
+			blockedDirect.Ref:     engine.ClaimNone,
+			blockedTransitive.Ref: engine.ClaimNone,
+			human.Ref:             engine.ClaimNone,
+			blockedByHuman.Ref:    engine.ClaimNone,
+			blockedMixed.Ref:      engine.ClaimNone,
+			blockedUnknown.Ref:    engine.ClaimNone,
+			assignedOther.Ref:     engine.ClaimNone,
+			cycleA.Ref:            engine.ClaimNone,
+			cycleB.Ref:            engine.ClaimNone,
+			container.Ref:         engine.ClaimNone,
+			draft.Ref:             engine.ClaimNone,
+			done.Ref:              engine.ClaimNone,
+			archived.Ref:          engine.ClaimNone,
+		}
+		got := engine.Evaluate(in).Summary
+		want := engine.ReadinessSummary{
+			ReadyUnclaimed:    1, // BL-1
+			ActiveClaims:      2, // BL-3, BL-4
+			BlockedByInFlight: 2, // BL-5, BL-6
+			BlockedExternally: 7, // BL-7, BL-8, BL-9, BL-10, BL-11, BL-12, BL-13
+		}
+		if got != want {
+			t.Fatalf("summary = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("uncoordinated active item counts as in-flight blocker", func(t *testing.T) {
+		t.Parallel()
+		active := item("BL-1")
+		active.Category = model.Active
+		waiting := item("BL-2")
+		waiting.BlockedBy = []model.Ref{active.Ref}
+		got := engine.Evaluate(input(active, waiting)).Summary
+		want := engine.ReadinessSummary{BlockedByInFlight: 1}
+		if got != want {
+			t.Fatalf("summary = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("multi-project workspace applies per-project policy", func(t *testing.T) {
+		t.Parallel()
+		projA := project.Config{}
+		projA.Project.ID = "proj-a"
+		projA.Ready = project.ReadyConfig{Statuses: []string{"todo"}, SatisfiedBy: []string{"done", "canceled"}, SkipContainers: true}
+		projA.Coordination.Worklease = &struct{}{}
+
+		projB := project.Config{}
+		projB.Project.ID = "proj-b"
+		projB.Ready = project.ReadyConfig{Statuses: []string{"todo"}, SatisfiedBy: []string{"done", "canceled"}, ExcludeLabels: []string{"human"}, SkipContainers: true}
+
+		a1 := model.Item{Project: "proj-a", Ref: model.Ref{Source: "proj-a/tasks", ID: "A-1"}, Category: model.Active}
+		a2 := model.Item{Project: "proj-a", Ref: model.Ref{Source: "proj-a/tasks", ID: "A-2"}, Category: model.Todo, BlockedBy: []model.Ref{a1.Ref}}
+		b1 := model.Item{Project: "proj-b", Ref: model.Ref{Source: "proj-b/tasks", ID: "B-1"}, Category: model.Todo}
+		b2 := model.Item{Project: "proj-b", Ref: model.Ref{Source: "proj-b/tasks", ID: "B-2"}, Category: model.Todo, Labels: []string{"human"}}
+
+		got := engine.Evaluate(engine.Input{
+			Items:    []model.Item{a1, a2, b1, b2},
+			Projects: map[string]project.Config{"proj-a": projA, "proj-b": projB},
+			Claims:   map[model.Ref]engine.Claim{a1.Ref: engine.ClaimOthers, a2.Ref: engine.ClaimNone},
+		}).Summary
+		want := engine.ReadinessSummary{
+			ReadyUnclaimed:    1, // B-1
+			ActiveClaims:      1, // A-1
+			BlockedByInFlight: 1, // A-2
+			BlockedExternally: 1, // B-2
+		}
+		if got != want {
+			t.Fatalf("workspace summary = %+v, want %+v", got, want)
+		}
+	})
+}

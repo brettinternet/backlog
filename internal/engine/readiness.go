@@ -63,10 +63,17 @@ type Explanation struct {
 	UnblockImpact int            `json:"unblockImpact"`
 	Unblocks      []model.Ref    `json:"unblocks,omitempty"` // first two in natural order
 }
+type ReadinessSummary struct {
+	ReadyUnclaimed    int `json:"readyUnclaimed"`
+	ActiveClaims      int `json:"activeClaims"`
+	BlockedByInFlight int `json:"blockedByInFlight"`
+	BlockedExternally int `json:"blockedExternally"`
+}
 type Result struct {
-	Items      []Explanation `json:"items"`            // all items in ranking order
-	Candidates []model.Ref   `json:"candidates"`       // ready items in the same order
-	Cycles     [][]model.Ref `json:"cycles,omitempty"` // blocked-by strongly connected components
+	Items      []Explanation    `json:"items"`            // all items in ranking order
+	Candidates []model.Ref      `json:"candidates"`       // ready items in the same order
+	Summary    ReadinessSummary `json:"summary"`          // readiness counts over open items
+	Cycles     [][]model.Ref    `json:"cycles,omitempty"` // blocked-by strongly connected components
 }
 
 // Evaluate computes readiness and a total order, including excluded items.
@@ -74,6 +81,7 @@ type Result struct {
 // counts and a bounded preview, not a quadratic transitive-closure matrix.
 func Evaluate(in Input) Result {
 	out, deps, reverse := assess(in)
+	out.Summary = summarize(in, out.Items, deps)
 	return rank(in, out, deps, reverse)
 }
 
@@ -234,6 +242,122 @@ func assess(in Input) (Result, [][]int, [][]int) {
 		out.Items[i] = e
 	}
 	return out, deps, reverse
+}
+
+type blockerKind uint8
+
+const (
+	kindUnvisited blockerKind = iota
+	kindVisiting
+	kindReady
+	kindInFlight
+	kindExternal
+)
+
+// summarize aggregates open-item readiness counts from the same D12 graph.
+func summarize(in Input, explanations []Explanation, deps [][]int) ReadinessSummary {
+	n := len(in.Items)
+	open := make([]bool, n)
+	claimed := make([]bool, n)
+	readyUnclaimed := make([]bool, n)
+	inFlight := make([]bool, n)
+	hasStatus := make([]bool, n)
+	hasContainer := make([]bool, n)
+	hasBlocker := make([]bool, n)
+	hasExternal := make([]bool, n)
+	configs := make([]project.ReadyConfig, n)
+	for i, item := range in.Items {
+		config, coordination := in.Config, in.Coordination
+		if p, ok := in.Projects[item.Project]; ok {
+			config, coordination = p.Ready, p.Coordination.Enabled()
+		}
+		configs[i] = config
+		open[i] = !closed(item) && !in.Archived[item.Ref]
+		claimed[i] = open[i] && coordination && (in.Claims[item.Ref] == ClaimMine || in.Claims[item.Ref] == ClaimOthers)
+		readyUnclaimed[i] = explanations[i].Readiness == Ready && !claimed[i]
+		inFlight[i] = claimed[i] || (open[i] && !coordination && item.Category == model.Active)
+		for _, r := range explanations[i].Reasons {
+			switch r.Code {
+			case "status":
+				hasStatus[i] = true
+			case "container":
+				hasContainer[i] = true
+			case "blocker":
+				hasBlocker[i] = true
+			case "excluded-label", "assignee", "sprint", "stale", "claim-unknown", "blocker-unknown":
+				hasExternal[i] = true
+			}
+		}
+	}
+	state := make([]blockerKind, n)
+	var classify func(int) blockerKind
+	classify = func(i int) blockerKind {
+		if state[i] == kindVisiting {
+			return kindExternal
+		}
+		if state[i] != kindUnvisited {
+			return state[i]
+		}
+		if inFlight[i] {
+			state[i] = kindInFlight
+			return kindInFlight
+		}
+		if readyUnclaimed[i] {
+			state[i] = kindReady
+			return kindReady
+		}
+		if !open[i] || hasExternal[i] || hasStatus[i] || hasContainer[i] || !hasBlocker[i] {
+			state[i] = kindExternal
+			return kindExternal
+		}
+		state[i] = kindVisiting
+		sawInFlight := false
+		result := kindReady
+		for _, j := range deps[i] {
+			target := in.Items[j]
+			if in.Stale[target.Ref] || slices.Contains(configs[i].SatisfiedBy, string(target.Category)) {
+				continue
+			}
+			switch classify(j) {
+			case kindExternal:
+				result = kindExternal
+			case kindInFlight:
+				sawInFlight = true
+			}
+			if result == kindExternal {
+				break
+			}
+		}
+		if result != kindExternal && sawInFlight {
+			result = kindInFlight
+		}
+		state[i] = result
+		return result
+	}
+	var summary ReadinessSummary
+	for i := range in.Items {
+		if !open[i] {
+			continue
+		}
+		if claimed[i] {
+			summary.ActiveClaims++
+			continue
+		}
+		if readyUnclaimed[i] {
+			summary.ReadyUnclaimed++
+			continue
+		}
+		if hasContainer[i] || hasStatus[i] {
+			continue
+		}
+		switch classify(i) {
+		case kindInFlight:
+			summary.BlockedByInFlight++
+		case kindExternal:
+			summary.BlockedExternally++
+		}
+	}
+	return summary
 }
 
 func rank(in Input, out Result, deps, reverse [][]int) Result {
