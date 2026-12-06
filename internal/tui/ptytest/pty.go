@@ -125,6 +125,19 @@ func (s *Session) KeyToOutput(key, marker string, timeout time.Duration) (time.D
 	return time.Since(start), err
 }
 
+// WaitExit waits for the child process to exit on its own and drains output.
+func (s *Session) WaitExit(timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		<-s.drained
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("timeout waiting for child exit: %q", s.Output())
+	}
+}
+
 // Close kills and reaps a still-running child and joins the reader.
 func (s *Session) Close() error {
 	select {

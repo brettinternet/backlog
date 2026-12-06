@@ -228,7 +228,7 @@ func (m Model) updateDiagramKey(s string) (tea.Model, tea.Cmd) {
 	case "esc", "q", "ctrl+g", "backspace":
 		m.diagram = diagramView{}
 	case "ctrl+c":
-		return m, tea.Quit
+		return m.quit()
 	case "j", "down", "ctrl+n":
 		m.scrollDiagram(0, 1)
 	case "k", "up", "ctrl+p":

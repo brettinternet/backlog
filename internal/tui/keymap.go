@@ -415,7 +415,7 @@ func (m Model) executeAction(a action) (tea.Model, tea.Cmd) {
 	case "help", "palette":
 		return m.openActions(a.id == "help")
 	case "quit-now":
-		return m, tea.Quit
+		return m.quit()
 	}
 	var commands []tea.Cmd
 	for _, key := range strings.Fields(a.canonical) {

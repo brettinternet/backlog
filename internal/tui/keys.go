@@ -163,7 +163,7 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if s == "q" {
-		return m, tea.Quit
+		return m.quit()
 	}
 	if !m.detailFocus {
 		if s == "space" || s == " " {

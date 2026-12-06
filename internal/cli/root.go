@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/brettinternet/backlog/internal/mcp"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/oauth"
+	"github.com/brettinternet/backlog/internal/osc7577"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
 	"github.com/brettinternet/backlog/internal/textutil"
@@ -164,6 +166,8 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 		if err := tui.ValidateKeys(cfg.Keys, cfg.Actions...); err != nil {
 			return &Error{Reason: "invalid-config", Message: err.Error()}
 		}
+		reporter, restoreToken := osc7577.FromEnv()
+		defer restoreToken()
 		// A person needs no session setup and may hold many claims: each item
 		// has its own stable session, so reopening anywhere resumes every claim
 		// (design.md D39).
@@ -183,8 +187,18 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 			fmt.Fprintln(errOut, "bl: warning: "+message)
 		})
 		defer commits.Close()
-		session, cancel := context.WithCancel(autocommit.WithSession(engine.WithEventOrigin(ctx, "tui"), commits))
+		tuiCtx, stopHangup := watchHangup(ctx)
+		defer stopHangup()
+		session, cancel := context.WithCancel(autocommit.WithSession(engine.WithEventOrigin(tuiCtx, "tui"), commits))
 		defer cancel()
+		var resumeReport func(string) string
+		if reporter.Enabled() {
+			baseArgv, cwd := tuiResumeSpec(resolveResumeCommand(args), cmd, cfg, directory)
+			queryArgs := slices.Clone(cmd.Args().Slice())
+			resumeReport = func(view string) string {
+				return reporter.Report(tuiResumeArgv(baseArgv, view, queryArgs), cwd)
+			}
+		}
 		store, err := engine.OpenProjectStore(session, cfg)
 		if err != nil {
 			return &Error{Reason: "unavailable", Message: err.Error()}
@@ -287,20 +301,32 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 			},
 			HighContrast: cfg.UI.HighContrast,
 			NoColor:      os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb",
+			ResumeReport: resumeReport,
 		})
 		app.Bind(snapshots)
 		p := tea.NewProgram(app, tea.WithContext(session), tea.WithInput(in), tea.WithOutput(out), tea.WithFPS(120))
 		program.Store(p)
+		stopContinue := watchContinue(session, func() {
+			if prog := program.Load(); prog != nil {
+				prog.Send(tea.ResumeMsg{})
+			}
+		})
 		final, runErr := p.Run()
+		stopContinue()
 		program.Store(nil)
 		err = runErr
 		if result, ok := final.(tui.Model); ok {
 			if saveErr := result.SaveSession(cfg); saveErr != nil {
 				fmt.Fprintf(errOut, "bl: warning: UI state not saved: %v\n", saveErr)
 			}
+			if result.UserQuit() && tuiCtx.Err() == nil && runErr == nil {
+				if seq := reporter.Clear(); seq != "" {
+					_, _ = io.WriteString(out, seq)
+				}
+			}
 		}
 		cancel()
-		if ctx.Err() != nil || errors.Is(err, tea.ErrInterrupted) {
+		if tuiCtx.Err() != nil || errors.Is(err, tea.ErrInterrupted) {
 			return nil
 		}
 		return err
@@ -352,7 +378,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 		}, Action: openTUI},
 		&urfave.Command{Name: "version", Usage: "Print the version", Hidden: true, Action: version},
 		helpCommand(),
-		eventsCommand(&directory, out), actionCommand(&directory, in, out, errOut), resumeCommand(&directory, in, out, errOut),
+		eventsCommand(&directory, args, out), actionCommand(&directory, in, out, errOut), resumeCommand(&directory, in, out, errOut),
 		&urfave.Command{Name: "mcp", Usage: "Serve MCP tools over stdio", Category: categoryAutomation, Action: func(ctx context.Context, cmd *urfave.Command) error {
 			cfg, err := loadConfig(cmd, directory)
 			if err != nil {

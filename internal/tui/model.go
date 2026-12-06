@@ -58,7 +58,10 @@ type Options struct {
 	// BranchItem is the one item the checkout's branch names, if any; startup
 	// opens its detail as go-to does.
 	BranchItem func(context.Context) (GoToItem, bool)
-	Now        func() time.Time
+	// ResumeReport builds an OSC 7577 sequence for the active view name, or
+	// returns "" when program resume reporting is disabled.
+	ResumeReport func(view string) string
+	Now          func() time.Time
 }
 
 type screenRow struct {
@@ -272,6 +275,10 @@ type Model struct {
 	diagrams       map[diagramKey]diagramMsg
 	diffTarget     string   // the link the Diff opens at when it arrives
 	changeReturn   *tabStop // the entry backspace returns to from a Diff opened at a link
+	reportedView   string   // view name last queued for OSC 7577
+	resumeBusy     bool     // an OSC 7577 write is in flight; coalesces rapid tab switches in order
+	resumeDirty    bool     // a newer view or terminal regain needs reporting after the in-flight write
+	userQuit       bool     // true only when the user explicitly quit via key/action
 }
 
 // tabStop is an entry of a change view tab.
@@ -315,6 +322,7 @@ func New(opts Options) Model {
 		model.reviewer = opts.Changes
 	}
 	model.initViews()
+	model.reportedView = model.activeViewName()
 	model.shown, _ = query.Parse(model.query, query.Options{})
 	model.notice = opts.Warning
 	var configured []project.ActionConfig
@@ -334,6 +342,9 @@ func (m *Model) Bind(ch <-chan *engine.Snapshot) { m.snapshots = ch }
 
 func (m Model) Init() tea.Cmd {
 	var commands []tea.Cmd
+	if m.opts.ResumeReport != nil {
+		commands = append(commands, func() tea.Msg { return resumeInitMsg{} })
+	}
 	commands = append(commands, m.claimPoll())
 	if !m.opts.NoColor {
 		// Neutral shades are mixed from the terminal's own colors once known.
@@ -481,6 +492,44 @@ func (m *Model) keepSelectionVisible() {
 		m.top = m.selected - page + 1
 	}
 	m.top = max(0, min(m.top, max(0, len(m.data.rows)-page)))
+}
+
+type (
+	resumeInitMsg struct{}
+	resumeSentMsg struct{}
+)
+
+// UserQuit reports whether the program exited from an explicit user quit key
+// rather than an external signal or terminal loss.
+func (m Model) UserQuit() bool { return m.userQuit }
+
+func (m Model) quit() (tea.Model, tea.Cmd) {
+	m.userQuit = true
+	return m, tea.Quit
+}
+
+func (m Model) activeViewName() string {
+	if m.view < 0 || m.view >= len(m.views) {
+		return ""
+	}
+	return m.views[m.view].Base.Name
+}
+
+func (m *Model) queueResumeReport() tea.Cmd {
+	if m.opts.ResumeReport == nil || m.userQuit {
+		return nil
+	}
+	if m.resumeBusy {
+		m.resumeDirty = true
+		return nil
+	}
+	m.resumeBusy = true
+	m.resumeDirty = false
+	seq := m.opts.ResumeReport(m.activeViewName())
+	if seq == "" {
+		return func() tea.Msg { return resumeSentMsg{} }
+	}
+	return tea.Sequence(tea.Raw(seq), func() tea.Msg { return resumeSentMsg{} })
 }
 
 // screenOffset is the visible row H, M or L selects. A count N selects the Nth

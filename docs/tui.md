@@ -901,6 +901,15 @@ view falls back to Next; a missing item to the first row. Tab definitions are
 config, not state: every launch starts each tab from its declared query,
 layout, and columns.
 
+When the terminal advertises the Program Resume Protocol via `OSC7577_TOKEN`,
+the TUI reports its relaunch command (preserving `-C`, `--workspace`,
+`--session`, `--high-contrast`, active `--view`, filter query, and `cwd`) on
+startup, tab switches, suspend/resume (`SIGCONT`), and return from attached
+`$EDITOR`, action, or agent runs. `OSC7577_TOKEN` is removed from child
+environments so editors and actions do not overwrite the record. Explicit user
+quit (`q` or `ctrl-c`) sends `clear=1`; `SIGTERM` and `SIGHUP` save UI state
+and leave the record intact so the terminal can relaunch `bl`.
+
 ## Rendering
 
 All provider text is stripped of terminal control sequences (design.md D21).

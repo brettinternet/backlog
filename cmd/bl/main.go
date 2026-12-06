@@ -4,9 +4,7 @@ package main
 import (
 	"context"
 	"os"
-	"os/signal"
 	"runtime/debug"
-	"syscall"
 
 	"github.com/brettinternet/backlog/internal/cli"
 )
@@ -30,7 +28,7 @@ func main() {
 }
 
 func run() int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := cli.SignalContext(context.Background())
 	defer stop()
 	return cli.Run(ctx, os.Args, cli.BuildInfo{
 		Version: buildVersion, Commit: buildCommit, BuildTime: buildTime,

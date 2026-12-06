@@ -18,7 +18,7 @@ func Isolate(t testing.TB) string {
 		name, _, _ := strings.Cut(pair, "=")
 		// Harness session variables name the agent behind each event, and
 		// contact lookup must not reach the developer's live sessions.
-		if strings.HasPrefix(name, "BL_") || strings.HasPrefix(name, "WORKLEASE_") || slices.Contains([]string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID", "CLAUDE_CONFIG_DIR", "HERDR_SOCKET_PATH"}, name) {
+		if strings.HasPrefix(name, "BL_") || strings.HasPrefix(name, "WORKLEASE_") || slices.Contains([]string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID", "CLAUDE_CONFIG_DIR", "HERDR_SOCKET_PATH", "OSC7577_TOKEN"}, name) {
 			t.Setenv(name, "")
 		}
 	}

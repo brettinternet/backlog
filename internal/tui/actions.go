@@ -38,8 +38,9 @@ type actionPreparedMsg struct {
 	err    error
 }
 type actionFinishedMsg struct {
-	message string
-	err     error
+	message  string
+	err      error
+	attached bool
 }
 
 // openConfiguredActions opens the ! menu: the item's configured actions and
@@ -272,14 +273,14 @@ func (m Model) receiveActionPrepared(msg actionPreparedMsg) (tea.Model, tea.Cmd)
 	return m, m.runConfiguredAction(msg.choice)
 }
 
-func actionMessage(result hooks.ActionResult, err error) tea.Msg {
+func actionMessage(result hooks.ActionResult, err error, attached bool) tea.Msg {
 	if err != nil {
-		return actionFinishedMsg{err: err}
+		return actionFinishedMsg{err: err, attached: attached}
 	}
 	if result.Detached {
-		return actionFinishedMsg{message: "Action started."}
+		return actionFinishedMsg{message: "Action started.", attached: attached}
 	}
-	return actionFinishedMsg{message: "Action " + result.Event.Outcome + ". " + boundedLine(result.Message)}
+	return actionFinishedMsg{message: "Action " + result.Event.Outcome + ". " + boundedLine(result.Message), attached: attached}
 }
 
 func (m Model) runConfiguredAction(choice engine.ActionChoice) tea.Cmd {
@@ -287,11 +288,11 @@ func (m Model) runConfiguredAction(choice engine.ActionChoice) tea.Cmd {
 	if choice.Detach {
 		return func() tea.Msg {
 			result, err := engine.ExecuteAction(ctx, cfg, choice)
-			return actionMessage(result, err)
+			return actionMessage(result, err, false)
 		}
 	}
 	command := &attachedAction{ctx: ctx, cfg: cfg, invocation: choice.Invocation}
-	return tea.Exec(command, func(err error) tea.Msg { return actionMessage(command.result, err) })
+	return tea.Exec(command, func(err error) tea.Msg { return actionMessage(command.result, err, true) })
 }
 
 // runResume reopens a recorded agent session: in the background when its
@@ -301,11 +302,11 @@ func (m Model) runResume(choice engine.ResumeChoice) tea.Cmd {
 	if choice.Detach {
 		return func() tea.Msg {
 			result, err := hooks.StartAction(cfg, choice.Invocation)
-			return resumeMessage(choice, result, err)
+			return resumeMessage(choice, result, err, false)
 		}
 	}
 	command := &attachedAction{ctx: ctx, cfg: cfg, invocation: choice.Invocation, agent: true}
-	return tea.Exec(command, func(err error) tea.Msg { return resumeMessage(choice, command.result, err) })
+	return tea.Exec(command, func(err error) tea.Msg { return resumeMessage(choice, command.result, err, true) })
 }
 
 func (m Model) runHookRerun(choice hookRerunChoice) tea.Cmd {
@@ -327,21 +328,21 @@ func (m Model) runHookRerun(choice hookRerunChoice) tea.Cmd {
 }
 
 // resumeMessage reports a failed agent command's exit status and stderr tail.
-func resumeMessage(choice engine.ResumeChoice, result hooks.ActionResult, err error) tea.Msg {
+func resumeMessage(choice engine.ResumeChoice, result hooks.ActionResult, err error, attached bool) tea.Msg {
 	label := strings.ToUpper(choice.Command[:1]) + choice.Command[1:]
 	switch {
 	case err != nil:
-		return actionFinishedMsg{err: err}
+		return actionFinishedMsg{err: err, attached: attached}
 	case result.Detached:
-		return actionFinishedMsg{message: label + " started."}
+		return actionFinishedMsg{message: label + " started.", attached: attached}
 	case result.Event.Outcome == "ok":
-		return actionFinishedMsg{message: label + " finished."}
+		return actionFinishedMsg{message: label + " finished.", attached: attached}
 	}
 	message := label + " " + result.Event.Outcome
 	if code := result.Event.ExitCode; code != nil && *code > 0 {
 		message += fmt.Sprintf(" (exit %d)", *code)
 	}
-	return actionFinishedMsg{message: message + ". " + boundedLine(cmp.Or(result.Event.Message, result.Message))}
+	return actionFinishedMsg{message: message + ". " + boundedLine(cmp.Or(result.Event.Message, result.Message)), attached: attached}
 }
 
 // Bubble Tea releases the terminal around Run and restores it before the callback.

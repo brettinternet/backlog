@@ -744,6 +744,9 @@ cursor (an unknown ID is `not-found`), a positive relative duration (`s`, `m`,
 `h`, `d`, `w`, such as `30m`, `12h`, `7d`, `2w`), an RFC3339 timestamp, or a
 `YYYY-MM-DD` local calendar date (inclusive: events with `time >= cutoff`).
 Malformed or non-positive durations, timestamps, or dates fail with `usage`.
+Non-JSON `--follow` runs on a terminal with `OSC7577_TOKEN` report their
+relaunch command via OSC 7577, clear it on user interrupt (`SIGINT`), and keep
+the record on `SIGTERM` or `SIGHUP`.
 See [Events](events.md).
 
 ### `bl hooks rerun EVENT_ID NAME [--dry-run]`

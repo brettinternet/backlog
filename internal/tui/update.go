@@ -17,12 +17,29 @@ type NoticeMsg string
 // Update times loading indicators around every change, so no handler has to
 // remember to.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	regainedTerminal := false
+	switch msg := msg.(type) {
+	case resumeSentMsg:
+		m.resumeBusy = false
+	case resumeInitMsg, tea.ResumeMsg, editFinishedMsg:
+		regainedTerminal = true
+	case actionFinishedMsg:
+		regainedTerminal = msg.attached
+	}
 	next, cmd := m.update(msg)
 	m = next.(Model)
 	busy := [loadKinds]bool{listLoad: m.listPending(), statusLoad: m.stale() || m.syncing || m.refreshing, detailLoad: m.detailLoading}
 	commands := []tea.Cmd{cmd}
 	for kind := range m.loads {
 		commands = append(commands, m.loads[kind].track(loadKind(kind), busy[kind]))
+	}
+	viewChanged := false
+	if view := m.activeViewName(); view != m.reportedView {
+		m.reportedView = view
+		viewChanged = true
+	}
+	if !m.userQuit && (regainedTerminal || viewChanged || (!m.resumeBusy && m.resumeDirty)) {
+		commands = append(commands, m.queueResumeReport())
 	}
 	// Reloading the page in view keeps its body; another item's or tab's body
 	// gives way. Either choice holds while the indicator shows.
@@ -33,6 +50,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case resumeInitMsg, tea.ResumeMsg, resumeSentMsg:
+		return m, nil
 	case indicatorDue:
 		return m, m.loads[msg.kind].due(msg)
 	case NoticeMsg:
@@ -331,7 +350,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			s = msg.String()
 		}
 		if s == "ctrl+c" && (m.longEdit.choice != "" || m.review.prompt || m.capture.open || m.picker.open || m.archiveConfirm || m.actionConfirm != nil || m.save.open || m.find.open || m.editor.open) {
-			return m, tea.Quit
+			return m.quit()
 		}
 		if m.actionConfirm != nil {
 			switch s {
