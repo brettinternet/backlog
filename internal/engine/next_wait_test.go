@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/atomicfile"
 	"github.com/brettinternet/backlog/internal/engine"
 	"github.com/brettinternet/backlog/internal/format"
 	"github.com/brettinternet/backlog/internal/model"
@@ -172,7 +173,7 @@ func writeNativeItem(t *testing.T, dir string, item model.Item) {
 	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := atomicfile.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
 }
