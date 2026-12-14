@@ -429,7 +429,23 @@ func (d *document) criterionEdit(m model.Mutation) ([]byte, error) {
 		return nil, source.Refuse("invalid-value", "criterion must be nonempty and single-line")
 	}
 	if m.Op == model.AddCriterion {
-		return d.sectionEdit(key, fmt.Sprintf("- [ ] #%d %s", len(entries)+1, m.Text), true)
+		text := fmt.Sprintf("- [ ] #%d %s", len(entries)+1, m.Text)
+		if len(entries) > 0 {
+			span := d.sections[key]
+			_, end := d.contentRange(span)
+			lastEnd := entries[len(entries)-1] + 1
+			for lastEnd < span.end && (strings.HasPrefix(d.lines[lastEnd], "  ") || strings.HasPrefix(d.lines[lastEnd], "\t")) && !markerLine.MatchString(strings.TrimSpace(d.lines[lastEnd])) {
+				lastEnd++
+			}
+			if end <= lastEnd {
+				prefix := ""
+				if !strings.HasSuffix(d.lines[end-1], "\n") {
+					prefix = d.nl
+				}
+				return d.splice(end, end, prefix+text+d.nl), nil
+			}
+		}
+		return d.sectionEdit(key, text, true)
 	}
 	if m.Index < 1 || m.Index > len(entries) {
 		return nil, source.Refuse("invalid-value", "criterion index")

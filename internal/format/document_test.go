@@ -273,6 +273,24 @@ func TestRejectsAnchorsAliasesAndNestedDuplicates(t *testing.T) {
 	}
 }
 
+func TestAddCriterionTightList(t *testing.T) {
+	t.Parallel()
+	raw := []byte("---\nid: BL-1\ntitle: Tight list\nstatus: todo\ncreated: 2026-10-21T17:06:00Z\nupdated: 2026-10-21T17:06:00Z\n---\n\n## Acceptance criteria\n\n- [x] First\n  Evidence: ok\n\n## Notes\n\nKept.\n")
+	d := parse(t, raw)
+	next, inverse, err := d.Apply(model.Mutation{Op: model.AddCriterion, Section: "Acceptance criteria", Text: "Second"}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "## Acceptance criteria\n\n- [x] First\n  Evidence: ok\n- [ ] Second\n\n## Notes\n"
+	if !bytes.Contains(next.Bytes(), []byte(want)) {
+		t.Fatalf("unexpected output:\n%s", next.Bytes())
+	}
+	restored, _, err := next.Apply(inverse, d.Item().Updated)
+	if err != nil || !bytes.Equal(restored.Bytes(), raw) {
+		t.Fatalf("inverse failed: %v\n%s", err, restored.Bytes())
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add(fixture(f, "item.md"))
 	f.Add(fixture(f, "canonical.md"))

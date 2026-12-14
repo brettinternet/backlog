@@ -20,7 +20,6 @@ Keep this preamble.
 - [x] Second
   Context stays here.
   Evidence: old proof
-
 - [ ] Third criterion
 
 ## Notes

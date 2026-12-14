@@ -389,13 +389,28 @@ func (d *Document) Apply(m model.Mutation, now time.Time) (*Document, model.Muta
 		if (m.Op == model.AddCriterion || m.Op == model.SetCriterion) && (strings.TrimSpace(m.Text) == "" || strings.ContainsAny(m.Text, "\r\n")) {
 			return fail(fmt.Errorf("invalid-value: criterion must be nonempty and single-line"))
 		}
+		entries := d.entries(name)
 		if m.Op == model.AddCriterion {
 			target = name
 			text := "- [ ] " + normalize(m.Text, d.nl)
+			if len(entries) > 0 {
+				s := d.sections[name]
+				at := s.end
+				for at > s.start && strings.TrimSpace(d.lines[at-1]) == "" {
+					at--
+				}
+				if at <= entries[len(entries)-1].end {
+					prefix := ""
+					if !strings.HasSuffix(d.lines[at-1], "\n") {
+						prefix = d.nl
+					}
+					data = d.splice(at, at, prefix+text+d.nl)
+					break
+				}
+			}
 			data, err = d.sectionEdit(name, text, true)
 			break
 		}
-		entries := d.entries(name)
 		if m.Index < 1 || m.Index > len(entries) {
 			return fail(fmt.Errorf("invalid-value: criterion index"))
 		}
