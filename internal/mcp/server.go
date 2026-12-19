@@ -102,24 +102,43 @@ type ItemResult struct {
 type ItemsResult struct {
 	Items []itemjson.Summary `json:"items"`
 }
+type WorkspaceProject struct {
+	ID   string `json:"id"`
+	Root string `json:"root,omitempty"`
+}
+
+func workspaceProjects(cfg project.Config) []WorkspaceProject {
+	if cfg.Workspace == nil {
+		return nil
+	}
+	out := make([]WorkspaceProject, 0, len(cfg.Workspace.Projects))
+	for _, p := range cfg.Workspace.Projects {
+		out = append(out, WorkspaceProject{ID: p.Project.ID, Root: p.Discovery.ControlRoot})
+	}
+	return out
+}
+
 type NextResult struct {
 	Items        []itemjson.Summary       `json:"items"`
 	Summary      engine.ReadinessSummary  `json:"summary"`
+	Projects     []WorkspaceProject       `json:"projects,omitempty"`
 	Explanations []engine.NextExplanation `json:"explanations,omitempty"`
 }
 type NextClaimResult struct {
 	Items        []itemjson.Summary       `json:"items"`
+	Projects     []WorkspaceProject       `json:"projects,omitempty"`
 	Explanations []engine.NextExplanation `json:"explanations,omitempty"`
 	engine.NextOutcome
 }
 type NextArgs struct {
-	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum number of ready items (0 means all); claim always selects at most one."`
-	Query   string `json:"query,omitempty"`
-	Claim   bool   `json:"claim,omitempty"`
-	Start   bool   `json:"start,omitempty"`
-	Explain bool   `json:"explain,omitempty"`
-	Session string `json:"session,omitempty" jsonschema:"Required for claim; keep one stable session for the whole work loop."`
-	Run     string `json:"run,omitempty"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum number of ready items (0 means all); claim always selects at most one."`
+	Query     string `json:"query,omitempty"`
+	Workspace string `json:"workspace,omitempty" jsonschema:"Named workspace from user config; ranks and claims across its projects."`
+	Claim     bool   `json:"claim,omitempty"`
+	Start     bool   `json:"start,omitempty"`
+	Explain   bool   `json:"explain,omitempty"`
+	Session   string `json:"session,omitempty" jsonschema:"Required for claim; keep one stable session for the whole work loop."`
+	Run       string `json:"run,omitempty"`
 	AgentArgs
 }
 type QueryArgs struct {
@@ -240,12 +259,20 @@ func (s *Server) next(ctx context.Context, _ *mcp.CallToolRequest, args NextArgs
 	if args.Start && !args.Claim {
 		return failed[any]("usage", "start requires claim")
 	}
-	ctx = engine.WithClaimEvents(engine.WithEventOrigin(engine.WithCoordination(ctx, s.coordinator, callerContext(args.Session, args.Run, args.AgentArgs)), "mcp"), s.cfg)
+	cfg := s.cfg
+	if args.Workspace != "" {
+		var err error
+		cfg, err = project.OpenWorkspace(s.cfg, args.Workspace, nil)
+		if err != nil {
+			return failed[any]("invalid-config", err.Error())
+		}
+	}
+	ctx = engine.WithClaimEvents(engine.WithEventOrigin(engine.WithCoordination(ctx, s.coordinator, callerContext(args.Session, args.Run, args.AgentArgs)), "mcp"), cfg)
 	if args.Claim {
 		s.writes.Lock()
-		claimed, err := engine.NextClaim(ctx, s.cfg, engine.NextClaimOptions{Query: args.Query, Start: args.Start, Explain: args.Explain})
+		claimed, err := engine.NextClaim(ctx, cfg, engine.NextClaimOptions{Query: args.Query, Start: args.Start, Explain: args.Explain})
 		s.writes.Unlock()
-		result := NextClaimResult{itemjson.Summaries(claimed.Items), claimed.Explanations, claimed.NextOutcome}
+		result := NextClaimResult{itemjson.Summaries(claimed.Items), workspaceProjects(cfg), claimed.Explanations, claimed.NextOutcome}
 		if err != nil {
 			data := struct {
 				NextClaimResult
@@ -257,7 +284,7 @@ func (s *Server) next(ctx context.Context, _ *mcp.CallToolRequest, args NextArgs
 		}
 		return nil, result, nil
 	}
-	snap, err := engine.LoadReads(ctx, s.cfg, false, args.Query)
+	snap, err := engine.LoadReads(ctx, cfg, false, args.Query)
 	if err != nil {
 		return failed[any](reason(err), err.Error())
 	}
@@ -283,7 +310,7 @@ func (s *Server) next(ctx context.Context, _ *mcp.CallToolRequest, args NextArgs
 			}
 		}
 	}
-	result := NextResult{Items: itemjson.Summaries(items), Summary: snap.Ranking.Summary}
+	result := NextResult{Items: itemjson.Summaries(items), Summary: snap.Ranking.Summary, Projects: workspaceProjects(cfg)}
 	if args.Explain {
 		included := map[model.Ref]bool{}
 		for _, item := range items {

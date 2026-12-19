@@ -518,3 +518,123 @@ func TestEventsMatchCLI(t *testing.T) {
 
 // parityHead is the fake pull request's head commit.
 const parityHead = "0123456789abcdef0123456789abcdef01234567"
+
+func TestMCPNextWorkspaceClaim(t *testing.T) {
+	testkit.Isolate(t)
+	testkit.Unix(t, "a Python fake Worklease")
+	base := t.TempDir()
+	bin := t.TempDir()
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wlPath := filepath.Join(bin, "worklease")
+	write(wlPath, `#!/usr/bin/env python3
+import fcntl, json, pathlib, sys
+argv = sys.argv[1:]
+if argv == ["version", "--json"]:
+    print(json.dumps(dict(schemaVersion=2, ok=True, version="1.10.1")))
+    sys.exit(0)
+if argv == ["--json", "profile", "show"]:
+    print(json.dumps(dict(schemaVersion=2, ok=True, builtin=True, profile=dict(builtin=True, name="local"))))
+    sys.exit(0)
+op = argv[1]
+session = argv[argv.index("--session") + 1] if "--session" in argv else None
+state_path = pathlib.Path.cwd() / ".worklease-fake.json"
+lock = open(str(state_path) + ".lock", "a+")
+fcntl.flock(lock, fcntl.LOCK_EX)
+state = json.loads(state_path.read_text()) if state_path.exists() else dict(claims={})
+claim = state["claims"].get(session)
+resp = dict(schemaVersion=2, ok=True)
+if op == "handle":
+    if claim is None:
+        resp.update(ok=False, error=dict(reason="handle-malformed", message="handle is missing"))
+    else:
+        resp.update(claim, authorityId="a", selectedAuthorityId="a", authorityMatchesSelection=True, selectorType="contextual", selectorProvenance="resolved", selectorSession=session, recordedState="ready", handlePath="/h/" + session, pendingRequestPresent=False)
+elif op == "runs":
+    resp["runs"] = []
+elif op in ("status", "verify"):
+    resp["claim"] = claim
+elif op == "acquire":
+    res = argv[argv.index("--resource") + 1]
+    key = argv[argv.index("--work-key") + 1]
+    claim = dict(claimId="c-" + session, resources=[res], workKey=key, sessionId=session, agentId="agent", authorityId="a", active=True, expiresAt="2030-01-01T00:00:00Z")
+    state["claims"][session] = claim
+    resp.update(claim)
+elif op == "list":
+    resp["claims"] = list(state["claims"].values())
+state_path.write_text(json.dumps(state))
+print(json.dumps(resp))
+sys.exit(0 if resp["ok"] else 2)
+`)
+	if err := os.Chmod(wlPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	upRoot := filepath.Join(base, "upstream")
+	appRoot := filepath.Join(base, "app")
+	write(filepath.Join(upRoot, ".git", "config"), "[core]\n bare = false\n")
+	write(filepath.Join(appRoot, ".git", "config"), "[core]\n bare = false\n")
+	write(filepath.Join(upRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/upstream, name: Up}\nsources: [{id: tasks, type: native, path: items, prefix: UP}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: working, name: Working, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: working, done: done}\ncoordination: {worklease: {}}\n")
+	write(filepath.Join(appRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/app, name: App}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: doing, name: Doing, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: doing, done: done}\ncoordination: {worklease: {}}\n")
+	write(filepath.Join(upRoot, "items", "UP-1.md"), "---\nid: UP-1\ntitle: Upstream done\nstatus: done\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+	write(filepath.Join(appRoot, "items", "BL-1.md"), "---\nid: BL-1\ntitle: App ready\nstatus: todo\nblocked_by: [\"github.com%2Facme%2Fupstream/tasks:UP-1\"]\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(paths.ConfigFile, "workspaces:\n  - name: suite\n    projects: ["+jsonQuote(upRoot)+", "+jsonQuote(appRoot)+"]\n")
+	cfg, err := project.Resolve(paths, upRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st, ct := mcp.NewInMemoryTransports()
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- serverpkg.New(cfg).Run(ctx, st) }()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "ws-next-test", Version: "test"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { session.Close(); cancel(); <-serverDone }()
+
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "next",
+		Arguments: map[string]any{
+			"workspace": "suite",
+			"query":     "source:github.com%2Facme%2Fapp/tasks",
+			"claim":     true,
+			"start":     true,
+			"session":   "mcp-ws",
+			"agent":     "pi",
+		},
+	})
+	if err != nil || result.IsError {
+		t.Fatalf("MCP workspace next claim: err=%v result=%+v", err, result)
+	}
+	text := result.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(text, `"id":"BL-1"`) || !strings.Contains(text, `"status":"doing"`) || !strings.Contains(text, `"outcome":"acquired"`) || !strings.Contains(text, `"projects":[`) {
+		t.Fatalf("unexpected MCP workspace next output: %s", text)
+	}
+	appState, err := os.ReadFile(filepath.Join(appRoot, ".worklease-fake.json"))
+	if err != nil || !strings.Contains(string(appState), `"c-mcp-ws"`) {
+		t.Fatalf("expected claim in app control root: %v %s", err, appState)
+	}
+	if upState, err := os.ReadFile(filepath.Join(upRoot, ".worklease-fake.json")); err == nil && strings.Contains(string(upState), `"c-mcp-ws"`) {
+		t.Fatalf("claim leaked into upstream control root: %s", upState)
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

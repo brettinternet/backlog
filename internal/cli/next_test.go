@@ -3,6 +3,7 @@ package cli_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -337,5 +338,111 @@ func TestNextWaitCLI(t *testing.T) {
 	code, out, stderr = run("-C", root, "next", "--wait", "--exit-when-settled", "--timeout", "5s", "--json")
 	if code != 0 || stderr != "" || !strings.Contains(out, `"waited":false`) || !strings.Contains(out, `"reason":"empty"`) {
 		t.Fatalf("settled empty: %d %s %s", code, out, stderr)
+	}
+}
+
+func TestWorkspaceNextClaimAndCrossProjectResolution(t *testing.T) {
+	testkit.Isolate(t)
+	testkit.Unix(t, "a Python fake Worklease")
+	base := t.TempDir()
+	bin := t.TempDir()
+	put(t, filepath.Join(bin, "worklease"), `#!/usr/bin/env python3
+import fcntl, json, pathlib, sys
+argv = sys.argv[1:]
+if argv == ["version", "--json"]:
+    print(json.dumps(dict(schemaVersion=2, ok=True, version="1.10.1")))
+    sys.exit(0)
+if argv == ["--json", "profile", "show"]:
+    print(json.dumps(dict(schemaVersion=2, ok=True, builtin=True, profile=dict(builtin=True, name="local"))))
+    sys.exit(0)
+op = argv[1]
+session = argv[argv.index("--session") + 1] if "--session" in argv else None
+state_path = pathlib.Path.cwd() / ".worklease-fake.json"
+lock = open(str(state_path) + ".lock", "a+")
+fcntl.flock(lock, fcntl.LOCK_EX)
+state = json.loads(state_path.read_text()) if state_path.exists() else dict(claims={})
+claim = state["claims"].get(session)
+resp = dict(schemaVersion=2, ok=True)
+if op == "handle":
+    if claim is None:
+        resp.update(ok=False, error=dict(reason="handle-malformed", message="handle is missing"))
+    else:
+        resp.update(claim, authorityId="a", selectedAuthorityId="a", authorityMatchesSelection=True, selectorType="contextual", selectorProvenance="resolved", selectorSession=session, recordedState="ready", handlePath="/h/" + session, pendingRequestPresent=False)
+elif op == "runs":
+    resp["runs"] = []
+elif op in ("status", "verify"):
+    resp["claim"] = claim
+elif op == "acquire":
+    res = argv[argv.index("--resource") + 1]
+    holder = next((c for c in state["claims"].values() if res in c["resources"]), None)
+    if holder:
+        resp.update(ok=False, error=dict(reason="already-claimed", message="held", details=dict(holder=holder)))
+    else:
+        key = argv[argv.index("--work-key") + 1]
+        claim = dict(claimId="c-" + session, resources=[res], workKey=key, sessionId=session, agentId="agent", authorityId="a", active=True, expiresAt="2030-01-01T00:00:00Z")
+        state["claims"][session] = claim
+        resp.update(claim)
+elif op == "list":
+    resp["claims"] = list(state["claims"].values())
+elif op == "release":
+    del state["claims"][session]
+elif op == "watch":
+    sys.exit(0)
+state_path.write_text(json.dumps(state))
+print(json.dumps(resp))
+sys.exit(0 if resp["ok"] else 2)
+`)
+	if err := os.Chmod(filepath.Join(bin, "worklease"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	upRoot := filepath.Join(base, "upstream")
+	appRoot := filepath.Join(base, "app")
+	for _, dir := range []string{filepath.Join(upRoot, ".git"), filepath.Join(upRoot, "items"), filepath.Join(appRoot, ".git"), filepath.Join(appRoot, "items")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(t, filepath.Join(upRoot, ".git", "config"), "[core]\n bare = false\n")
+	put(t, filepath.Join(appRoot, ".git", "config"), "[core]\n bare = false\n")
+	put(t, filepath.Join(upRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/upstream, name: Up}\nsources: [{id: tasks, type: native, path: items, prefix: UP}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: working, name: Working, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: working, done: done}\ncoordination: {worklease: {}}\n")
+	put(t, filepath.Join(appRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/app, name: App}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: doing, name: Doing, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: doing, done: done}\ncoordination: {worklease: {}}\n")
+	put(t, filepath.Join(upRoot, "items", "UP-1.md"), "---\nid: UP-1\ntitle: Upstream done\nstatus: done\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+	put(t, filepath.Join(appRoot, "items", "BL-1.md"), "---\nid: BL-1\ntitle: App unblocked\nstatus: todo\nblocked_by: [\"github.com%2Facme%2Fupstream/tasks:UP-1\"]\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, paths.ConfigFile, fmt.Sprintf("workspaces:\n  - name: suite\n    projects: [%q, %q]\n", upRoot, appRoot))
+
+	// Standalone bl check on appRoot must exit 0 with no dangling-ref warning.
+	code, out, stderr := run("-C", appRoot, "check", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"findings":[]`) {
+		t.Fatalf("standalone bl check with cross-project ref: %d %s %s", code, out, stderr)
+	}
+
+	// Workspace next --claim --start from upRoot acquires and starts appRoot's BL-1 in appRoot's context.
+	code, out, stderr = run("-C", upRoot, "next", "--workspace", "suite", "--claim", "--start", "--session", "ws-loop", "source:github.com%2Facme%2Fapp/tasks", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("workspace next --claim --start: %d %s %s", code, out, stderr)
+	}
+	if !strings.Contains(out, `"id":"BL-1"`) || !strings.Contains(out, `"status":"doing"`) || !strings.Contains(out, `"outcome":"acquired"`) || !strings.Contains(out, `"projects":[`) {
+		t.Fatalf("unexpected workspace next --claim --start output: %s", out)
+	}
+	// Resuming the same session returns the held item without acquiring again.
+	code, out, stderr = run("-C", upRoot, "next", "--workspace", "suite", "--claim", "--session", "ws-loop", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"resumed":true`) || !strings.Contains(out, `"id":"BL-1"`) {
+		t.Fatalf("workspace next resume: %d %s %s", code, out, stderr)
+	}
+	// Single-project bl next --claim --start on appRoot with a second item also resolves cross-project blocker.
+	put(t, filepath.Join(appRoot, "items", "BL-2.md"), "---\nid: BL-2\ntitle: Second app item\nstatus: todo\nblocked_by: [\"github.com%2Facme%2Fupstream/tasks:UP-1\"]\ncreated: 2026-10-22T00:00:01Z\nupdated: 2026-10-22T00:00:01Z\n---\n")
+	code, out, stderr = run("-C", appRoot, "next", "--claim", "--start", "--session", "single-loop", "--json")
+	if code != 0 || stderr != "" || !strings.Contains(out, `"id":"BL-2"`) || !strings.Contains(out, `"status":"doing"`) {
+		t.Fatalf("single-project next --claim --start with cross-project blocker: %d %s %s", code, out, stderr)
 	}
 }

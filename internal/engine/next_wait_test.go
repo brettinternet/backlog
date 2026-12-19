@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/brettinternet/backlog/internal/format"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/testkit"
 )
 
 type waitCoordinator struct {
@@ -427,4 +429,249 @@ func TestNextWaitClaimContentionThenAcquire(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for contended claim to acquire")
 	}
+}
+
+const perCwdWorkleasePy = `#!/usr/bin/env python3
+import fcntl, json, pathlib, sys
+argv = sys.argv[1:]
+if argv == ["version", "--json"]:
+    print(json.dumps(dict(schemaVersion=2, ok=True, version="1.10.1")))
+    sys.exit(0)
+if argv == ["--json", "profile", "show"]:
+    print(json.dumps(dict(schemaVersion=2, ok=True, builtin=True, profile=dict(builtin=True, name="local"))))
+    sys.exit(0)
+op = argv[1]
+session = argv[argv.index("--session") + 1] if "--session" in argv else None
+state_path = pathlib.Path.cwd() / ".worklease-fake.json"
+lock = open(str(state_path) + ".lock", "a+")
+fcntl.flock(lock, fcntl.LOCK_EX)
+state = json.loads(state_path.read_text()) if state_path.exists() else dict(claims={})
+claim = state["claims"].get(session)
+resp = dict(schemaVersion=2, ok=True)
+if op == "handle":
+    if claim is None:
+        resp.update(ok=False, error=dict(reason="handle-malformed", message="handle is missing"))
+    else:
+        resp.update(claim, authorityId="a", selectedAuthorityId="a", authorityMatchesSelection=True, selectorType="contextual", selectorProvenance="resolved", selectorSession=session, recordedState="ready", handlePath="/h/" + session, pendingRequestPresent=False)
+elif op == "runs":
+    resp["runs"] = []
+elif op in ("status", "verify"):
+    resp["claim"] = claim
+elif op == "acquire":
+    res = argv[argv.index("--resource") + 1]
+    holder = next((c for c in state["claims"].values() if res in c["resources"]), None)
+    if holder:
+        resp.update(ok=False, error=dict(reason="already-claimed", message="held", details=dict(holder=holder)))
+    else:
+        key = argv[argv.index("--work-key") + 1]
+        claim = dict(claimId="c-" + session, resources=[res], workKey=key, sessionId=session, agentId="agent", authorityId="a", active=True, expiresAt="2030-01-01T00:00:00Z")
+        state["claims"][session] = claim
+        resp.update(claim)
+elif op == "list":
+    resp["claims"] = list(state["claims"].values())
+    (pathlib.Path.cwd() / ".worklease-listed").write_text("1")
+elif op == "release":
+    del state["claims"][session]
+elif op == "watch":
+    sys.exit(0)
+state_path.write_text(json.dumps(state))
+print(json.dumps(resp))
+sys.exit(0 if resp["ok"] else 2)
+`
+
+func installPerCwdWorklease(t *testing.T) {
+	t.Helper()
+	testkit.Unix(t, "a Python fake Worklease")
+	bin := t.TempDir()
+	path := filepath.Join(bin, "worklease")
+	if err := os.WriteFile(path, []byte(perCwdWorkleasePy), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// Workspace NextWait --claim --start must wake when a sibling project's blocker
+// transitions to a satisfiedBy status, claim only in the winning item's owning
+// project control root, and apply the owning project's workflow status policy.
+func TestNextWaitWorkspaceClaimUnblocksOnSiblingDone(t *testing.T) {
+	testkit.Isolate(t)
+	installPerCwdWorklease(t)
+	base := t.TempDir()
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upRoot := filepath.Join(base, "upstream")
+	appRoot := filepath.Join(base, "app")
+	write(filepath.Join(upRoot, ".git", "config"), "[core]\n bare = false\n")
+	write(filepath.Join(appRoot, ".git", "config"), "[core]\n bare = false\n")
+	write(filepath.Join(upRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/upstream, name: Up}\nsources: [{id: tasks, type: native, path: items, prefix: UP}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: working, name: Working, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: working, done: done}\ncoordination: {worklease: {}}\n")
+	write(filepath.Join(appRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/app, name: App}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: doing, name: Doing, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: doing, done: done}\ncoordination: {worklease: {}}\n")
+	write(filepath.Join(upRoot, "items", "UP-1.md"), "---\nid: UP-1\ntitle: Upstream task\nstatus: todo\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+	write(filepath.Join(appRoot, "items", "BL-1.md"), "---\nid: BL-1\ntitle: App task\nstatus: todo\nblocked_by: [\"github.com%2Facme%2Fupstream/tasks:UP-1\"]\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(paths.ConfigFile, fmt.Sprintf("workspaces:\n  - name: suite\n    projects: [%q, %q]\n", upRoot, appRoot))
+	baseCfg, err := project.Resolve(paths, appRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsCfg, err := project.OpenWorkspace(baseCfg, "suite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := engine.WithCoordination(context.Background(), engine.NewCoordinator(baseCfg), model.CallerContext{Session: "loop"})
+	done := make(chan engine.NextWaitResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := engine.NextWait(ctx, wsCfg, engine.NextWaitOptions{
+			Query:   "source:github.com%2Facme%2Fapp/tasks",
+			Claim:   true,
+			Start:   true,
+			Timeout: 5 * time.Second,
+			Poll:    10 * time.Second,
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- res
+	}()
+
+	// Wait until the initial workspace evaluation has completed (worklease list
+	// runs during evaluateNextClaim's post-selection LoadReads) so NextWait is
+	// guaranteed to enter the wait loop before we unblock UP-1.
+	waitForFile(t, filepath.Join(appRoot, ".worklease-listed"))
+	time.Sleep(50 * time.Millisecond)
+	write(filepath.Join(upRoot, "items", "UP-1.md"), "---\nid: UP-1\ntitle: Upstream task\nstatus: done\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:01Z\n---\n")
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("workspace NextWait error: %v", err)
+	case res := <-done:
+		if !res.Waited || res.Reason != engine.NextWaitReady || len(res.Items) != 1 {
+			t.Fatalf("unexpected workspace NextWait result: %+v", res)
+		}
+		if res.Items[0].Ref.Source != "github.com%2Facme%2Fapp/tasks" || res.Items[0].Ref.ID != "BL-1" || res.Items[0].Status != "doing" {
+			t.Fatalf("wrong item or status policy: %+v", res.Items[0])
+		}
+		if res.NextOutcome == nil || res.Claim == nil || res.Claim.Outcome != model.ClaimAcquired || res.Status != "written" {
+			t.Fatalf("unexpected workspace claim outcome: %+v", res.NextOutcome)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for workspace NextWait to wake on sibling unblock")
+	}
+
+	// Verify claim landed in appRoot's Worklease state and did NOT leak into upRoot.
+	appState, err := os.ReadFile(filepath.Join(appRoot, ".worklease-fake.json"))
+	if err != nil || !contains(string(appState), `"c-loop"`) {
+		t.Fatalf("expected claim in app control root: %v %s", err, appState)
+	}
+	if upState, err := os.ReadFile(filepath.Join(upRoot, ".worklease-fake.json")); err == nil && contains(string(upState), `"c-loop"`) {
+		t.Fatalf("claim leaked into upstream control root: %s", upState)
+	}
+}
+
+// Single-project NextWait --claim --start must attach a watcher to referenced
+// sibling workspace native directories and wake when the upstream blocker is done.
+func TestNextWaitSingleProjectCrossProjectUnblock(t *testing.T) {
+	testkit.Isolate(t)
+	installPerCwdWorklease(t)
+	base := t.TempDir()
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upRoot := filepath.Join(base, "upstream")
+	appRoot := filepath.Join(base, "app")
+	write(filepath.Join(upRoot, ".git", "config"), "[core]\n bare = false\n")
+	write(filepath.Join(appRoot, ".git", "config"), "[core]\n bare = false\n")
+	write(filepath.Join(upRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/upstream, name: Up}\nsources: [{id: tasks, type: native, path: items, prefix: UP}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: done, name: Done, category: done}]\n")
+	write(filepath.Join(appRoot, "backlog.yaml"), "version: 1\nproject: {id: github.com/acme/app, name: App}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses: [{key: todo, name: Todo, category: todo}, {key: doing, name: Doing, category: active}, {key: done, name: Done, category: done}]\nworkflow: {start: doing, done: done}\ncoordination: {worklease: {}}\n")
+	write(filepath.Join(upRoot, "items", "UP-1.md"), "---\nid: UP-1\ntitle: Upstream task\nstatus: todo\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+	write(filepath.Join(appRoot, "items", "BL-1.md"), "---\nid: BL-1\ntitle: App task\nstatus: todo\nblocked_by: [\"github.com%2Facme%2Fupstream/tasks:UP-1\"]\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:00Z\n---\n")
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(paths.ConfigFile, fmt.Sprintf("workspaces:\n  - name: suite\n    projects: [%q, %q]\n", upRoot, appRoot))
+	appCfg, err := project.Resolve(paths, appRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := engine.WithCoordination(context.Background(), engine.NewCoordinator(appCfg), model.CallerContext{Session: "solo"})
+	done := make(chan engine.NextWaitResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := engine.NextWait(ctx, appCfg, engine.NextWaitOptions{
+			Claim:   true,
+			Start:   true,
+			Timeout: 5 * time.Second,
+			Poll:    10 * time.Second,
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- res
+	}()
+
+	waitForFile(t, filepath.Join(appRoot, ".worklease-listed"))
+	time.Sleep(50 * time.Millisecond)
+	write(filepath.Join(upRoot, "items", "UP-1.md"), "---\nid: UP-1\ntitle: Upstream task\nstatus: done\ncreated: 2026-10-22T00:00:00Z\nupdated: 2026-10-22T00:00:01Z\n---\n")
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("single-project NextWait error: %v", err)
+	case res := <-done:
+		if !res.Waited || res.Reason != engine.NextWaitReady || len(res.Items) != 1 || res.Items[0].Ref.ID != "BL-1" || res.Items[0].Status != "doing" {
+			t.Fatalf("unexpected single-project cross-project NextWait result: %+v", res)
+		}
+		if res.NextOutcome == nil || res.Claim == nil || res.Claim.Outcome != model.ClaimAcquired || res.Status != "written" {
+			t.Fatalf("unexpected claim outcome: %+v", res.NextOutcome)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for single-project NextWait to wake on sibling watcher")
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || func() bool {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	}())
 }

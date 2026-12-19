@@ -72,8 +72,8 @@ func TestWorkspaceReadFlags(t *testing.T) {
 		}
 	}
 	code, out, _ := run("-C", root, "next", "--workspace", "mine", "--claim", "--json")
-	if code != 2 || !strings.Contains(out, "workspace next is read-only") {
-		t.Fatalf("unsafe workspace claim: %d %s", code, out)
+	if code != 2 || !strings.Contains(out, `"reason":"session-required"`) {
+		t.Fatalf("workspace claim without session: %d %s", code, out)
 	}
 	// A coordinated workspace must advertise claim-query support, rather than
 	// reject a valid predicate merely because the composed snapshot omitted it.

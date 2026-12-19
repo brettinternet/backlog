@@ -405,3 +405,50 @@ func TestReadinessSummary(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluateExternalBlockers(t *testing.T) {
+	t.Parallel()
+	extDone := model.Ref{Source: "upstream/tasks", ID: "UP-1"}
+	extOpen := model.Ref{Source: "upstream/tasks", ID: "UP-2"}
+	extStale := model.Ref{Source: "upstream/tasks", ID: "UP-3"}
+	extMissing := model.Ref{Source: "upstream/tasks", ID: "UP-4"}
+
+	a := item("BL-1")
+	a.BlockedBy = []model.Ref{extDone}
+	b := item("BL-2")
+	b.BlockedBy = []model.Ref{extOpen}
+	c := item("BL-3")
+	c.BlockedBy = []model.Ref{extStale}
+	d := item("BL-4")
+	d.BlockedBy = []model.Ref{extMissing}
+
+	in := input(a, b, c, d)
+	in.ExternalBlockers = map[model.Ref]model.Item{
+		extDone:  {Ref: extDone, Category: model.Done},
+		extOpen:  {Ref: extOpen, Category: model.Todo},
+		extStale: {Ref: extStale, Category: model.Done},
+	}
+	in.Stale = map[model.Ref]bool{extStale: true}
+
+	res := engine.Evaluate(in)
+	byID := map[string]engine.Explanation{}
+	for _, e := range res.Items {
+		byID[e.Ref.ID] = e
+	}
+	if byID["BL-1"].Readiness != engine.Ready {
+		t.Fatalf("BL-1 should be ready when external blocker is done: %+v", byID["BL-1"])
+	}
+	if byID["BL-2"].Readiness != engine.Blocked || byID["BL-2"].Reasons[0].Code != "blocker" {
+		t.Fatalf("BL-2 should be blocked by open external blocker: %+v", byID["BL-2"])
+	}
+	if byID["BL-3"].Readiness != engine.Unknown || byID["BL-3"].Reasons[0].Code != "blocker-unknown" {
+		t.Fatalf("BL-3 should fail closed as blocker-unknown for stale external target: %+v", byID["BL-3"])
+	}
+	if byID["BL-4"].Readiness != engine.Unknown || byID["BL-4"].Reasons[0].Code != "blocker-unknown" {
+		t.Fatalf("BL-4 should fail closed as blocker-unknown for missing external target: %+v", byID["BL-4"])
+	}
+	wantSummary := engine.ReadinessSummary{ReadyUnclaimed: 1, BlockedExternally: 3}
+	if res.Summary != wantSummary {
+		t.Fatalf("summary = %+v, want %+v", res.Summary, wantSummary)
+	}
+}

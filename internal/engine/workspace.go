@@ -302,8 +302,14 @@ func loadWorkspaceReads(ctx context.Context, cfg project.Config, archived, sprin
 		}
 	}
 	s.Query.Items = workspaceItems(cfg, s.Query.Items)
+	var claimStates map[model.Ref]Claim
 	var warnings []string
-	s.Ranking, _, s.claims, warnings = workspaceRanking(ctx, cfg, s.Query.Items, archives, stale, s.Query.Sprints, s.Query.Now)
+	s.Ranking, claimStates, s.claims, warnings = workspaceRanking(ctx, cfg, s.Query.Items, archives, stale, s.Query.Sprints, s.Query.Now)
+	configs := make(map[string]project.Config, len(cfg.Workspace.Projects))
+	for _, p := range cfg.Workspace.Projects {
+		configs[p.Project.ID] = p
+	}
+	s.input = Input{Items: s.Query.Items, Me: cfg.Identities(), Archived: archives, Stale: stale, Projects: configs, Claims: claimStates, Sprints: s.Query.Sprints, Sources: cfg.Sources}
 	s.Warnings = append(s.Warnings, warnings...)
 	for _, e := range s.Ranking.Items {
 		s.Query.Next = append(s.Query.Next, e.Ref)
@@ -313,4 +319,103 @@ func loadWorkspaceReads(ctx context.Context, cfg project.Config, archived, sprin
 	}
 	s.Query.Me = cfg.Identities()
 	return s, nil
+}
+
+type externalBlockerSource struct {
+	cfg    project.Config
+	source project.SourceConfig
+}
+
+// loadExternalBlockers resolves qualified cross-project blocked_by references
+// read-only against configured user workspaces for single-project readiness
+// evaluation. Missing, untrusted, unreadable, or stale targets are omitted or
+// marked stale so Evaluate fails closed as blocker-unknown.
+func loadExternalBlockers(ctx context.Context, cfg project.Config, items []model.Item) (map[model.Ref]model.Item, map[model.Ref]bool, []externalBlockerSource) {
+	if cfg.Workspace != nil || len(cfg.Workspaces) == 0 {
+		return nil, nil, nil
+	}
+	// Map projectID -> localSource -> set of exact qualified source spellings seen.
+	needed := map[string]map[string]map[string]bool{}
+	projectIDs := map[string]bool{}
+	for _, item := range items {
+		for _, ref := range item.BlockedBy {
+			projectID, localSource, ok := project.SplitWorkspaceSource(ref.Source)
+			if !ok || projectID == cfg.Project.ID {
+				continue
+			}
+			projectIDs[projectID] = true
+			if needed[projectID] == nil {
+				needed[projectID] = map[string]map[string]bool{}
+			}
+			if needed[projectID][localSource] == nil {
+				needed[projectID][localSource] = map[string]bool{}
+			}
+			needed[projectID][localSource][ref.Source] = true
+		}
+	}
+	if len(projectIDs) == 0 {
+		return nil, nil, nil
+	}
+	siblings := project.ResolveWorkspaceProjects(cfg, projectIDs)
+	if len(siblings) == 0 {
+		return nil, nil, nil
+	}
+	extItems := map[model.Ref]model.Item{}
+	extStale := map[model.Ref]bool{}
+	var watchers []externalBlockerSource
+	for projectID, sourcesNeeded := range needed {
+		siblingCfg, ok := siblings[projectID]
+		if !ok {
+			continue
+		}
+		for n, sc := range siblingCfg.Sources {
+			spellings := sourcesNeeded[sc.ID]
+			if len(spellings) == 0 {
+				continue
+			}
+			if siblingCfg.RequireTrusted(fmt.Sprintf("sources[%d]", n)) != nil {
+				continue
+			}
+			if sc.Type == "external" {
+				continue
+			}
+			backend, err := openRawSource(siblingCfg, sc)
+			if err != nil {
+				continue
+			}
+			var delta source.Delta
+			if remoteSource(siblingCfg, sc.ID) {
+				loader, ok := backend.(source.InitialLoader)
+				if !ok {
+					continue
+				}
+				delta, err = loader.LoadInitial(ctx)
+				if err != nil {
+					continue
+				}
+			} else {
+				delta, err = loadObservation(ctx, backend, source.Cursor{})
+				if err != nil {
+					continue
+				}
+				watchers = append(watchers, externalBlockerSource{cfg: siblingCfg, source: sc})
+			}
+			for _, item := range delta.Items {
+				if delta.Archived[item.Ref] {
+					continue
+				}
+				isStale := delta.Stale[item.Ref] || delta.Coverage == source.Unknown
+				for qualifiedSource := range spellings {
+					qItem := item
+					qItem.Ref.Source = qualifiedSource
+					qItem.Project = siblingCfg.Project.ID
+					extItems[qItem.Ref] = qItem
+					if isStale {
+						extStale[qItem.Ref] = true
+					}
+				}
+			}
+		}
+	}
+	return extItems, extStale, watchers
 }

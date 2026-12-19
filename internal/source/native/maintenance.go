@@ -16,6 +16,7 @@ import (
 	"github.com/brettinternet/backlog/internal/autocommit"
 	"github.com/brettinternet/backlog/internal/format"
 	"github.com/brettinternet/backlog/internal/model"
+	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/source"
 )
 
@@ -133,6 +134,15 @@ func referenceTarget(ref string, defaultSource string) itemKey {
 	return normalizedKey(sourceID, id)
 }
 
+func isQualifiedCrossProjectRef(ref string) bool {
+	sourceID, id, qualified := strings.Cut(ref, ":")
+	if !qualified || id == "" {
+		return false
+	}
+	_, _, ok := project.SplitWorkspaceSource(sourceID)
+	return ok
+}
+
 func pathOrder(path string) string { return filepath.ToSlash(filepath.Clean(path)) }
 
 func validateFiles(files []checkedFile, parseFindings []source.Finding) []source.Finding {
@@ -211,7 +221,7 @@ func validateFiles(files []checkedFile, parseFindings []source.Finding) []source
 		from := normalizedKey(f.source.options.ID, f.item.Ref.ID)
 		for _, ref := range f.doc.References() {
 			to := referenceTarget(ref.Value, f.source.options.ID)
-			if !known[to] {
+			if !known[to] && !isQualifiedCrossProjectRef(ref.Value) {
 				findings = append(findings, source.Finding{Code: "dangling-ref", Severity: "warning", Path: f.path, Line: ref.Line, Message: ref.Field + " references missing item " + ref.Value})
 			}
 			edge := graphEdge{target: to, path: f.path, line: ref.Line}

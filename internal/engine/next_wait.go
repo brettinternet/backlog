@@ -50,15 +50,22 @@ type claimWatcher interface {
 
 const defaultNextWaitPoll = 5 * time.Second
 
+type projectClaimWatch struct {
+	cfg       project.Config
+	resources []string
+}
+
 type nextEval struct {
-	items           []model.Item
-	summary         ReadinessSummary
-	explanations    []NextExplanation
-	outcome         *NextOutcome
-	warnings        []string
-	activeResources []string
-	nextExpiry      time.Time
-	contended       bool
+	items            []model.Item
+	summary          ReadinessSummary
+	explanations     []NextExplanation
+	outcome          *NextOutcome
+	warnings         []string
+	activeResources  []string
+	projectClaims    []projectClaimWatch
+	externalWatchers []externalBlockerSource
+	nextExpiry       time.Time
+	contended        bool
 }
 
 // NextWait evaluates readiness immediately and, when no ready item is available
@@ -137,7 +144,7 @@ func NextWait(ctx context.Context, cfg project.Config, opts NextWaitOptions) (Ne
 	}()
 
 	fileWake := make(chan struct{}, 1)
-	startNextWatchers(watchCtx, cfg, fileWake, &watchWG)
+	startNextWatchers(watchCtx, cfg, ev.externalWatchers, fileWake, &watchWG)
 
 	c, _ := Coordination(ctx)
 	cw, hasClaimWatcher := c.(claimWatcher)
@@ -191,10 +198,10 @@ func NextWait(ctx context.Context, cfg project.Config, opts NextWaitOptions) (Ne
 
 		var claimWake chan struct{}
 		var cancelClaim context.CancelFunc
-		var claimDone chan struct{}
+		var claimWG sync.WaitGroup
 		var claimStart time.Time
 		skipClaimWatch := lastWatchFast && slices.Equal(lastWatched, ev.activeResources)
-		if hasClaimWatcher && len(ev.activeResources) > 0 && !skipClaimWatch {
+		if !skipClaimWatch {
 			watchTimeout := time.Hour
 			if opts.Timeout > 0 && remaining < watchTimeout {
 				watchTimeout = remaining
@@ -202,18 +209,41 @@ func NextWait(ctx context.Context, cfg project.Config, opts NextWaitOptions) (Ne
 			if untilExpiry > 0 && untilExpiry+time.Second < watchTimeout {
 				watchTimeout = untilExpiry + time.Second
 			}
-			claimWake = make(chan struct{}, 1)
-			claimDone = make(chan struct{})
-			var claimCtx context.Context
-			claimCtx, cancelClaim = context.WithCancel(watchCtx)
-			resources := slices.Clone(ev.activeResources)
-			claimStart = nowFn()
-			go func() {
-				defer close(claimDone)
-				if err := cw.WatchClaims(claimCtx, resources, watchTimeout); err == nil {
-					latest(claimWake, struct{}{})
+			if cfg.Workspace != nil && len(ev.projectClaims) > 0 {
+				var claimCtx context.Context
+				for _, pw := range ev.projectClaims {
+					if len(pw.resources) == 0 || !pw.cfg.Coordination.Enabled() {
+						continue
+					}
+					pc, _ := Coordination(ProjectContext(ctx, pw.cfg))
+					pcw, ok := pc.(claimWatcher)
+					if !ok {
+						continue
+					}
+					if claimWake == nil {
+						claimWake = make(chan struct{}, 1)
+						claimCtx, cancelClaim = context.WithCancel(watchCtx)
+						claimStart = nowFn()
+					}
+					resources := slices.Clone(pw.resources)
+					claimWG.Go(func() {
+						if err := pcw.WatchClaims(claimCtx, resources, watchTimeout); err == nil {
+							latest(claimWake, struct{}{})
+						}
+					})
 				}
-			}()
+			} else if hasClaimWatcher && len(ev.activeResources) > 0 {
+				claimWake = make(chan struct{}, 1)
+				var claimCtx context.Context
+				claimCtx, cancelClaim = context.WithCancel(watchCtx)
+				resources := slices.Clone(ev.activeResources)
+				claimStart = nowFn()
+				claimWG.Go(func() {
+					if err := cw.WatchClaims(claimCtx, resources, watchTimeout); err == nil {
+						latest(claimWake, struct{}{})
+					}
+				})
+			}
 		}
 
 		var timedOut bool
@@ -225,7 +255,7 @@ func NextWait(ctx context.Context, cfg project.Config, opts NextWaitOptions) (Ne
 			stopTimer(expiryTimer)
 			if cancelClaim != nil {
 				cancelClaim()
-				<-claimDone
+				claimWG.Wait()
 			}
 			return finish(ev, true, ""), ctx.Err()
 		case <-timeoutCh:
@@ -242,7 +272,7 @@ func NextWait(ctx context.Context, cfg project.Config, opts NextWaitOptions) (Ne
 		stopTimer(expiryTimer)
 		if cancelClaim != nil {
 			cancelClaim()
-			<-claimDone
+			claimWG.Wait()
 		}
 		if wokeByClaim {
 			lastWatched = slices.Clone(ev.activeResources)
@@ -307,7 +337,8 @@ func evaluateNextRead(ctx context.Context, cfg project.Config, opts NextWaitOpti
 			out.explanations = append(out.explanations, NextExplanation{Explanation: e, Included: included})
 		}
 	}
-	out.activeResources, out.nextExpiry = snap.activeClaimWatch(now)
+	out.activeResources, out.projectClaims, out.nextExpiry = snap.activeClaimWatch(cfg, now)
+	out.externalWatchers = snap.externalWatchers
 	return out, nil
 }
 
@@ -336,12 +367,20 @@ func evaluateNextClaim(ctx context.Context, cfg project.Config, opts NextWaitOpt
 	}
 	out.summary = snap.Ranking.Summary
 	out.warnings = snap.Warnings
-	out.activeResources, out.nextExpiry = snap.activeClaimWatch(now)
+	out.activeResources, out.projectClaims, out.nextExpiry = snap.activeClaimWatch(cfg, now)
+	out.externalWatchers = snap.externalWatchers
 	return out, nil
 }
 
-func (s ReadSnapshot) activeClaimWatch(now time.Time) (resources []string, nextExpiry time.Time) {
+func (s ReadSnapshot) activeClaimWatch(cfg project.Config, now time.Time) (resources []string, perProject []projectClaimWatch, nextExpiry time.Time) {
 	seen := map[string]bool{}
+	byProject := map[string]map[string]bool{}
+	projectCfg := map[string]project.Config{}
+	if cfg.Workspace != nil {
+		for _, p := range cfg.Workspace.Projects {
+			projectCfg[p.Project.ID] = p
+		}
+	}
 	for _, item := range s.Query.Items {
 		if closed(item) {
 			continue
@@ -354,22 +393,63 @@ func (s ReadSnapshot) activeClaimWatch(now time.Time) (resources []string, nextE
 			nextExpiry = claim.ExpiresAt
 		}
 		for _, r := range claim.Resources {
-			if r != "" && !strings.Contains(r, "[REDACTED]") && !seen[r] {
-				seen[r] = true
-				resources = append(resources, r)
+			if r != "" && !strings.Contains(r, "[REDACTED]") {
+				if !seen[r] {
+					seen[r] = true
+					resources = append(resources, r)
+				}
+				if cfg.Workspace != nil && item.Project != "" {
+					if byProject[item.Project] == nil {
+						byProject[item.Project] = map[string]bool{}
+					}
+					byProject[item.Project][r] = true
+				}
 			}
 		}
 	}
 	slices.Sort(resources)
-	return resources, nextExpiry
+	if cfg.Workspace != nil {
+		for _, p := range cfg.Workspace.Projects {
+			set := byProject[p.Project.ID]
+			if len(set) == 0 {
+				continue
+			}
+			var list []string
+			for r := range set {
+				list = append(list, r)
+			}
+			slices.Sort(list)
+			perProject = append(perProject, projectClaimWatch{cfg: projectCfg[p.Project.ID], resources: list})
+		}
+	}
+	return resources, perProject, nextExpiry
 }
 
-func startNextWatchers(ctx context.Context, cfg project.Config, wake chan struct{}, wg *sync.WaitGroup) {
+func startNextWatchers(ctx context.Context, cfg project.Config, external []externalBlockerSource, wake chan struct{}, wg *sync.WaitGroup) {
 	for i, configured := range cfg.Sources {
 		if cfg.Workspace != nil && !workspaceSourceTrusted(cfg, configured.ID) || cfg.Workspace == nil && cfg.RequireTrusted(fmt.Sprintf("sources[%d]", i)) != nil {
 			continue
 		}
 		backend, err := readSource(cfg, configured)
+		if err != nil {
+			continue
+		}
+		watcher, ok := backend.(source.Watcher)
+		if !ok {
+			continue
+		}
+		wg.Go(func() {
+			_ = watcher.Watch(ctx, func() { latest(wake, struct{}{}) })
+		})
+	}
+	seenExt := map[[2]string]bool{}
+	for _, ext := range external {
+		key := [2]string{ext.cfg.Discovery.ControlRoot, ext.source.ID}
+		if seenExt[key] {
+			continue
+		}
+		seenExt[key] = true
+		backend, err := openRawSource(ext.cfg, ext.source)
 		if err != nil {
 			continue
 		}

@@ -47,6 +47,10 @@ type Input struct {
 	Sprints         []model.Sprint // catalog for ready.sprint
 	// Sources are keyed like item refs; ready.sprint gates only sprint sources.
 	Sources []project.SourceConfig
+	// ExternalBlockers supplies read-only cross-project blocker targets loaded
+	// from sibling workspace projects during single-project readiness checks.
+	// They are never ranked, returned, or counted as local items.
+	ExternalBlockers map[model.Ref]model.Item
 }
 type Reason struct {
 	Code   string            `json:"code"`
@@ -80,12 +84,17 @@ type Result struct {
 // Impact walks only open dependents, with a reusable visited array; it stores
 // counts and a bounded preview, not a quadratic transitive-closure matrix.
 func Evaluate(in Input) Result {
-	out, deps, reverse := assess(in)
-	out.Summary = summarize(in, out.Items, deps)
+	out, deps, reverse, extUnsatisfied := assessWithExternal(in)
+	out.Summary = summarize(in, out.Items, deps, extUnsatisfied)
 	return rank(in, out, deps, reverse)
 }
 
 func assess(in Input) (Result, [][]int, [][]int) {
+	out, deps, reverse, _ := assessWithExternal(in)
+	return out, deps, reverse
+}
+
+func assessWithExternal(in Input) (Result, [][]int, [][]int, []bool) {
 	n := len(in.Items)
 	index := make(map[model.Ref]int, n)
 	for i, item := range in.Items {
@@ -94,6 +103,17 @@ func assess(in Input) (Result, [][]int, [][]int) {
 			index[key] = -1
 		} else {
 			index[key] = i
+		}
+	}
+	externalIndex := make(map[model.Ref]model.Item, len(in.ExternalBlockers))
+	externalAmbiguous := map[model.Ref]bool{}
+	for ref, item := range in.ExternalBlockers {
+		key := canonical(ref)
+		if _, exists := externalIndex[key]; exists {
+			externalAmbiguous[key] = true
+		} else {
+			item.Ref = ref
+			externalIndex[key] = item
 		}
 	}
 	// resolve qualifies a source-local ref and returns its index, or -1 when
@@ -108,11 +128,18 @@ func assess(in Input) (Result, [][]int, [][]int) {
 		return ref, -1
 	}
 	deps, reverse, children := make([][]int, n), make([][]int, n), make([][]int, n)
+	extDeps := make([][]model.Item, n)
+	extUnsatisfied := make([]bool, n)
 	missing, missingChildren := make([][]model.Ref, n), make([][]model.Ref, n)
 	for i, item := range in.Items {
 		for _, ref := range item.BlockedBy {
 			ref, j := resolve(ref, item.Ref)
 			if j < 0 {
+				key := canonical(ref)
+				if target, ok := externalIndex[key]; ok && !externalAmbiguous[key] {
+					extDeps[i] = append(extDeps[i], target)
+					continue
+				}
 				missing[i] = append(missing[i], ref)
 				continue
 			}
@@ -181,6 +208,14 @@ func assess(in Input) (Result, [][]int, [][]int) {
 				blockers = append(blockers, target.Ref)
 			}
 		}
+		for _, target := range extDeps[i] {
+			if in.Stale[target.Ref] || in.Archived[target.Ref] {
+				unknown = append(unknown, target.Ref)
+			} else if !slices.Contains(config.SatisfiedBy, string(target.Category)) {
+				blockers = append(blockers, target.Ref)
+				extUnsatisfied[i] = true
+			}
+		}
 		if len(blockers) > 0 {
 			add("blocker", blockers, nil)
 		}
@@ -241,7 +276,7 @@ func assess(in Input) (Result, [][]int, [][]int) {
 		}
 		out.Items[i] = e
 	}
-	return out, deps, reverse
+	return out, deps, reverse, extUnsatisfied
 }
 
 type blockerKind uint8
@@ -255,7 +290,7 @@ const (
 )
 
 // summarize aggregates open-item readiness counts from the same D12 graph.
-func summarize(in Input, explanations []Explanation, deps [][]int) ReadinessSummary {
+func summarize(in Input, explanations []Explanation, deps [][]int, extUnsatisfied []bool) ReadinessSummary {
 	n := len(in.Items)
 	open := make([]bool, n)
 	claimed := make([]bool, n)
@@ -306,7 +341,7 @@ func summarize(in Input, explanations []Explanation, deps [][]int) ReadinessSumm
 			state[i] = kindReady
 			return kindReady
 		}
-		if !open[i] || hasExternal[i] || hasStatus[i] || hasContainer[i] || !hasBlocker[i] {
+		if !open[i] || hasExternal[i] || hasStatus[i] || hasContainer[i] || !hasBlocker[i] || extUnsatisfied[i] {
 			state[i] = kindExternal
 			return kindExternal
 		}

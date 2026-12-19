@@ -143,7 +143,7 @@ References are local by default, and a local reference must be a native ID. `sou
 blocked_by: [BL-3, docs:DOC-1, "github.com%2Facme%2Fapp/tasks:BL-1"]
 ```
 
-Missing, unloaded, or ambiguous targets are `unknown`. Opening a workspace never rewrites files.
+In single-project `bl next` and `bl next --wait`, qualified cross-project `blocked_by` references resolve read-only when a configured user workspace contains that `project.id` (native/cached status only; sibling files are never mutated). Missing, unloaded, stale, untrusted, or ambiguous targets fail closed as `blocker-unknown`. In standalone single-repo `bl check`, well-formed qualified cross-project references do not emit `dangling-ref` warnings. Opening a workspace never rewrites files.
 
 ### IDs
 
