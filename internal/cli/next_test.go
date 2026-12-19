@@ -290,7 +290,7 @@ func TestNextWaitCLI(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("set in-progress: %d %s", code, stderr)
 	}
-	code, out, stderr = run("-C", root, "next", "--wait", "--timeout", "500ms", "--json")
+	code, out, stderr = run("-C", root, "next", "--wait", "--timeout", "1500ms", "--poll", "2s", "--json")
 	if code != 0 || stderr != "" || !strings.Contains(out, `"waited":true`) || !strings.Contains(out, `"reason":"timeout"`) || !strings.Contains(out, `"items":[]`) {
 		t.Fatalf("timeout: %d %s %s", code, out, stderr)
 	}
