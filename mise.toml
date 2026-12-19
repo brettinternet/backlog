@@ -2,7 +2,7 @@
 staticcheck = "go:honnef.co/go/tools/cmd/staticcheck"
 
 [tools]
-go = "1.27.4"
+go = "1.27.5"
 git-cliff = "2.14.2"
 betterleaks = "1.10.0"
 lefthook = "latest"
