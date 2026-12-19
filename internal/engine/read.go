@@ -30,14 +30,15 @@ import (
 
 // ReadSnapshot is the read-only composition used by command adapters.
 type ReadSnapshot struct {
-	Query     query.Snapshot
-	Ranking   Result
-	Warnings  []string
-	searchers []func(context.Context, string) (map[model.Ref]bool, error)
-	stale     map[model.Ref]bool
-	claims    map[model.Ref]model.ClaimInfo
-	ctx       context.Context
-	input     Input
+	Query            query.Snapshot
+	Ranking          Result
+	Warnings         []string
+	searchers        []func(context.Context, string) (map[model.Ref]bool, error)
+	stale            map[model.Ref]bool
+	claims           map[model.Ref]model.ClaimInfo
+	externalWatchers []externalBlockerSource
+	ctx              context.Context
+	input            Input
 }
 
 // LoadReads loads active items. With archived set, it also loads archive/ on
@@ -156,7 +157,13 @@ func loadReads(ctx context.Context, cfg project.Config, archived, skipUntrusted,
 		}
 	}
 	s.Query.Coordination = coordination
-	s.input = Input{Items: s.Query.Items, Config: cfg.Ready, Me: s.Query.Me, Archived: archivedRefs, Stale: s.stale, Coordination: coordination, Claims: claims, Sprints: s.Query.Sprints, Sources: cfg.Sources}
+	var extBlockers map[model.Ref]model.Item
+	if !skipUntrusted {
+		var extStale map[model.Ref]bool
+		extBlockers, extStale, s.externalWatchers = loadExternalBlockers(ctx, cfg, s.Query.Items)
+		maps.Copy(s.stale, extStale)
+	}
+	s.input = Input{Items: s.Query.Items, Config: cfg.Ready, Me: s.Query.Me, Archived: archivedRefs, Stale: s.stale, Coordination: coordination, Claims: claims, Sprints: s.Query.Sprints, Sources: cfg.Sources, ExternalBlockers: extBlockers}
 	s.Ranking = Evaluate(s.input)
 	for _, e := range s.Ranking.Items {
 		s.Query.Next = append(s.Query.Next, e.Ref)

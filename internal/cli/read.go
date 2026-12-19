@@ -368,9 +368,6 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 			if err != nil {
 				return err
 			}
-			if cfg.Workspace != nil && cmd.Bool("claim") {
-				return &Error{Reason: "usage", Message: "workspace next is read-only; claim from the owning project"}
-			}
 			if cmd.Bool("start") && !cmd.Bool("claim") {
 				return &Error{Reason: "usage", Message: "--start requires --claim"}
 			}
@@ -421,7 +418,7 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 			}
 			if cmd.Bool("claim") {
 				result, err := engine.NextClaim(ctx, cfg, engine.NextClaimOptions{Query: strings.Join(cmd.Args().Slice(), " "), Start: cmd.Bool("start"), Explain: cmd.Bool("explain")})
-				data := nextData{Items: []readItem{}, Explanations: result.Explanations, NextOutcome: &result.NextOutcome}
+				data := nextData{Items: []readItem{}, Projects: workspaceProjects(cfg), Explanations: result.Explanations, NextOutcome: &result.NextOutcome}
 				for _, item := range result.Items {
 					data.Items = append(data.Items, itemjson.NewSummary(item))
 				}

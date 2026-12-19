@@ -254,7 +254,17 @@ BL-3  blocked     unset · unblocks 0 · blocker: BL-1
 
 `--workspace NAME` ranks each item by its own project's policy, adds top-level
 `projects` (`[{id, root?}]`, omitting `root` when non-local) in `--json`
-without altering item fields, and is read-only; claim from the owning project.
+without altering item fields, and supports `--claim [--start]` and `--wait`
+(as does MCP `next` with `workspace`). Claim inspection, acquisition, resume,
+and `--start` status transitions route to the winning candidate's owning
+project context and Worklease control root without leaking claims or status
+policies across projects; pair with a `source:<escaped-project-id>/<source>`
+query to claim only one repository's items while waking on sibling project
+unblocks. In single-project `bl next` and `bl next --wait`, qualified
+cross-project `blocked_by` references (`<escaped-project-id>/<source>:<ID>`)
+resolve read-only against local projects configured in user `workspaces`
+(attaching sibling native directory watchers for `--wait`), failing closed as
+`blocker-unknown` for missing, ambiguous, stale, or untrusted targets.
 For `--claim`, see [Coordination](#coordination).
 
 ## Write commands
@@ -927,7 +937,10 @@ alone exit 0. Invalid config fails `config` and skips the checks that need it.
 
 Validates every active and archived native item. Findings have `code`,
 `severity`, `path`, `line`, and `message` (JSON `data.findings`, `[]` when
-clean). Errors exit 5; warnings don't. `duplicate-title` warns on each open
+clean). Errors exit 5; warnings don't. Well-formed qualified cross-project
+references (`<escaped-project-id>/<source>:<ID>`) are not flagged as
+`dangling-ref` warnings in standalone single-repo checks; genuinely dangling
+local references still warn. `duplicate-title` warns on each open
 active item whose title matches another's in the same source, the duplicates
 `bl new` refuses.
 
