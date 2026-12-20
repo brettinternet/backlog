@@ -51,7 +51,7 @@ func TestFields(t *testing.T) {
 		{`field.score:3`, true}, {`field.score:4`, false}, {`field.tags:x`, true}, {`field.list:z`, true}, {`field.missing:none`, true}, {`field.owner:ops`, true}, {`field.Owner:none`, false},
 		{`claimed:me`, true}, {`claimed:others`, false}, {`claimed:none`, false},
 		{`is:open`, true}, {`is:closed`, false}, {`is:ready`, true}, {`is:blocked`, false}, {`is:waiting`, false}, {`is:unknown`, false}, {`is:mine`, true}, {`is:claimed`, true}, {`is:archived`, true}, {`is:pending`, true},
-		{`has:parent`, true}, {`has:children`, true}, {`has:blockers`, true}, {`has:assignee`, true}, {`has:due`, true}, {`has:criteria`, true}, {`has:claim`, true},
+		{`has:parent`, true}, {`has:children`, true}, {`has:blockers`, true}, {`has:assignee`, true}, {`has:due`, true}, {`has:criteria`, true}, {`has:human-step`, false}, {`has:claim`, true},
 		{`-is:open`, false}, {`is:ready,blocked`, true}, {`"detail pane"`, false}, {``, true},
 	}
 	for _, tc := range cases {
@@ -88,6 +88,34 @@ func TestFields(t *testing.T) {
 	}
 	if parse(t, `status:linear-state`, false).Match(item, inSnap, nil) {
 		t.Fatal("member term matched the entry key")
+	}
+
+	// has:human-step matches unchecked Human: entries in criteria or DoD
+	// (case-insensitive) and is allowed in hook filters.
+	humanCases := []struct {
+		name     string
+		criteria []model.Criterion
+		dod      []model.Criterion
+		want     bool
+	}{
+		{"unchecked criterion", []model.Criterion{{Text: "Human: approve"}}, nil, true},
+		{"unchecked dod case-insensitive", nil, []model.Criterion{{Text: "  human: deploy"}}, true},
+		{"checked human step", []model.Criterion{{Text: "Human: approve", Checked: true}}, []model.Criterion{{Text: "HUMAN: done", Checked: true}}, false},
+		{"non-human unchecked", []model.Criterion{{Text: "Verify human readability"}}, nil, false},
+	}
+	for _, tc := range humanCases {
+		t.Run("human-step/"+tc.name, func(t *testing.T) {
+			it := item
+			it.Criteria, it.DoD = tc.criteria, tc.dod
+			for _, hook := range []bool{false, true} {
+				if got := parse(t, `has:human-step`, hook).Match(it, s, nil); got != tc.want {
+					t.Fatalf("hook=%v Match(has:human-step) = %v, want %v", hook, got, tc.want)
+				}
+				if got := parse(t, `-has:human-step`, hook).Match(it, s, nil); got != !tc.want {
+					t.Fatalf("hook=%v Match(-has:human-step) = %v, want %v", hook, got, !tc.want)
+				}
+			}
+		})
 	}
 	if groups := inSnap.Group([]model.Item{item, included}, "status"); len(groups) != 1 || groups[0].Value != "doing" || len(groups[0].Items) != 2 {
 		t.Fatalf("included groups: %+v", groups)

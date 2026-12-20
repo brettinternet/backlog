@@ -27,7 +27,7 @@ Each read command's data:
 
 With --explain, next also includes explanations for included and excluded
 candidates in a nonempty snapshot. Reasons include blocker, blocker-unknown,
-excluded-label, query, and limit; inspect readiness and reasons, not just inclusion.
+excluded-label, human-step, query, and limit; inspect readiness and reasons, not just inclusion.
 
 New and edit return the summary directly in data. Other writes return
 data.outcomes in input order. Batches attempt all IDs and are atomic per item,

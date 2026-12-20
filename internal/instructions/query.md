@@ -13,7 +13,8 @@ bl ls -- -priority:low
 Use status, category, priority, assignee, label, type, milestone, source,
 parent, blocked-by, blocks, created, updated, due, text, and field.NAME
 predicates. Use is:ready or is:blocked for engine readiness; has:criteria
-checks for acceptance criteria. category:backlog matches drafts. Claim
+checks for acceptance criteria, and has:human-step matches items with an
+unchecked Human: acceptance-criteria or definition-of-done entry. category:backlog matches drafts. Claim
 predicates (claimed:me, claimed:others, claimed:none, is:claimed, has:claim)
 require coordination; an unknown claim never matches claimed:none.
 With Linear or Jira sources, sprint:current, sprint:next, sprint:none, or a

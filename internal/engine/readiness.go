@@ -244,6 +244,9 @@ func assessWithExternal(in Input) (Result, [][]int, [][]int, []bool) {
 				e.Reasons[len(e.Reasons)-1].names = item.Names
 			}
 		}
+		if model.HasUncheckedHumanStep(item) {
+			add("human-step", nil, nil)
+		}
 		if coordination {
 			switch in.Claims[item.Ref] {
 			case ClaimMine, ClaimNone: // owned by this caller or known free
@@ -264,7 +267,7 @@ func assessWithExternal(in Input) (Result, [][]int, [][]int, []bool) {
 				state = Ineligible
 			case "blocker":
 				state = Blocked
-			case "assignee", "claimed":
+			case "assignee", "claimed", "human-step":
 				state = Waiting
 			}
 			if severity(state) > severity(e.Readiness) {
@@ -319,7 +322,7 @@ func summarize(in Input, explanations []Explanation, deps [][]int, extUnsatisfie
 				hasContainer[i] = true
 			case "blocker":
 				hasBlocker[i] = true
-			case "excluded-label", "assignee", "sprint", "stale", "claim-unknown", "blocker-unknown":
+			case "excluded-label", "assignee", "sprint", "stale", "claim-unknown", "blocker-unknown", "human-step":
 				hasExternal[i] = true
 			}
 		}

@@ -113,6 +113,18 @@ Finish every acceptance criterion and delivery obligation, including commits or
 integration if required. Persist blockers and the exact next step if genuinely
 blocked; do not mark incomplete work done.
 
+When all that remains on an item needs a person (a credential, console action,
+approval, or decision), park it in claim-safe order: finish and commit all
+reachable work, add each step as an unchecked `Human:` checklist entry written
+so it can be executed as given (`bl ac ID add "Human: ..."` or `--dod`), return
+the item to a `ready.statuses` status while still holding the claim
+(`bl set ID status=todo --session SESSION --if-version VERSION`), record a
+handoff naming what the person runs afterwards (`bl handoff`), and release
+(`bl release ID --session SESSION`). Any unchecked `Human:` entry keeps the
+item `waiting` (`human-step`) until the person checks it off with evidence.
+When resuming an item that had human steps, read every checked `Human:` entry's
+evidence before continuing.
+
 Before done, before release, and at the end of any unclaimed phase on an item,
 such as PR follow-up or review, record a short handoff for the next person or
 agent: what you did and tried, the commands that reproduce your state, and the

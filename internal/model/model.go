@@ -66,6 +66,33 @@ type Criterion struct {
 	Checked  bool   `json:"checked"`
 	Evidence string `json:"evidence,omitempty"`
 }
+
+const humanStepPrefix = "human:"
+
+// IsHumanStep reports whether a checklist entry's trimmed text starts with
+// "Human:" (case-insensitive), marking a step a person must complete before
+// automated work continues (design.md D47).
+func IsHumanStep(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return len(trimmed) >= len(humanStepPrefix) && strings.EqualFold(trimmed[:len(humanStepPrefix)], humanStepPrefix)
+}
+
+// HasUncheckedHumanStep reports whether item has any unchecked acceptance
+// criterion or definition-of-done entry that is a human step (design.md D47).
+func HasUncheckedHumanStep(item Item) bool {
+	for _, c := range item.Criteria {
+		if !c.Checked && IsHumanStep(c.Text) {
+			return true
+		}
+	}
+	for _, c := range item.DoD {
+		if !c.Checked && IsHumanStep(c.Text) {
+			return true
+		}
+	}
+	return false
+}
+
 type Comment struct {
 	Time         time.Time
 	Author, Body string

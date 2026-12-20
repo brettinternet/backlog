@@ -340,6 +340,26 @@ func TestNextWaitExitWhenSettled(t *testing.T) {
 		}
 	})
 
+	t.Run("immediate-all-blocked-human-step", func(t *testing.T) {
+		cfg, _ := waitFixture(t, false, model.Item{
+			Ref:      model.Ref{ID: "BL-1"},
+			Title:    "Human step",
+			Status:   "todo",
+			Criteria: []model.Criterion{{Text: "Human: approve deploy"}},
+		})
+		res, err := engine.NextWait(context.Background(), cfg, engine.NextWaitOptions{
+			Limit:           1,
+			Timeout:         5 * time.Second,
+			ExitWhenSettled: true,
+		})
+		if err != nil {
+			t.Fatalf("NextWait: %v", err)
+		}
+		if res.Waited || res.Reason != engine.NextWaitAllBlocked || len(res.Items) != 0 || res.Summary.BlockedExternally != 1 {
+			t.Fatalf("unexpected human-step all-blocked result: %+v", res)
+		}
+	})
+
 	t.Run("waits-for-active-claim-then-settles-all-blocked", func(t *testing.T) {
 		cfg, dir := waitFixture(t, true,
 			model.Item{Ref: model.Ref{ID: "BL-1"}, Title: "Active", Status: "doing"},
@@ -648,6 +668,109 @@ func TestNextWaitSingleProjectCrossProjectUnblock(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for single-project NextWait to wake on sibling watcher")
+	}
+}
+
+// Checking the last Human: checklist entry wakes NextWait with reason ready
+// and emits an item.readiness transition in the event log; holding a claim on
+// a human-gated item still resumes it through NextWait --claim.
+func TestNextWaitHumanStepUnblockAndResume(t *testing.T) {
+	testkit.Isolate(t)
+	cfg, _ := waitFixture(t, false, model.Item{
+		Ref:      model.Ref{ID: "BL-1"},
+		Title:    "Human gated",
+		Status:   "todo",
+		Criteria: []model.Criterion{{Text: "Human: approve release"}},
+	})
+	cfg.Paths.StateDir = t.TempDir()
+	cfg.Paths.CacheDir = t.TempDir()
+
+	// Seed the event baseline before waiting so checking the criterion records
+	// a waiting -> ready item.readiness transition.
+	snap, err := engine.LoadReads(context.Background(), cfg, false)
+	if err != nil {
+		t.Fatalf("LoadReads: %v", err)
+	}
+	if len(snap.Query.Items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(snap.Query.Items))
+	}
+	ver := snap.Query.Items[0].Version
+
+	done := make(chan engine.NextWaitResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := engine.NextWait(context.Background(), cfg, engine.NextWaitOptions{
+			Limit:   1,
+			Timeout: 5 * time.Second,
+			Poll:    10 * time.Second,
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- res
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	evidence := "Approved in release ticket #42"
+	if _, err := engine.ApplyWrite(context.Background(), cfg, model.Mutation{
+		Ref:             model.Ref{Source: "tasks", ID: "BL-1"},
+		ExpectedVersion: ver,
+		Op:              model.CheckCriterion,
+		Section:         "Acceptance criteria",
+		Index:           1,
+		Evidence:        &evidence,
+	}); err != nil {
+		t.Fatalf("ApplyWrite check human step: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("NextWait error: %v", err)
+	case res := <-done:
+		if !res.Waited || res.Reason != engine.NextWaitReady || len(res.Items) != 1 || res.Items[0].Ref.ID != "BL-1" {
+			t.Fatalf("unexpected NextWait result after human step check: %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for NextWait to wake on human step check")
+	}
+
+	page, err := engine.ReadEvents(context.Background(), cfg, "", nil, 100)
+	if err != nil {
+		t.Fatalf("ReadEvents: %v", err)
+	}
+	sawReadiness := false
+	for _, ev := range page.Events {
+		if ev.Type == "item.readiness" && ev.Ref == "tasks:BL-1" && ev.Changes["readiness"].From == "waiting" && ev.Changes["readiness"].To == "ready" {
+			sawReadiness = true
+			break
+		}
+	}
+	if !sawReadiness {
+		t.Fatalf("expected item.readiness waiting->ready event, got %+v", page.Events)
+	}
+
+	// A session holding a claim on a human-gated item still resumes it.
+	coordCfg, _ := waitFixture(t, true, model.Item{
+		Ref:      model.Ref{ID: "BL-2"},
+		Title:    "Held human gated",
+		Status:   "doing",
+		Criteria: []model.Criterion{{Text: "Human: verify staging"}},
+	})
+	c := newWaitCoordinator()
+	c.hold("BL-2", "loop", time.Now().Add(10*time.Minute))
+	info := c.claims["res:BL-2"]
+	c.session = model.SessionState{State: model.SessionHeld, Claim: &info}
+	ctx := engine.WithCoordination(context.Background(), c, model.CallerContext{Session: "loop"})
+	res, err := engine.NextWait(ctx, coordCfg, engine.NextWaitOptions{
+		Claim:   true,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NextWait resume human-gated: %v", err)
+	}
+	if res.Waited || res.Reason != engine.NextWaitReady || !res.Resumed || len(res.Items) != 1 || res.Items[0].Ref.ID != "BL-2" {
+		t.Fatalf("expected held human-gated item to resume, got %+v", res)
 	}
 }
 

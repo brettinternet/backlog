@@ -83,7 +83,7 @@ snapshot.
 | `field.NAME` | Exact string form of a raw scalar, or membership in a raw list. `none` matches missing or null. Not ordered. |
 | `claimed` | `me`, `others`, `none` (needs coordination) |
 | `is` | `open` (backlog, todo, or active), `closed`, `ready`, `blocked`, `waiting`, `unknown`, `mine`, `claimed`, `archived`, `pending` (unconfirmed local edit) |
-| `has` | `parent`, `children`, `blockers`, `assignee`, `due`, `criteria`, `claim`, `change`, `pr` |
+| `has` | `parent`, `children`, `blockers`, `assignee`, `due`, `criteria`, `human-step`, `claim`, `change`, `pr` |
 | `change` | `open`, `draft`, `merged`, `closed`, `unknown`, `stale`: the state of any linked change ([Changes](changes.md)) |
 | `checks` | `passing`, `failing`, `pending`, `stale`: any linked change's checks |
 | `review` | `approved`, `changes` (changes requested), `requested`: any linked change's review decision |
@@ -102,6 +102,9 @@ Notes:
   `me.default`.
 - `has:blockers` means the item lists blockers, satisfied or not.
   `has:criteria` means acceptance criteria, not DoD.
+  `has:human-step` matches items with at least one unchecked acceptance-criteria
+  or definition-of-done entry whose trimmed text starts with `Human:`
+  (case-insensitive; design.md D47), including in hook `if:` filters.
 - Claim terms use the bulk claim list. An expired claim is free. A failed or
   redacted list is unknown, so `claimed:none` never matches then.
 - Change terms match when any of the item's linked changes does, so

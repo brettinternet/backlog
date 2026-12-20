@@ -216,8 +216,8 @@ Read-only `bl next --json` (and MCP `next`) also include a top-level `summary`
 object computed from the [D12 readiness graph](design.md#6-readiness-and-next):
 `readyUnclaimed`, `activeClaims`, `blockedByInFlight` (open eligible items
 blocked only by in-flight work), and `blockedExternally` (open eligible items
-excluded by labels, assignee, sprint, unknown/stale state, cycles, or external
-blockers).
+excluded by labels, assignee, sprint, unchecked `Human:` steps, unknown/stale
+state, cycles, or external blockers).
 
 `--wait` blocks until a ready unclaimed item is available, `--timeout DURATION`
 elapses, or (with `--exit-when-settled`) no ready unclaimed items or active
@@ -457,7 +457,11 @@ without it keeps evidence; unchecking removes it. `set N TEXT` rewords one
 entry in place, keeping its check state, position, and evidence. Criteria renumber when one is
 removed, and evidence moves with its criterion. Always pass `--if-version` when
 the indices came from an earlier read. `--dod` applies the same operations to
-definition-of-done items, which are numbered separately from criteria.
+definition-of-done items, which are numbered separately from criteria. Any
+unchecked criterion or definition-of-done entry whose trimmed text starts with
+`Human:` (case-insensitive) marks a human step (design.md D47): the item stays
+`waiting` with reason `human-step` until every such entry is checked, and
+checking the last one emits an `item.readiness` event and wakes `bl next --wait`.
 
 ### `bl edit ID [--section S [--text TEXT|-]]`
 
