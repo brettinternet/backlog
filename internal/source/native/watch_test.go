@@ -239,7 +239,7 @@ func TestWatchedCacheRefresh(t *testing.T) {
 		reads.Add(1)
 		content, err := os.ReadFile(filename)
 		if filename == path && race.Swap(false) {
-			write(t, path, bytes.Replace(content, []byte("Modified"), []byte("Replaced"), 1))
+			write(t, path, bytes.Replace(content, []byte("Modified"), []byte("Replaced-title"), 1))
 		}
 		return content, err
 	})
@@ -277,7 +277,7 @@ func TestWatchedCacheRefresh(t *testing.T) {
 	write(t, path, bytes.Replace(data, []byte("Imported"), []byte("Modified"), 1))
 	race.Store(true)
 	cachedLoad(t, s)
-	if got := cachedLoad(t, s); got.Items[0].Title != "Replaced" {
+	if got := cachedLoad(t, s); got.Items[0].Title != "Replaced-title" {
 		t.Fatal("racing read retained old bytes under a new identity")
 	}
 	replacement := filepath.Join(root, "backlog", ".replacement")
