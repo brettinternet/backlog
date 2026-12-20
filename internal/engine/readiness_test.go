@@ -119,6 +119,23 @@ func TestReadiness(t *testing.T) {
 		{"assigned others", func(in *engine.Input) { in.Items[0].Assignees = []string{"@other"} }, engine.Waiting, []string{"assignee"}},
 		{"assigned me", func(in *engine.Input) { in.Items[0].Assignees = []string{"@me"} }, engine.Ready, []string{"candidate"}},
 		{"assigned both", func(in *engine.Input) { in.Items[0].Assignees = []string{"@other", "@me"} }, engine.Ready, []string{"candidate"}},
+		{"human step criterion", func(in *engine.Input) {
+			in.Items[0].Criteria = []model.Criterion{{Text: "Human: approve production deploy"}}
+		}, engine.Waiting, []string{"human-step"}},
+		{"human step dod case-insensitive", func(in *engine.Input) {
+			in.Items[0].DoD = []model.Criterion{{Text: "  hUmAn: confirm billing"}}
+		}, engine.Waiting, []string{"human-step"}},
+		{"human step checked", func(in *engine.Input) {
+			in.Items[0].Criteria = []model.Criterion{{Text: "Human: approve", Checked: true}}
+			in.Items[0].DoD = []model.Criterion{{Text: "human: verify", Checked: true}}
+		}, engine.Ready, []string{"candidate"}},
+		{"non-human unchecked criterion", func(in *engine.Input) {
+			in.Items[0].Criteria = []model.Criterion{{Text: "Human review mentioned without prefix"}}
+		}, engine.Ready, []string{"candidate"}},
+		{"human step and blocker", func(in *engine.Input) {
+			in.Items[0].BlockedBy = []model.Ref{ref("BL-2")}
+			in.Items[0].Criteria = []model.Criterion{{Text: "Human: sign off"}}
+		}, engine.Blocked, []string{"blocker", "human-step"}},
 		{"claim others", func(in *engine.Input) {
 			in.Coordination = true
 			in.Claims = map[model.Ref]engine.Claim{ref("BL-1"): engine.ClaimOthers}
@@ -256,6 +273,15 @@ func TestExplanationText(t *testing.T) {
 	if got := explanation(engine.Evaluate(in), "BL-1").Text(); got != "high · unblocks 4 (BL-9, BL-12, +2) · blocker-unknown: BL-99" {
 		t.Fatal(got)
 	}
+	in.Items[0].BlockedBy = nil
+	in.Items[0].Criteria = []model.Criterion{{Text: "Human: approve release"}}
+	e = explanation(engine.Evaluate(in), "BL-1")
+	if len(e.Reasons) != 1 || e.Reasons[0].Code != "human-step" || len(e.Reasons[0].Values) != 0 || len(e.Reasons[0].Refs) != 0 {
+		t.Fatalf("unexpected human-step reason: %+v", e.Reasons)
+	}
+	if got := e.Text(); got != "high · unblocks 4 (BL-9, BL-12, +2) · human-step" {
+		t.Fatal(got)
+	}
 }
 
 // Catches a sprint write landing in the wrong sprint: roles must follow the
@@ -300,6 +326,10 @@ func TestReadinessSummary(t *testing.T) {
 
 		human := item("BL-7")
 		human.Labels = []string{"human"}
+		humanStep := item("BL-18")
+		humanStep.Criteria = []model.Criterion{{Text: "Human: approve"}}
+		blockedByHumanStep := item("BL-19")
+		blockedByHumanStep.BlockedBy = []model.Ref{humanStep.Ref}
 		blockedByHuman := item("BL-8")
 		blockedByHuman.BlockedBy = []model.Ref{human.Ref}
 		blockedMixed := item("BL-9")
@@ -323,37 +353,39 @@ func TestReadinessSummary(t *testing.T) {
 		in := input(
 			ready, waitReady,
 			claimedActive, claimedMine, blockedDirect, blockedTransitive,
-			human, blockedByHuman, blockedMixed, blockedUnknown, assignedOther, cycleA, cycleB,
+			human, humanStep, blockedByHumanStep, blockedByHuman, blockedMixed, blockedUnknown, assignedOther, cycleA, cycleB,
 			container, draft, done, archived,
 		)
 		in.Config.ExcludeLabels = []string{"human"}
 		in.Archived = map[model.Ref]bool{archived.Ref: true}
 		in.Coordination = true
 		in.Claims = map[model.Ref]engine.Claim{
-			ready.Ref:             engine.ClaimNone,
-			waitReady.Ref:         engine.ClaimNone,
-			claimedActive.Ref:     engine.ClaimOthers,
-			claimedMine.Ref:       engine.ClaimMine,
-			blockedDirect.Ref:     engine.ClaimNone,
-			blockedTransitive.Ref: engine.ClaimNone,
-			human.Ref:             engine.ClaimNone,
-			blockedByHuman.Ref:    engine.ClaimNone,
-			blockedMixed.Ref:      engine.ClaimNone,
-			blockedUnknown.Ref:    engine.ClaimNone,
-			assignedOther.Ref:     engine.ClaimNone,
-			cycleA.Ref:            engine.ClaimNone,
-			cycleB.Ref:            engine.ClaimNone,
-			container.Ref:         engine.ClaimNone,
-			draft.Ref:             engine.ClaimNone,
-			done.Ref:              engine.ClaimNone,
-			archived.Ref:          engine.ClaimNone,
+			ready.Ref:              engine.ClaimNone,
+			waitReady.Ref:          engine.ClaimNone,
+			claimedActive.Ref:      engine.ClaimOthers,
+			claimedMine.Ref:        engine.ClaimMine,
+			blockedDirect.Ref:      engine.ClaimNone,
+			blockedTransitive.Ref:  engine.ClaimNone,
+			human.Ref:              engine.ClaimNone,
+			humanStep.Ref:          engine.ClaimNone,
+			blockedByHumanStep.Ref: engine.ClaimNone,
+			blockedByHuman.Ref:     engine.ClaimNone,
+			blockedMixed.Ref:       engine.ClaimNone,
+			blockedUnknown.Ref:     engine.ClaimNone,
+			assignedOther.Ref:      engine.ClaimNone,
+			cycleA.Ref:             engine.ClaimNone,
+			cycleB.Ref:             engine.ClaimNone,
+			container.Ref:          engine.ClaimNone,
+			draft.Ref:              engine.ClaimNone,
+			done.Ref:               engine.ClaimNone,
+			archived.Ref:           engine.ClaimNone,
 		}
 		got := engine.Evaluate(in).Summary
 		want := engine.ReadinessSummary{
 			ReadyUnclaimed:    1, // BL-1
 			ActiveClaims:      2, // BL-3, BL-4
 			BlockedByInFlight: 2, // BL-5, BL-6
-			BlockedExternally: 7, // BL-7, BL-8, BL-9, BL-10, BL-11, BL-12, BL-13
+			BlockedExternally: 9, // BL-7, BL-18, BL-19, BL-8, BL-9, BL-10, BL-11, BL-12, BL-13
 		}
 		if got != want {
 			t.Fatalf("summary = %+v, want %+v", got, want)

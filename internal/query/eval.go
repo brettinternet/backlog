@@ -291,6 +291,8 @@ func matchValue(i model.Item, s Snapshot, e *Event, f string, v Value) bool {
 			return i.Due != ""
 		case "criteria":
 			return len(i.Criteria) > 0
+		case "human-step":
+			return model.HasUncheckedHumanStep(i)
 		case "claim":
 			return s.Coordination && (state.Claim == "me" || state.Claim == "others")
 		case "change":

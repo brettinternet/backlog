@@ -35,7 +35,7 @@ The first matching state wins, but every applicable reason is kept:
 | --- | --- |
 | `ineligible` | Archived, status not in `ready.statuses`, an open container, an excluded label, or, for items from sprint-capable sources, outside `ready.sprint` (reason `sprint`) |
 | `blocked` | A known unsatisfied blocker |
-| `waiting` | Assigned only to others, or claimed by someone else |
+| `waiting` | Assigned only to others, claimed by someone else, or has an unchecked `Human:` acceptance-criteria or definition-of-done entry (reason `human-step`, no values; design.md D47) |
 | `unknown` | An unresolved or stale blocker, or an unknown claim |
 | `ready` | None of the above |
 

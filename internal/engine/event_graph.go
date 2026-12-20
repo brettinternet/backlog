@@ -18,13 +18,14 @@ type graphRecord struct {
 	Children, BlockedBy []model.Ref
 	Labels, Assignees   []string
 	Archived            bool
+	HumanStep           bool
 }
 
 func refString(r model.Ref) string { return r.Source + ":" + r.ID }
 
 func graphOf(r eventRecord) graphRecord {
 	i := r.Item
-	return graphRecord{i.Ref, i.Category, i.Parent, i.Children, i.BlockedBy, i.Labels, i.Assignees, r.Archived}
+	return graphRecord{i.Ref, i.Category, i.Parent, i.Children, i.BlockedBy, i.Labels, i.Assignees, r.Archived, model.HasUncheckedHumanStep(*i)}
 }
 
 func eventKey(ref model.Ref) string { return refString(canonical(ref)) }
@@ -152,7 +153,11 @@ func graphReadiness(cfg project.Config, graph map[model.Ref]graphRecord) map[mod
 	// under ready.sprint rather than reporting ready for out-of-sprint work.
 	in := Input{Config: cfg.Ready, Me: cfg.Identities(), Archived: map[model.Ref]bool{}, Sources: cfg.Sources}
 	for ref, r := range graph {
-		in.Items = append(in.Items, model.Item{Ref: ref, Category: r.Category, Parent: r.Parent, Children: r.Children, BlockedBy: r.BlockedBy, Labels: r.Labels, Assignees: r.Assignees})
+		item := model.Item{Ref: ref, Category: r.Category, Parent: r.Parent, Children: r.Children, BlockedBy: r.BlockedBy, Labels: r.Labels, Assignees: r.Assignees}
+		if r.HumanStep {
+			item.Criteria = []model.Criterion{{Text: "Human:"}}
+		}
+		in.Items = append(in.Items, item)
 		in.Archived[ref] = r.Archived
 	}
 	result, _, _ := assess(in)
