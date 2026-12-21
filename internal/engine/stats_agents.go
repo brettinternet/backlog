@@ -33,7 +33,11 @@ func hasEventLog(dir string) bool {
 }
 
 func loadAgentsPanel(ctx context.Context, cfg project.Config, snap query.Snapshot, applied query.Query, w stats.Window) (stats.AgentsPanel, error) {
-	samples, err := loadProjectAgents(ctx, cfg, snap, applied, w, nil)
+	return loadAgentsPanelWithAliases(ctx, cfg, snap, applied, w, nil)
+}
+
+func loadAgentsPanelWithAliases(ctx context.Context, cfg project.Config, snap query.Snapshot, applied query.Query, w stats.Window, localByAlias map[string]string) (stats.AgentsPanel, error) {
+	samples, err := loadProjectAgents(ctx, cfg, snap, applied, w, localByAlias)
 	if err != nil {
 		return stats.AgentsPanel{}, err
 	}

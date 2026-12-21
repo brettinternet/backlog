@@ -207,12 +207,19 @@ func (w *StatsWorker) run() {
 
 func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, error) {
 	cfg := w.cfg
+	var localByAlias map[string]string
 	if w.cfg.Workspace != nil && scopeProject != "" {
 		snap = workspaceSnapshot(w.cfg, snap, scopeProject)
 		for _, p := range w.cfg.Workspace.Projects {
 			if p.Project.ID == scopeProject {
 				cfg = p
 				break
+			}
+		}
+		localByAlias = map[string]string{}
+		for alias, entry := range w.cfg.Workspace.Sources {
+			if w.cfg.Workspace.Projects[entry.Project].Project.ID == scopeProject {
+				localByAlias[alias] = entry.ID
 			}
 		}
 	}
@@ -248,7 +255,7 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 	panels := w.panels
 	if panels.Agents == nil {
 		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
-			return loadAgentsPanel(pctx, cfg, base, applied, win)
+			return loadAgentsPanelWithAliases(pctx, cfg, base, applied, win, localByAlias)
 		}
 	}
 	return ComputeStats(ctx, base, applied, win, now, panels)

@@ -269,3 +269,80 @@ func TestStatsWorkerAgentsReadsEventLogOnceOnWorkerNoWorklease(t *testing.T) {
 		t.Fatal("fake worklease was executed by StatsWorker")
 	}
 }
+
+// Catches StatsWorker scoped to a single project inside a workspace failing to
+// map workspace-aliased source names (e.g. alpha/tasks) back to local event
+// refs (tasks:BL-1).
+func TestStatsWorkerAgentsWorkspaceScopedProject(t *testing.T) {
+	testkit.Isolate(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	makeProject := func(name string) string {
+		root := filepath.Join(t.TempDir(), name)
+		for _, dir := range []string{".git", "items"} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n bare = false\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfgYAML := "version: 1\nproject: {id: " + name + "}\ncoordination: {worklease: {}}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses:\n  - {key: active, name: In Progress, category: active}\n  - {key: done, name: Done, category: done}\n"
+		if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte(cfgYAML), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	pA := makeProject("alpha")
+	pB := makeProject("beta")
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	userYAML := "workspaces:\n  - name: both\n    projects: [" + pA + ", " + pB + "]\n"
+	if err := os.WriteFile(paths.ConfigFile, []byte(userYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	baseCfg, err := project.Resolve(paths, pA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsCfg, err := project.OpenWorkspace(baseCfg, "both", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeSyntheticEventLog(t, wsCfg.Paths.StateDir, "alpha", []hooks.Event{
+		{Type: "claim.acquired", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}},
+		{Type: "item.updated", Time: now.Add(-1 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+	})
+
+	// Workspace snapshot uses aliased source "alpha/tasks".
+	aliasedRef := model.Ref{Source: "alpha/tasks", ID: "BL-1"}
+	snap := &Snapshot{
+		Generation: 1,
+		records: map[model.Ref]*record{
+			aliasedRef: {item: &model.Item{Ref: aliasedRef, Project: "alpha", Status: "done", Category: model.Done, Created: now.Add(-24 * time.Hour)}},
+		},
+	}
+
+	worker := NewStatsWorkerWithClock(context.Background(), wsCfg, func() time.Time { return now })
+	defer worker.Close()
+
+	reqID := worker.Request(snap, StatsQuery{Project: "alpha", Query: "", Since: "4w"})
+	select {
+	case res := <-worker.Results():
+		if res.Request != reqID || res.Error != nil {
+			t.Fatalf("unexpected stats result: %+v", res)
+		}
+		if res.Report.Agents.Status != stats.StatusOK || res.Report.Agents.Closed != 1 {
+			t.Fatalf("scoped workspace Agents = %+v, want status=ok closed=1", res.Report.Agents)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stats worker")
+	}
+}
