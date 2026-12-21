@@ -652,7 +652,7 @@ func renderAgentsPanel(a stats.AgentsPanel, width int, t theme) []string {
 	}
 	lines := []string{header}
 	var meta []string
-	const labelW = 19
+	const labelW = 20
 	if a.Sessions != nil {
 		parts := []string{}
 		if a.Sessions.P50 != nil {
@@ -672,14 +672,28 @@ func renderAgentsPanel(a stats.AgentsPanel, width int, t theme) []string {
 		lines = append(lines, meta...)
 	}
 	if len(a.Kinds) > 0 {
-		lines = append(lines, "")
-		lines = append(lines, "   "+t.muted.render(cell("Agent", 10)+"  "+padLeft("Closed", 6)+"   Claim to done"))
+		hasClaims := false
 		for _, k := range a.Kinds {
-			ctd := ""
 			if k.ClaimToDone != nil {
-				ctd = formatDistLine(*k.ClaimToDone, false, t)
+				hasClaims = true
+				break
 			}
-			lines = append(lines, "   "+cell(k.Agent, 10)+"  "+padLeft(formatInt(k.Closed), 6)+"   "+ctd)
+		}
+		lines = append(lines, "")
+		if hasClaims {
+			lines = append(lines, "   "+t.muted.render(cell("Agent", 10)+"  "+padLeft("Closed", 6)+"   Claim to done"))
+			for _, k := range a.Kinds {
+				ctd := ""
+				if k.ClaimToDone != nil {
+					ctd = formatDistLine(*k.ClaimToDone, false, t)
+				}
+				lines = append(lines, "   "+cell(k.Agent, 10)+"  "+padLeft(formatInt(k.Closed), 6)+"   "+ctd)
+			}
+		} else {
+			lines = append(lines, "   "+t.muted.render(cell("Agent", 10)+"  "+padLeft("Closed", 6)))
+			for _, k := range a.Kinds {
+				lines = append(lines, "   "+cell(k.Agent, 10)+"  "+padLeft(formatInt(k.Closed), 6))
+			}
 		}
 	}
 	return lines

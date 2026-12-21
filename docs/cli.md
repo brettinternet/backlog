@@ -103,6 +103,14 @@ spaces.
   (`ok`, `partial`, `stale`, or `unavailable`) and `reason` when not `ok`. A
   failing or cancelled panel never fails the command. An `unavailable` panel
   carries only `status` and `reason`.
+- `agents` reads this host's event log once per request (`hooks.Log.VisitSince`,
+  starting no Worklease process) for matched items that transitioned into a
+  `done` category in the window: `host`, `closed`, `unknown`, `sessions`
+  (`p50`, `p85`, `single`), `handedOver` (`count`, `of`; `claim.transferred`
+  does not count as handed over), and `kinds` (`agent`, `closed`, `claimToDone`,
+  with `tui:` grouped as `person`, empty agent as `other`, and pre-window claims
+  counted as `unknown`). Without coordination, `agents` is `partial` with claim
+  metrics omitted; without an event log, `agents` is `unavailable`.
 
 Frozen JSON `data` shape (durations in integer seconds; arrays under a panel
 align with `window.buckets`; distribution percentiles use the nearest-rank
@@ -128,7 +136,17 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
   },
   "reviews": {"status": "unavailable", "reason": "not-implemented"},
   "activity": {"status": "unavailable", "reason": "not-implemented"},
-  "agents": {"status": "unavailable", "reason": "not-implemented"}
+  "agents": {
+    "status": "ok",
+    "host": "studio",
+    "closed": 4,
+    "sessions": {"p50": 1, "p85": 2, "single": 0.5},
+    "handedOver": {"count": 1, "of": 4},
+    "kinds": [
+      {"agent": "claude", "closed": 2, "claimToDone": {"p50": 3600, "p85": 7200, "n": 2, "unknown": 0}},
+      {"agent": "person", "closed": 1, "claimToDone": {"p50": 1800, "p85": 1800, "n": 1, "unknown": 0}}
+    ]
+  }
 }
 ```
 

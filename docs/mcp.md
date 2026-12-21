@@ -105,8 +105,10 @@ and write tools return `item`, each an item summary:
 ```
 
 `stats` returns `window`, `flow`, `reviews`, `activity`, `agents`, and, with
-`workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)). `since`
-defaults to `4w`; malformed or non-positive durations return `usage`.
+`workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)). `agents`
+aggregates this host's event log without starting Worklease (`partial` without
+coordination, `unavailable` without an event log). `since` defaults to `4w`;
+malformed or non-positive durations return `usage`.
 
 `events` returns `events` like `bl events --json`, plus `cursor` and `more`.
 `since` accepts an exclusive event ID cursor, a positive relative duration (`s`,

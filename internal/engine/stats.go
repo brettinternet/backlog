@@ -161,6 +161,11 @@ func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, sin
 		return stats.Report{}, snap.Warnings, source.Refuse("usage", errs[0].Error())
 	}
 	prepareTextMatches(&snap, applied)
+	if panels.Agents == nil {
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadAgentsPanel(pctx, cfg, snap.Query, applied, w)
+		}
+	}
 	report, err := ComputeStats(ctx, snap.Query, applied, w, now, panels)
 	if err != nil {
 		return stats.Report{}, snap.Warnings, err
@@ -268,8 +273,10 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 	}
 
 	parts := make([]stats.FlowSamples, 0, len(loaded))
+	snaps := make(map[string]query.Snapshot, len(loaded))
 	for i := range loaded {
 		prepareTextMatches(&loaded[i].snap, applied)
+		snaps[cfg.Workspace.Projects[i].Project.ID] = loaded[i].snap.Query
 		samples, err := stats.ComputeFlow(ctx, loaded[i].snap.Query, applied, w, now)
 		if err != nil {
 			return stats.Report{}, warnings, err
@@ -295,6 +302,11 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 			report.Flow = stats.UnavailableFlow(panelErrorReason(err))
 		} else {
 			report.Flow = panel
+		}
+	}
+	if panels.Agents == nil {
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadWorkspaceAgentsPanel(pctx, cfg, snaps, applied, w)
 		}
 	}
 	populateSecondaryPanels(ctx, &report, panels)

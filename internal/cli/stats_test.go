@@ -2,12 +2,15 @@ package cli_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/hooks"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/testkit"
@@ -134,5 +137,119 @@ func TestStatsCLI(t *testing.T) {
 	codeBad, outBad, _ := run("-C", root, "stats", "--since", "bogus", "--json")
 	if codeBad != 2 || !strings.Contains(outBad, `"reason":"usage"`) {
 		t.Errorf("bad since: code=%d out=%s", codeBad, outBad)
+	}
+}
+
+// Catches bl stats --json and text output regressing on Agents metrics over a
+// synthetic event log (sessions p50/p85/single, claim-to-done and closed per
+// agent kind, handed over vs claim.transferred, tui: -> person, and pre-window
+// claims having unknown claim time).
+func TestStatsCLIAgents(t *testing.T) {
+	testkit.Isolate(t)
+	root := t.TempDir()
+	for _, d := range []string{".git", "items"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(t, filepath.Join(root, ".git", "config"), "[core]\n bare = false\n")
+	put(t, filepath.Join(root, "backlog.yaml"),
+		"version: 1\nproject: {id: cli-agents}\ncoordination: {worklease: {}}\n"+
+			"sources: [{id: tasks, type: native, path: items, prefix: BL}]\n"+
+			"statuses:\n"+
+			"  - {key: active, name: In Progress, category: active}\n"+
+			"  - {key: done, name: Done, category: done}\n")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	for _, id := range []string{"BL-1", "BL-2", "BL-3", "BL-4"} {
+		put(t, filepath.Join(root, "items", id+".md"), "---\nid: "+id+"\ntitle: "+id+"\nstatus: done\nassignees: [alice]\ncreated: "+ts(-60*24*time.Hour)+"\nupdated: "+ts(-time.Hour)+"\n---\n")
+	}
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := hooks.New(paths.StateDir, "cli-agents")
+	if err := os.MkdirAll(log.Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	events := []hooks.Event{
+		// BL-1: single claude session, 1h claim-to-done.
+		{Type: "claim.acquired", Time: now.Add(-3 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}},
+		{Type: "item.updated", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+		// BL-2: claim.transferred from sup to worker -> not handed over, 2h claim-to-done.
+		{Type: "claim.acquired", Time: now.Add(-4 * time.Hour), Ref: "tasks:BL-2", Session: &hooks.Session{ID: "sup", Agent: "pi"}},
+		{Type: "claim.transferred", Time: now.Add(-3 * time.Hour), Ref: "tasks:BL-2", Session: &hooks.Session{ID: "sup", Agent: "pi"}},
+		{Type: "item.updated", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-2", Session: &hooks.Session{ID: "wrk", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+		// BL-3: handed over without transfer (s3a acquired, s3b finished), tui: -> person, 30m claim-to-done.
+		{Type: "claim.acquired", Time: now.Add(-90 * time.Minute), Ref: "tasks:BL-3", Session: &hooks.Session{ID: "s3a", Agent: "codex"}},
+		{Type: "item.updated", Time: now.Add(-60 * time.Minute), Ref: "tasks:BL-3", Session: &hooks.Session{ID: "tui:1234"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+		// BL-4: claimed before 7d window -> claim time unknown.
+		{Type: "claim.acquired", Time: now.Add(-20 * 24 * time.Hour), Ref: "tasks:BL-4", Session: &hooks.Session{ID: "s4", Agent: "codex"}},
+		{Type: "item.updated", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-4", Session: &hooks.Session{ID: "s4", Agent: "codex"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+	}
+	var b strings.Builder
+	for i, e := range events {
+		e.SchemaVersion = 1
+		e.ID = fmt.Sprintf("01CLI%021d", i+1)
+		e.Project = "cli-agents"
+		e.Source = "tasks"
+		e.Origin = "cli"
+		e.Versions = []string{e.ID}
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	put(t, filepath.Join(log.Dir, "current.jsonl"), b.String())
+
+	code, out, errOut := run("-C", root, "stats", "--since", "7d", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("bl stats --json failed: code=%d err=%q out=%s", code, errOut, out)
+	}
+	var env struct {
+		OK   bool         `json:"ok"`
+		Data stats.Report `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	a := env.Data.Agents
+	if a.Status != stats.StatusOK || a.Host == "" || a.Closed != 4 {
+		t.Fatalf("agents = %+v", a)
+	}
+	// Session counts: [1, 2, 2, 1] -> sorted [1, 1, 2, 2] -> p50=1, p85=2, single=0.5.
+	if a.Sessions == nil || *a.Sessions.P50 != 1 || *a.Sessions.P85 != 2 || math.Abs(a.Sessions.Single-0.5) > 1e-9 {
+		t.Fatalf("sessions = %+v, want p50=1 p85=2 single=0.5", a.Sessions)
+	}
+	if a.HandedOver == nil || a.HandedOver.Count != 1 || a.HandedOver.Of != 4 {
+		t.Fatalf("handedOver = %+v, want 1 of 4", a.HandedOver)
+	}
+	byKind := map[string]stats.AgentKind{}
+	for _, k := range a.Kinds {
+		byKind[k.Agent] = k
+	}
+	if k := byKind["claude"]; k.Closed != 2 || k.ClaimToDone == nil || k.ClaimToDone.N != 2 || *k.ClaimToDone.P50 != 3600 || *k.ClaimToDone.P85 != 7200 {
+		t.Errorf("claude = %+v", k)
+	}
+	if k := byKind["person"]; k.Closed != 1 || k.ClaimToDone == nil || k.ClaimToDone.N != 1 || *k.ClaimToDone.P50 != 1800 {
+		t.Errorf("person = %+v", k)
+	}
+	if k := byKind["codex"]; k.Closed != 1 || k.ClaimToDone == nil || k.ClaimToDone.N != 0 || k.ClaimToDone.Unknown != 1 {
+		t.Errorf("codex = %+v", k)
+	}
+
+	// Text output prints Agents header with host, sessions, handed over, and table.
+	codeText, outText, errText := run("-C", root, "stats", "--since", "7d")
+	if codeText != 0 || errText != "" {
+		t.Fatalf("text: code=%d err=%q", codeText, errText)
+	}
+	for _, want := range []string{"Agents · this host (" + a.Host + ")", "Sessions per item", "Handed over", "1 of 4", "CLAIM TO DONE", "claude", "person", "codex"} {
+		if !strings.Contains(outText, want) {
+			t.Errorf("text output missing %q:\n%s", want, outText)
+		}
 	}
 }

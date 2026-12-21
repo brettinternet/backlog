@@ -579,8 +579,78 @@ func writeStats(out io.Writer, r stats.Report) error {
 	// Reviews, Activity, Agents
 	panelHeader("Reviews", statusNote(r.Reviews.Status, r.Reviews.Reason))
 	panelHeader("Activity", statusNote(r.Activity.Status, r.Activity.Reason))
-	panelHeader("Agents", statusNote(r.Agents.Status, r.Agents.Reason))
+
+	agentsTitle := "Agents"
+	if r.Agents.Host != "" {
+		agentsTitle += " · this host (" + r.Agents.Host + ")"
+	}
+	if r.Agents.Status != stats.StatusOK {
+		panelHeader(agentsTitle, statusNote(r.Agents.Status, r.Agents.Reason))
+	} else {
+		summary := fmt.Sprintf("%d closed", r.Agents.Closed)
+		if r.Agents.Unknown > 0 {
+			summary += fmt.Sprintf(" · %d unknown", r.Agents.Unknown)
+		}
+		panelHeader(agentsTitle, summary)
+	}
+	if r.Agents.Status != stats.StatusUnavailable {
+		if r.Agents.Sessions != nil {
+			var parts []string
+			if r.Agents.Sessions.P50 != nil {
+				parts = append(parts, fmt.Sprintf("p50 %d", *r.Agents.Sessions.P50))
+			}
+			if r.Agents.Sessions.P85 != nil {
+				parts = append(parts, fmt.Sprintf("p85 %d", *r.Agents.Sessions.P85))
+			}
+			parts = append(parts, fmt.Sprintf("one session %.0f%%", r.Agents.Sessions.Single*100))
+			fmt.Fprintf(&b, "  Sessions per item  %s\n", strings.Join(parts, "  "))
+		}
+		if r.Agents.HandedOver != nil {
+			fmt.Fprintf(&b, "  Handed over  %d of %d\n", r.Agents.HandedOver.Count, r.Agents.HandedOver.Of)
+		}
+		if len(r.Agents.Kinds) > 0 {
+			nameWidth := len("AGENT")
+			hasClaims := false
+			for _, k := range r.Agents.Kinds {
+				nameWidth = max(nameWidth, ansi.StringWidth(textutil.Line(k.Agent)))
+				if k.ClaimToDone != nil {
+					hasClaims = true
+				}
+			}
+			if hasClaims {
+				fmt.Fprintf(&b, "  %-*s  %6s  %s\n", nameWidth, "AGENT", "CLOSED", "CLAIM TO DONE")
+			} else {
+				fmt.Fprintf(&b, "  %-*s  %6s\n", nameWidth, "AGENT", "CLOSED")
+			}
+			for _, k := range r.Agents.Kinds {
+				label := textutil.Line(k.Agent)
+				if hasClaims {
+					ctd := "—"
+					if k.ClaimToDone != nil {
+						ctd = formatStatsDist(*k.ClaimToDone)
+					}
+					fmt.Fprintf(&b, "  %-*s  %6d  %s\n", nameWidth, label, k.Closed, ctd)
+				} else {
+					fmt.Fprintf(&b, "  %-*s  %6d\n", nameWidth, label, k.Closed)
+				}
+			}
+		}
+	}
 
 	_, err := io.WriteString(out, b.String())
 	return err
+}
+
+func formatStatsDist(d stats.Dist) string {
+	if d.N == 0 {
+		if d.Unknown > 0 {
+			return fmt.Sprintf("—  %d unknown", d.Unknown)
+		}
+		return "—"
+	}
+	line := fmt.Sprintf("p50 %s  p85 %s", stats.FormatDuration(*d.P50), stats.FormatDuration(*d.P85))
+	if d.Unknown > 0 {
+		line += fmt.Sprintf("  %d unknown", d.Unknown)
+	}
+	return line
 }

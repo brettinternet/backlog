@@ -2,13 +2,18 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/hooks"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
@@ -225,5 +230,216 @@ func TestLoadStatsWorkspaceMergesSamples(t *testing.T) {
 	// Items aged 1..6d are in week 4 (6 items), 7..9d in week 3 (3 items), 100d outside window.
 	if !slices.Equal(report.Flow.Created, []int{0, 0, 3, 6}) {
 		t.Errorf("Created = %v, want [0 0 3 6]", report.Flow.Created)
+	}
+}
+
+func writeSyntheticEventLog(t *testing.T, stateDir, projectID string, events []hooks.Event) {
+	t.Helper()
+	log := hooks.New(stateDir, projectID)
+	if err := os.MkdirAll(log.Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i, e := range events {
+		e.SchemaVersion = 1
+		if e.ID == "" {
+			e.ID = fmt.Sprintf("01TEST%020d", i+1)
+		}
+		if e.Project == "" {
+			e.Project = projectID
+		}
+		if e.Source == "" {
+			e.Source = "tasks"
+		}
+		if e.Origin == "" {
+			e.Origin = "cli"
+		}
+		if len(e.Versions) == 0 {
+			e.Versions = []string{e.ID}
+		}
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(log.Dir, "current.jsonl"), []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func installFailingWorklease(t *testing.T) string {
+	t.Helper()
+	binDir := t.TempDir()
+	sentinel := filepath.Join(binDir, "worklease-ran")
+	script := "#!/bin/sh\necho ran > " + sentinel + "\nexit 99\n"
+	wlPath := filepath.Join(binDir, "worklease")
+	if err := os.WriteFile(wlPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return sentinel
+}
+
+// Catches Agents panel starting a Worklease process, reading the event log more
+// than once per request, or miscomputing transfer/tui/pre-window-claim metrics.
+func TestLoadStatsAgentsEventLogAndNoWorklease(t *testing.T) {
+	testkit.Isolate(t)
+	sentinel := installFailingWorklease(t)
+
+	root := t.TempDir()
+	for _, dir := range []string{".git", "items"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n bare = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "version: 1\nproject: {id: demo}\ncoordination: {worklease: {}}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses:\n  - {key: todo, name: To Do, category: todo}\n  - {key: active, name: In Progress, category: active}\n  - {key: done, name: Done, category: done}\n"
+	if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"BL-1", "BL-2", "BL-3", "BL-4"} {
+		body := "---\nid: " + id + "\ntitle: " + id + "\nstatus: done\ncreated: 2026-11-01T00:00:00Z\nupdated: 2026-12-20T00:00:00Z\n---\n"
+		if err := os.WriteFile(filepath.Join(root, "items", id+".md"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := project.Resolve(paths, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	inWin := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	beforeWin := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)
+
+	writeSyntheticEventLog(t, cfg.Paths.StateDir, cfg.Project.ID, []hooks.Event{
+		// BL-1: claimed before window, closed in window -> claim time unknown.
+		{Type: "claim.acquired", Time: beforeWin, Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s-pre", Agent: "claude"}},
+		{Type: "item.updated", Time: inWin, Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s-pre", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+
+		// BL-2: claim.transferred between sup and worker -> NOT handed over, 1h claim-to-done.
+		{Type: "claim.acquired", Time: inWin, Ref: "tasks:BL-2", Session: &hooks.Session{ID: "sup", Agent: "pi"}},
+		{Type: "claim.transferred", Time: inWin.Add(5 * time.Minute), Ref: "tasks:BL-2", Session: &hooks.Session{ID: "sup", Agent: "pi"}},
+		{Type: "item.updated", Time: inWin.Add(1 * time.Hour), Ref: "tasks:BL-2", Session: &hooks.Session{ID: "wrk", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+
+		// BL-3: tui: session -> person, single session, 30m claim-to-done.
+		{Type: "claim.acquired", Time: inWin, Ref: "tasks:BL-3", Session: &hooks.Session{ID: "tui:deadbeef"}},
+		{Type: "item.updated", Time: inWin.Add(30 * time.Minute), Ref: "tasks:BL-3", Session: &hooks.Session{ID: "tui:deadbeef"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+
+		// BL-4: handed over without transfer (s4a acquired, s4b finished), 2h claim-to-done.
+		{Type: "claim.acquired", Time: inWin, Ref: "tasks:BL-4", Session: &hooks.Session{ID: "s4a", Agent: "codex"}},
+		{Type: "claim.acquired", Time: inWin.Add(1 * time.Hour), Ref: "tasks:BL-4", Session: &hooks.Session{ID: "s4b", Agent: "codex"}},
+		{Type: "item.updated", Time: inWin.Add(2 * time.Hour), Ref: "tasks:BL-4", Session: &hooks.Session{ID: "s4b", Agent: "codex"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+	})
+
+	var visits atomic.Int32
+	agentsVisitHook = func() { visits.Add(1) }
+	t.Cleanup(func() { agentsVisitHook = nil })
+
+	report, _, err := LoadStats(context.Background(), cfg, "", "4w", now)
+	if err != nil {
+		t.Fatalf("LoadStats: %v", err)
+	}
+	if _, err := os.Stat(sentinel); err == nil {
+		t.Fatal("fake worklease was executed during LoadStats")
+	}
+	if got := visits.Load(); got != 1 {
+		t.Fatalf("event log visited %d times, want 1", got)
+	}
+
+	a := report.Agents
+	if a.Status != stats.StatusOK || a.Host == "" {
+		t.Fatalf("agents header = %+v, want status=ok with host", a)
+	}
+	if a.Closed != 4 || a.Unknown != 0 {
+		t.Fatalf("closed=%d unknown=%d, want 4 and 0", a.Closed, a.Unknown)
+	}
+	if a.HandedOver == nil || a.HandedOver.Count != 1 || a.HandedOver.Of != 4 {
+		t.Fatalf("handedOver = %+v, want 1 of 4", a.HandedOver)
+	}
+	byKind := map[string]stats.AgentKind{}
+	for _, k := range a.Kinds {
+		byKind[k.Agent] = k
+	}
+	// claude: BL-1 (claim unknown) + BL-2 (3600s) -> n=1, unknown=1, p50=3600.
+	if k := byKind["claude"]; k.Closed != 2 || k.ClaimToDone == nil || k.ClaimToDone.N != 1 || k.ClaimToDone.Unknown != 1 || *k.ClaimToDone.P50 != 3600 {
+		t.Errorf("claude = %+v", k)
+	}
+	if k := byKind["person"]; k.Closed != 1 || k.ClaimToDone == nil || k.ClaimToDone.N != 1 || *k.ClaimToDone.P50 != 1800 {
+		t.Errorf("person = %+v", k)
+	}
+	if k := byKind["codex"]; k.Closed != 1 || k.ClaimToDone == nil || k.ClaimToDone.N != 1 || *k.ClaimToDone.P50 != 7200 {
+		t.Errorf("codex = %+v", k)
+	}
+}
+
+// Catches a project without coordination failing to mark claim metrics
+// unavailable, or a project with no event log failing to mark the panel
+// unavailable.
+func TestLoadStatsAgentsWithoutCoordinationAndNoLog(t *testing.T) {
+	testkit.Isolate(t)
+	root := t.TempDir()
+	for _, dir := range []string{".git", "items"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n bare = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "version: 1\nproject: {id: nocoord}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses:\n  - {key: todo, name: To Do, category: todo}\n  - {key: done, name: Done, category: done}\n"
+	if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := "---\nid: BL-1\ntitle: One\nstatus: done\ncreated: 2026-12-10T00:00:00Z\nupdated: 2026-12-20T00:00:00Z\n---\n"
+	if err := os.WriteFile(filepath.Join(root, "items", "BL-1.md"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := project.Resolve(paths, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	// No event log -> panel unavailable.
+	rNoLog, _, err := LoadStats(context.Background(), cfg, "", "4w", now)
+	if err != nil {
+		t.Fatalf("LoadStats no log: %v", err)
+	}
+	if rNoLog.Agents.Status != stats.StatusUnavailable || rNoLog.Agents.Reason == "" {
+		t.Fatalf("no event log Agents = %+v, want unavailable", rNoLog.Agents)
+	}
+
+	// Add event log, still no coordination -> partial with claim metrics unavailable.
+	writeSyntheticEventLog(t, cfg.Paths.StateDir, cfg.Project.ID, []hooks.Event{
+		{Type: "item.updated", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "todo", To: "done"}}},
+	})
+	rNoCoord, _, err := LoadStats(context.Background(), cfg, "", "4w", now)
+	if err != nil {
+		t.Fatalf("LoadStats no coord: %v", err)
+	}
+	a := rNoCoord.Agents
+	if a.Status != stats.StatusPartial || !strings.Contains(a.Reason, "claim metrics unavailable") || a.Host == "" {
+		t.Fatalf("no coord Agents = %+v, want partial with claim metrics unavailable and host", a)
+	}
+	if a.Sessions == nil || *a.Sessions.P50 != 1 || a.HandedOver != nil {
+		t.Fatalf("no coord sessions/handedOver = %+v", a)
+	}
+	if len(a.Kinds) != 1 || a.Kinds[0].ClaimToDone != nil {
+		t.Fatalf("no coord kinds = %+v, want ClaimToDone nil", a.Kinds)
 	}
 }

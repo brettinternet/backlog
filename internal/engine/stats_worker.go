@@ -207,12 +207,19 @@ func (w *StatsWorker) run() {
 
 func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, error) {
 	cfg := w.cfg
+	var localByAlias map[string]string
 	if w.cfg.Workspace != nil && scopeProject != "" {
 		snap = workspaceSnapshot(w.cfg, snap, scopeProject)
 		for _, p := range w.cfg.Workspace.Projects {
 			if p.Project.ID == scopeProject {
 				cfg = p
 				break
+			}
+		}
+		localByAlias = map[string]string{}
+		for alias, entry := range w.cfg.Workspace.Sources {
+			if w.cfg.Workspace.Projects[entry.Project].Project.ID == scopeProject {
+				localByAlias[alias] = entry.ID
 			}
 		}
 	}
@@ -245,7 +252,13 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 	if errs := applied.Validate(base); len(errs) > 0 {
 		return stats.Report{}, errs[0]
 	}
-	return ComputeStats(ctx, base, applied, win, now, w.panels)
+	panels := w.panels
+	if panels.Agents == nil {
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadAgentsPanelWithAliases(pctx, cfg, base, applied, win, localByAlias)
+		}
+	}
+	return ComputeStats(ctx, base, applied, win, now, panels)
 }
 
 func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, error) {
@@ -341,7 +354,17 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, arch
 			report.Flow = panel
 		}
 	}
-	populateSecondaryPanels(ctx, &report, w.panels)
+	panels := w.panels
+	if panels.Agents == nil {
+		snaps := make(map[string]query.Snapshot, len(byProject))
+		for pid, ps := range byProject {
+			snaps[pid] = *ps
+		}
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadWorkspaceAgentsPanel(pctx, w.cfg, snaps, applied, win)
+		}
+	}
+	populateSecondaryPanels(ctx, &report, panels)
 	return report, nil
 }
 
