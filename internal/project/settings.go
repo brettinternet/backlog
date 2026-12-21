@@ -234,6 +234,7 @@ type ViewConfig struct {
 	Sort    string   `yaml:"sort,omitempty" json:"sort,omitempty"`
 	Group   string   `yaml:"group,omitempty" json:"group,omitempty"`
 	Layout  string   `yaml:"layout,omitempty" json:"layout,omitempty"`
+	Since   string   `yaml:"since,omitempty" json:"since,omitempty"`
 }
 type CoordinationConfig struct {
 	Worklease *struct{} `yaml:"worklease,omitempty" json:"worklease,omitempty"`

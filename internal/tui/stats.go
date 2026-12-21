@@ -1,0 +1,898 @@
+package tui
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/brettinternet/backlog/internal/engine"
+	"github.com/brettinternet/backlog/internal/stats"
+	"github.com/brettinternet/backlog/internal/textutil"
+	"github.com/charmbracelet/x/ansi"
+)
+
+const statsWideThreshold = 100
+
+var statsWindows = []string{"7d", "4w", "12w"}
+
+type statsCacheKey struct {
+	generation uint64
+	project    string
+	query      string
+	since      string
+}
+
+type statsResultMsg engine.StatsResult
+
+func (m Model) isStats() bool { return m.views[m.view].Config.Layout == "stats" }
+
+func (m Model) statsSince() string {
+	if s := strings.TrimSpace(m.views[m.view].Config.Since); s != "" {
+		return s
+	}
+	return stats.DefaultSince
+}
+
+func nextStatsWindow(cur string) string {
+	for i, w := range statsWindows {
+		if w == cur {
+			return statsWindows[(i+1)%len(statsWindows)]
+		}
+	}
+	return statsWindows[0]
+}
+
+func (m *Model) cycleStatsWindow() {
+	m.views = slices.Clone(m.views)
+	v := &m.views[m.view].Config
+	v.Since = nextStatsWindow(m.statsSince())
+	m.statsScroll = 0
+	m.requestStats()
+}
+
+func (m Model) statsPending() bool {
+	return m.isStats() && m.statsError == "" && (m.statsApplied != m.statsRequest || m.statsReport == nil && m.syncing)
+}
+
+func (m *Model) requestStats() {
+	if !m.isStats() || m.snapshot == nil || m.opts.Stats == nil {
+		return
+	}
+	qText := m.query
+	if m.editor.open {
+		qText = m.editor.text
+	}
+	scope := ""
+	if m.hasWorkspace() {
+		scope = m.scopeProject()
+	}
+	since := m.statsSince()
+	key := statsCacheKey{
+		generation: m.snapshot.Generation,
+		project:    scope,
+		query:      qText,
+		since:      since,
+	}
+	if m.statsCache != nil {
+		if cached, ok := m.statsCache[key]; ok {
+			report := cached
+			m.statsRequest++
+			m.statsApplied = m.statsRequest
+			m.statsReport = &report
+			m.statsError = ""
+			m.statsLines = renderStatsReport(report, m.width, m.theme)
+			m.clampStatsScroll()
+			return
+		}
+	}
+	m.statsRequest = m.opts.Stats.Request(m.snapshot, engine.StatsQuery{
+		Project: scope,
+		Query:   qText,
+		Since:   since,
+	})
+}
+
+func (m Model) waitStats() tea.Cmd {
+	if m.opts.Stats == nil {
+		return nil
+	}
+	worker := m.opts.Stats
+	return func() tea.Msg {
+		select {
+		case <-m.opts.Context.Done():
+			return nil
+		case res := <-worker.Results():
+			return statsResultMsg(res)
+		}
+	}
+}
+
+func (m *Model) receiveStats(msg statsResultMsg) {
+	if msg.Request != m.statsRequest {
+		return
+	}
+	m.statsApplied = msg.Request
+	if msg.Error != nil {
+		m.statsError = textutil.Line(msg.Error.Error())
+		m.statsReport = nil
+		m.statsLines = nil
+		m.statsScroll = 0
+		return
+	}
+	m.statsError = ""
+	report := msg.Report
+	m.statsReport = &report
+	if m.statsCache == nil || m.statsCacheGen != msg.Generation {
+		m.statsCache = map[statsCacheKey]stats.Report{}
+		m.statsCacheGen = msg.Generation
+	}
+	scope := ""
+	if m.hasWorkspace() {
+		scope = m.scopeProject()
+	}
+	m.statsCache[statsCacheKey{
+		generation: msg.Generation,
+		project:    scope,
+		query:      msg.Query,
+		since:      msg.Since,
+	}] = report
+	m.statsLines = renderStatsReport(report, m.width, m.theme)
+	m.clampStatsScroll()
+}
+
+func (m *Model) rerenderStats() {
+	if m.statsReport == nil {
+		return
+	}
+	m.statsLines = renderStatsReport(*m.statsReport, m.width, m.theme)
+	m.clampStatsScroll()
+}
+
+func (m *Model) clampStatsScroll() {
+	maxScroll := max(0, len(m.statsLines)-m.bodyRows())
+	m.statsScroll = max(0, min(m.statsScroll, maxScroll))
+}
+
+func (m *Model) scrollStats(delta int) {
+	maxScroll := max(0, len(m.statsLines)-m.bodyRows())
+	m.statsScroll = max(0, min(m.statsScroll+delta, maxScroll))
+}
+
+// statsPane returns the viewport slice of pre-rendered stats lines.
+// Cost is O(rows) per frame regardless of backlog size (design.md D14).
+func (m Model) statsPane(width, rows int) []string {
+	out := make([]string, rows)
+	if rows == 0 {
+		return out
+	}
+	t := m.theme
+	switch {
+	case m.statsError != "":
+		for i := range out {
+			out[i] = blank(width)
+		}
+		out[rows/2] = center(t.red.render("! "+m.statsError), width)
+		return out
+	case m.statsReport == nil && m.loads[listLoad].shown:
+		for i := range out {
+			out[i] = blank(width)
+		}
+		out[rows/2] = center(t.muted.render("Loading…"), width)
+		return out
+	case m.statsReport == nil:
+		for i := range out {
+			out[i] = blank(width)
+		}
+		return out
+	}
+	for i := range out {
+		if idx := m.statsScroll + i; idx < len(m.statsLines) {
+			out[i] = fit(m.statsLines[idx], width)
+		} else {
+			out[i] = blank(width)
+		}
+	}
+	return out
+}
+
+// renderStatsReport formats a stats.Report into terminal lines matching
+// docs/stats.md "Layout". At width >= 100 charts sit beside their figures;
+// narrower, they stack.
+func renderStatsReport(report stats.Report, width int, t theme) []string {
+	if width < 20 {
+		width = 20
+	}
+	wide := width >= statsWideThreshold
+	var lines []string
+	appendPanel := func(panelLines []string) {
+		if len(panelLines) == 0 {
+			return
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, panelLines...)
+	}
+
+	appendPanel(renderFlowPanel(report.Window, report.Flow, width, wide, t))
+	appendPanel(renderReviewsPanel(report.Window, report.Reviews, width, wide, t))
+	appendPanel(renderActivityPanel(report.Window, report.Activity, width, wide, t))
+	appendPanel(renderAgentsPanel(report.Agents, width, t))
+	return lines
+}
+
+func panelHeaderLine(name, subtitle, status, reason, summary string, width int, t theme) string {
+	left := t.bold.render(textutil.Line(name))
+	if subtitle != "" {
+		left += t.muted.render(" · ") + textutil.Line(subtitle)
+	}
+	var right string
+	switch status {
+	case stats.StatusOK, "":
+		if summary != "" {
+			right = t.muted.render(textutil.Line(summary))
+		}
+	case stats.StatusUnavailable:
+		label := stats.StatusUnavailable
+		if reason != "" {
+			label += " · " + textutil.Line(reason)
+		}
+		right = t.muted.render(label)
+	default:
+		// partial or stale
+		label := textutil.Line(status)
+		if reason != "" {
+			label += " · " + textutil.Line(reason)
+		}
+		right = t.yellow.render(label)
+	}
+	inner := max(1, width-2)
+	if right == "" {
+		return fit(" "+left, width)
+	}
+	rw := ansi.StringWidth(right)
+	lw := ansi.StringWidth(left)
+	if lw+2+rw <= inner {
+		return fit(" "+left+strings.Repeat(" ", inner-lw-rw)+right+" ", width)
+	}
+	// Narrow width: truncate left first so status/reason stays visible.
+	availLeft := max(8, inner-rw-2)
+	if lw > availLeft {
+		left = ansi.Truncate(left, availLeft, "…")
+		lw = ansi.StringWidth(left)
+	}
+	if lw+2+rw > inner {
+		right = ansi.Truncate(right, max(1, inner-lw-2), "…")
+		rw = ansi.StringWidth(right)
+	}
+	return fit(" "+left+strings.Repeat(" ", max(1, inner-lw-rw))+right+" ", width)
+}
+
+func renderFlowPanel(w stats.Window, f stats.FlowPanel, width int, wide bool, t theme) []string {
+	summary := ""
+	if f.Open != nil {
+		summary = formatInt(f.Open.Count) + " open"
+		if len(f.Closed) > 0 {
+			summary += " · " + formatInt(sumInts(f.Closed)) + " closed"
+		}
+	}
+	header := panelHeaderLine("Flow", f.Query, f.Status, f.Reason, summary, width, t)
+	if f.Status == stats.StatusUnavailable {
+		return []string{header}
+	}
+	lines := []string{header}
+
+	// Top section: Open by status (left) + Created/Closed buckets (right).
+	var openLines []string
+	if f.Open != nil {
+		openLines = renderOpenByStatus(f.Open.ByStatus, t)
+	}
+	bucketLines := renderFlowBuckets(w, f.Created, f.Closed, t)
+	if len(openLines) > 0 || len(bucketLines) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, combineSections(openLines, bucketLines, width, wide)...)
+	}
+
+	// Bottom section: Durations/forecast (left) + Time in status (right).
+	metricsLines := renderFlowMetrics(f, t)
+	inStatusLines := renderTimeInStatus(f.InStatus, t)
+	if len(metricsLines) > 0 || len(inStatusLines) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, combineSections(metricsLines, inStatusLines, width, wide)...)
+	}
+	return lines
+}
+
+func renderOpenByStatus(statuses []stats.StatusCount, t theme) []string {
+	if len(statuses) == 0 {
+		return []string{"   " + t.muted.render("Open") + "  " + t.muted.render("0")}
+	}
+	maxName := len("Open")
+	maxCount := 0
+	maxNumWidth := 1
+	for _, s := range statuses {
+		if w := ansi.StringWidth(textutil.Line(s.Name)); w > maxName {
+			maxName = w
+		}
+		if s.Count > maxCount {
+			maxCount = s.Count
+		}
+		if w := len(formatInt(s.Count)); w > maxNumWidth {
+			maxNumWidth = w
+		}
+	}
+	maxName = min(maxName, 18)
+	const barWidth = 10
+	out := make([]string, 0, len(statuses)+1)
+	out = append(out, "   "+t.muted.render("Open"))
+	for _, s := range statuses {
+		name := cell(s.Name, maxName)
+		num := padLeft(formatInt(s.Count), maxNumWidth)
+		bar := renderBar(s.Count, maxCount, barWidth, t.accent)
+		row := "   " + name + "  " + num
+		if bar != "" {
+			row += "  " + bar
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func renderFlowBuckets(w stats.Window, created, closed []int, t theme) []string {
+	if len(w.Buckets) == 0 || (len(created) == 0 && len(closed) == 0) {
+		return nil
+	}
+	hasClosed := len(closed) > 0
+	maxVal := max(maxInts(created), maxInts(closed))
+	numWidth := max(2, len(formatInt(maxVal)))
+	const barWidth = 12
+	colWidth := barWidth + 2 + numWidth
+
+	dateHeader := "Week to"
+	if w.Bucket == stats.BucketDay {
+		dateHeader = "Day"
+	}
+	head := "   " + cell(dateHeader, 10) + t.muted.render(cell("Created", colWidth))
+	if hasClosed {
+		head += "   " + t.muted.render("Closed")
+	}
+	out := make([]string, 0, len(w.Buckets)+1)
+	out = append(out, t.muted.render("   "+cell(dateHeader, 10))+strings.TrimPrefix(head, "   "+cell(dateHeader, 10)))
+
+	for i, b := range w.Buckets {
+		c := sliceAt(created, i)
+		cBar := padBar(renderBar(c, maxVal, barWidth, t.accent), barWidth)
+		row := "   " + cell(formatBucketDate(b), 10) + cBar + "  " + padLeft(formatInt(c), numWidth)
+		if hasClosed {
+			cl := sliceAt(closed, i)
+			clBar := padBar(renderBar(cl, maxVal, barWidth, t.green), barWidth)
+			row += "   " + clBar + "  " + padLeft(formatInt(cl), numWidth)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func renderFlowMetrics(f stats.FlowPanel, t theme) []string {
+	const labelW = 14
+	var out []string
+	if f.Open != nil {
+		out = append(out, "   "+t.muted.render(cell("Age of open", labelW))+formatDistLine(f.Open.Age, true, t))
+	}
+	if f.Lead != nil {
+		out = append(out, "   "+t.muted.render(cell("Lead time", labelW))+formatDistLine(*f.Lead, false, t))
+	}
+	if f.Cycle != nil {
+		out = append(out, "   "+t.muted.render(cell("Cycle time", labelW))+formatDistLine(*f.Cycle, false, t))
+	}
+	if f.PastP85 != nil {
+		out = append(out, "   "+t.muted.render(cell("Past p85", labelW))+formatInt(*f.PastP85)+" active")
+	}
+	if f.Forecast != nil {
+		out = append(out, "   "+t.muted.render(cell("Clears in", labelW))+formatForecast(*f.Forecast))
+	}
+	return out
+}
+
+func renderTimeInStatus(list []stats.StatusDist, t theme) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	maxName := len("Time in status")
+	for _, s := range list {
+		if w := ansi.StringWidth(textutil.Line(s.Name)); w > maxName {
+			maxName = w
+		}
+	}
+	maxName = min(maxName, 18)
+	out := make([]string, 0, len(list)+1)
+	out = append(out, "   "+t.muted.render(cell("Time in status", maxName)+"  "+padLeft("p50", 5)+"  "+padLeft("p85", 5)))
+	for _, s := range list {
+		p50, p85 := "—", "—"
+		if s.P50 != nil {
+			p50 = stats.FormatDuration(*s.P50)
+		}
+		if s.P85 != nil {
+			p85 = stats.FormatDuration(*s.P85)
+		}
+		out = append(out, "   "+cell(s.Name, maxName)+"  "+padLeft(p50, 5)+"  "+padLeft(p85, 5))
+	}
+	return out
+}
+
+func renderReviewsPanel(w stats.Window, r stats.ReviewsPanel, width int, wide bool, t theme) []string {
+	if r.Status == stats.StatusUnavailable || len(r.Forges) == 0 {
+		return []string{panelHeaderLine("Reviews", "", r.Status, r.Reason, "", width, t)}
+	}
+	var lines []string
+	for i, forge := range r.Forges {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		status := forge.Status
+		reason := forge.Reason
+		if status == "" {
+			status = r.Status
+			reason = r.Reason
+		}
+		summary := ""
+		if status == stats.StatusOK || status == "" {
+			summary = formatInt(sumInts(forge.Merged)) + " merged"
+		}
+		lines = append(lines, panelHeaderLine("Reviews", forge.Name, status, reason, summary, width, t))
+		if status == stats.StatusUnavailable {
+			continue
+		}
+
+		bucketLines := renderReviewBuckets(w, forge, t)
+		metricLines := renderReviewMetrics(forge, t)
+		if len(bucketLines) > 0 || len(metricLines) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, combineSections(bucketLines, metricLines, width, wide)...)
+		}
+		if tbl := renderReviewerTable(forge.Reviewers, width, t); len(tbl) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, tbl...)
+		}
+		if tbl := renderAuthorTable(forge.Authors, t); len(tbl) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, tbl...)
+		}
+	}
+	return lines
+}
+
+func renderReviewBuckets(w stats.Window, forge stats.ForgeStats, t theme) []string {
+	if len(w.Buckets) == 0 {
+		return nil
+	}
+	maxVal := max(maxInts(forge.Opened), maxInts(forge.Merged))
+	numWidth := max(2, len(formatInt(maxVal)))
+	const barWidth = 10
+	colWidth := barWidth + 2 + numWidth
+	dateHeader := "Week to"
+	if w.Bucket == stats.BucketDay {
+		dateHeader = "Day"
+	}
+	out := make([]string, 0, len(w.Buckets)+1)
+	out = append(out, "   "+t.muted.render(cell(dateHeader, 10)+cell("Opened", colWidth)+"   Merged"))
+	for i, b := range w.Buckets {
+		op := sliceAt(forge.Opened, i)
+		mg := sliceAt(forge.Merged, i)
+		opBar := padBar(renderBar(op, maxVal, barWidth, t.accent), barWidth)
+		mgBar := padBar(renderBar(mg, maxVal, barWidth, t.green), barWidth)
+		out = append(out, "   "+cell(formatBucketDate(b), 10)+opBar+"  "+padLeft(formatInt(op), numWidth)+"   "+mgBar+"  "+padLeft(formatInt(mg), numWidth))
+	}
+	return out
+}
+
+func renderReviewMetrics(forge stats.ForgeStats, t theme) []string {
+	const labelW = 16
+	var out []string
+	if forge.FirstReview != nil {
+		out = append(out, "   "+t.muted.render(cell("First review", labelW))+formatDistLine(*forge.FirstReview, false, t))
+	}
+	if forge.Merge != nil {
+		out = append(out, "   "+t.muted.render(cell("Merge", labelW))+formatDistLine(*forge.Merge, false, t))
+	}
+	if forge.Unreviewed != nil {
+		val := formatInt(forge.Unreviewed.Count) + " open"
+		if forge.Unreviewed.Oldest != nil && forge.Unreviewed.Count > 0 {
+			val += " · oldest " + stats.FormatDuration(*forge.Unreviewed.Oldest)
+		}
+		out = append(out, "   "+t.muted.render(cell("Unreviewed", labelW))+val)
+	}
+	if len(forge.ClosedUnmerged) > 0 {
+		out = append(out, "   "+t.muted.render(cell("Closed unmerged", labelW))+formatInt(sumInts(forge.ClosedUnmerged)))
+	}
+	return out
+}
+
+func renderReviewerTable(reviewers []stats.ReviewerStats, width int, t theme) []string {
+	if len(reviewers) == 0 {
+		return nil
+	}
+	compact := width < statsWideThreshold
+	nameW, firstW, waitW, sep := 18, 12, 15, "  "
+	firstHead, waitHead := "First review", "Waiting on them"
+	if compact {
+		nameW, firstW, waitW, sep = 15, 8, 9, " "
+		firstHead, waitHead = "1st rev", "Waiting"
+	}
+	head := "   " + t.muted.render(
+		cell("Reviewer", nameW)+sep+
+			padLeft("Reviewed", 8)+sep+
+			padLeft("Approved", 8)+sep+
+			padLeft("Changes", 7)+sep+
+			padLeft("Comments", 8)+sep+
+			padLeft(firstHead, firstW)+sep+
+			padLeft(waitHead, waitW),
+	)
+	out := make([]string, 0, len(reviewers)+1)
+	out = append(out, head)
+	for _, r := range reviewers {
+		name := formatPersonLabel(r.Login, r.Me, r.Bot, nameW, t)
+		fr := "—"
+		if r.FirstReview != nil {
+			fr = stats.FormatDuration(*r.FirstReview)
+		}
+		wait := ""
+		if r.Waiting != nil && r.Waiting.Count > 0 {
+			wait = formatInt(r.Waiting.Count)
+			if r.Waiting.Oldest != nil {
+				wait += " · " + stats.FormatDuration(*r.Waiting.Oldest)
+			}
+		}
+		out = append(out, "   "+name+sep+
+			padLeft(formatInt(r.Reviewed), 8)+sep+
+			padLeft(formatInt(r.Approved), 8)+sep+
+			padLeft(formatInt(r.ChangesRequested), 7)+sep+
+			padLeft(formatInt(r.Comments), 8)+sep+
+			padLeft(fr, firstW)+sep+
+			padLeft(wait, waitW))
+	}
+	return out
+}
+
+func renderAuthorTable(authors []stats.AuthorStats, t theme) []string {
+	if len(authors) == 0 {
+		return nil
+	}
+	const nameW = 16
+	out := make([]string, 0, len(authors)+1)
+	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Opened", 6)+"  "+padLeft("Merged", 6)+"  "+padLeft("Merge", 6)))
+	for _, a := range authors {
+		name := formatPersonLabel(a.Login, a.Me, a.Bot, nameW, t)
+		mg := "—"
+		if a.Merge != nil {
+			mg = stats.FormatDuration(*a.Merge)
+		}
+		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Opened), 6)+"  "+padLeft(formatInt(a.Merged), 6)+"  "+padLeft(mg, 6))
+	}
+	return out
+}
+
+func renderActivityPanel(w stats.Window, a stats.ActivityPanel, width int, wide bool, t theme) []string {
+	if a.Status == stats.StatusUnavailable || len(a.Repos) == 0 {
+		return []string{panelHeaderLine("Activity", "", a.Status, a.Reason, "", width, t)}
+	}
+	var lines []string
+	multi := len(a.Repos) > 1
+	for i, repo := range a.Repos {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		subtitle := repo.Branch
+		if multi && repo.Name != "" {
+			subtitle = repo.Name + " · " + repo.Branch
+		}
+		summary := formatInt(sumInts(repo.Commits)) + " commits"
+		lines = append(lines, panelHeaderLine("Activity", subtitle, a.Status, a.Reason, summary, width, t))
+
+		bucketLines := renderActivityBuckets(w, repo, t)
+		authorLines := renderActivityAuthors(repo.Authors, t)
+		if len(bucketLines) > 0 || len(authorLines) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, combineSections(bucketLines, authorLines, width, wide)...)
+		}
+	}
+	return lines
+}
+
+func renderActivityBuckets(w stats.Window, repo stats.RepoStats, t theme) []string {
+	if len(w.Buckets) == 0 {
+		return nil
+	}
+	maxCommits := maxInts(repo.Commits)
+	numW := max(2, len(formatInt(maxCommits)))
+	const barWidth = 12
+	dateHeader := "Week to"
+	if w.Bucket == stats.BucketDay {
+		dateHeader = "Day"
+	}
+	out := make([]string, 0, len(w.Buckets)+1)
+	out = append(out, "   "+t.muted.render(cell(dateHeader, 10)+cell("Commits", barWidth+2+numW)+"  "+padLeft("Added", 7)+"  "+padLeft("Removed", 7)))
+	for i, b := range w.Buckets {
+		c := sliceAt(repo.Commits, i)
+		bar := padBar(renderBar(c, maxCommits, barWidth, t.accent), barWidth)
+		out = append(out, "   "+cell(formatBucketDate(b), 10)+bar+"  "+padLeft(formatInt(c), numW)+"  "+padLeft(formatInt(sliceAt(repo.Added, i)), 7)+"  "+padLeft(formatInt(sliceAt(repo.Removed, i)), 7))
+	}
+	return out
+}
+
+func renderActivityAuthors(authors []stats.CommitStats, t theme) []string {
+	if len(authors) == 0 {
+		return nil
+	}
+	const nameW = 14
+	out := make([]string, 0, len(authors)+1)
+	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Commits", 7)+"  "+padLeft("Added", 7)+"  "+padLeft("Removed", 7)))
+	for _, a := range authors {
+		name := formatPersonLabel(a.Name, a.Me, false, nameW, t)
+		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Commits), 7)+"  "+padLeft(formatInt(a.Added), 7)+"  "+padLeft(formatInt(a.Removed), 7))
+	}
+	return out
+}
+
+func renderAgentsPanel(a stats.AgentsPanel, width int, t theme) []string {
+	subtitle := ""
+	if a.Host != "" {
+		subtitle = "this host (" + a.Host + ")"
+	}
+	summary := formatInt(a.Closed) + " closed"
+	if a.Unknown > 0 {
+		summary += " · " + formatInt(a.Unknown) + " unknown"
+	}
+	header := panelHeaderLine("Agents", subtitle, a.Status, a.Reason, summary, width, t)
+	if a.Status == stats.StatusUnavailable {
+		return []string{header}
+	}
+	lines := []string{header}
+	var meta []string
+	const labelW = 19
+	if a.Sessions != nil {
+		parts := []string{}
+		if a.Sessions.P50 != nil {
+			parts = append(parts, t.muted.render("p50")+" "+strconv.FormatInt(*a.Sessions.P50, 10))
+		}
+		if a.Sessions.P85 != nil {
+			parts = append(parts, t.muted.render("p85")+" "+strconv.FormatInt(*a.Sessions.P85, 10))
+		}
+		parts = append(parts, t.muted.render("one session")+" "+fmt.Sprintf("%.0f%%", a.Sessions.Single*100))
+		meta = append(meta, "   "+t.muted.render(cell("Sessions per item", labelW))+strings.Join(parts, "   "))
+	}
+	if a.HandedOver != nil {
+		meta = append(meta, "   "+t.muted.render(cell("Handed over", labelW))+fmt.Sprintf("%s of %s", formatInt(a.HandedOver.Count), formatInt(a.HandedOver.Of)))
+	}
+	if len(meta) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, meta...)
+	}
+	if len(a.Kinds) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, "   "+t.muted.render(cell("Agent", 10)+"  "+padLeft("Closed", 6)+"   Claim to done"))
+		for _, k := range a.Kinds {
+			ctd := ""
+			if k.ClaimToDone != nil {
+				ctd = formatDistLine(*k.ClaimToDone, false, t)
+			}
+			lines = append(lines, "   "+cell(k.Agent, 10)+"  "+padLeft(formatInt(k.Closed), 6)+"   "+ctd)
+		}
+	}
+	return lines
+}
+
+// combineSections places left beside right when wide is true and both fit
+// cleanly within width; otherwise it stacks left above right with a blank line.
+func combineSections(left, right []string, width int, wide bool) []string {
+	if len(left) == 0 {
+		return right
+	}
+	if len(right) == 0 {
+		return left
+	}
+	if wide {
+		leftMax := maxLineWidth(left)
+		rightMax := maxLineWidth(right)
+		const gap = 4
+		// Strip right's leading 3-space indent when placed beside left.
+		trimmedRight := make([]string, len(right))
+		for i, line := range right {
+			trimmedRight[i] = strings.TrimPrefix(line, "   ")
+		}
+		trimmedRightMax := max(0, rightMax-3)
+		if leftMax+gap+trimmedRightMax <= width {
+			rows := max(len(left), len(trimmedRight))
+			out := make([]string, rows)
+			for i := range rows {
+				var l, r string
+				if i < len(left) {
+					l = left[i]
+				}
+				if i < len(trimmedRight) {
+					r = trimmedRight[i]
+				}
+				if r == "" {
+					out[i] = l
+					continue
+				}
+				pad := max(1, leftMax-ansi.StringWidth(l)+gap)
+				out[i] = l + strings.Repeat(" ", pad) + r
+			}
+			return out
+		}
+	}
+	out := make([]string, 0, len(left)+1+len(right))
+	out = append(out, left...)
+	out = append(out, "")
+	out = append(out, right...)
+	return out
+}
+
+func renderBar(value, maxVal, maxWidth int, style paint) string {
+	if value <= 0 || maxVal <= 0 || maxWidth <= 0 {
+		return ""
+	}
+	// Half-cell resolution using full block █ and left half block ▌.
+	halves := (value*maxWidth*2 + maxVal/2) / maxVal
+	if halves < 1 {
+		halves = 1
+	}
+	if halves > maxWidth*2 {
+		halves = maxWidth * 2
+	}
+	bar := strings.Repeat("█", halves/2)
+	if halves%2 == 1 {
+		bar += "▌"
+	}
+	return style.render(bar)
+}
+
+func padBar(bar string, width int) string {
+	w := ansi.StringWidth(bar)
+	if w >= width {
+		return bar
+	}
+	return bar + strings.Repeat(" ", width-w)
+}
+
+func formatDistLine(d stats.Dist, includeMax bool, t theme) string {
+	if d.N == 0 {
+		if d.Unknown > 0 {
+			return t.muted.render(fmt.Sprintf("—  %s unknown", formatInt(d.Unknown)))
+		}
+		return t.muted.render("—")
+	}
+	parts := []string{}
+	if d.P50 != nil {
+		parts = append(parts, t.muted.render("p50")+" "+padLeft(stats.FormatDuration(*d.P50), 3))
+	}
+	if d.P85 != nil {
+		parts = append(parts, t.muted.render("p85")+" "+padLeft(stats.FormatDuration(*d.P85), 3))
+	}
+	if includeMax && d.Max != nil {
+		parts = append(parts, t.muted.render("oldest")+" "+stats.FormatDuration(*d.Max))
+	}
+	if d.Unknown > 0 {
+		parts = append(parts, t.muted.render(formatInt(d.Unknown)+" unknown"))
+	}
+	return strings.Join(parts, "   ")
+}
+
+func formatForecast(f stats.FlowForecast) string {
+	if f.WeeksSlow > 0 && f.WeeksSlow != f.Weeks {
+		return fmt.Sprintf("%d to %d weeks at %s to %s closed a week", f.Weeks, f.WeeksSlow, formatInt(f.Rate), formatInt(f.RateSlow))
+	}
+	unit := "weeks"
+	if f.Weeks == 1 {
+		unit = "week"
+	}
+	return fmt.Sprintf("%d %s at %s closed a week", f.Weeks, unit, formatInt(f.Rate))
+}
+
+func formatPersonLabel(name string, me, bot bool, width int, t theme) string {
+	tag := ""
+	switch {
+	case me:
+		tag = "  " + t.accent.render("me")
+	case bot:
+		tag = "  " + t.muted.render("bot")
+	}
+	tagW := ansi.StringWidth(tag)
+	clean := textutil.Line(name)
+	maxName := max(1, width-tagW)
+	if ansi.StringWidth(clean) > maxName {
+		clean = ansi.Truncate(clean, maxName, "…")
+	}
+	out := clean + tag
+	if pad := width - ansi.StringWidth(out); pad > 0 {
+		out += strings.Repeat(" ", pad)
+	}
+	return out
+}
+
+func formatBucketDate(iso string) string {
+	parsed, err := time.Parse(time.DateOnly, iso)
+	if err != nil {
+		return textutil.Line(iso)
+	}
+	return parsed.Format("Jan _2")
+}
+
+func formatInt(n int) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func padLeft(s string, width int) string {
+	w := ansi.StringWidth(s)
+	if w >= width {
+		return s
+	}
+	return strings.Repeat(" ", width-w) + s
+}
+
+func maxLineWidth(lines []string) int {
+	m := 0
+	for _, line := range lines {
+		if w := ansi.StringWidth(line); w > m {
+			m = w
+		}
+	}
+	return m
+}
+
+func maxInts(xs []int) int {
+	m := 0
+	for _, x := range xs {
+		if x > m {
+			m = x
+		}
+	}
+	return m
+}
+
+func sumInts(xs []int) int {
+	s := 0
+	for _, x := range xs {
+		s += x
+	}
+	return s
+}
+
+func sliceAt(xs []int, i int) int {
+	if i >= 0 && i < len(xs) {
+		return xs[i]
+	}
+	return 0
+}

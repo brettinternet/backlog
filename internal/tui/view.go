@@ -88,6 +88,9 @@ func center(s string, width int) string {
 
 // listPending reports that the list has no current rows to show yet.
 func (m Model) listPending() bool {
+	if m.isStats() {
+		return m.statsPending()
+	}
 	return m.loading || m.failure == "" && len(m.data.rows) == 0 && (m.applied != m.request || m.prepared != m.serial || m.syncing)
 }
 
@@ -116,6 +119,9 @@ func (m Model) listMessage() (string, bool) {
 }
 
 func (m Model) listPane(width, rows int) []string {
+	if m.isStats() {
+		return m.statsPane(width, rows)
+	}
 	out := make([]string, rows)
 	if rows == 0 {
 		return out

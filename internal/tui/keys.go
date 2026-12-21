@@ -87,10 +87,17 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 			m.count = 0
 			m.inputSerial++
 			return m, nil
-		case "B", "T":
+		case "B", "T", "I":
 			m.count = 0
 			m.inputSerial++
-			return m, m.toggleLayout(map[string]string{"B": "board", "T": "tree"}[s])
+			return m, m.toggleLayout(map[string]string{"B": "board", "T": "tree", "I": "stats"}[s])
+		case "=":
+			if m.isStats() {
+				m.count = 0
+				m.inputSerial++
+				m.cycleStatsWindow()
+				return m, nil
+			}
 		case "F":
 			// Reset returns the tab to its definition, clearing the • mark.
 			v := &m.views[m.view]
@@ -215,6 +222,48 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 	prefix := m.prefix
 	m.prefix = ""
 	page := m.page()
+	if m.isStats() {
+		switch {
+		case prefix == "g" && s == "g", s == "home":
+			m.statsScroll = 0
+		case prefix == "g" && s == "t":
+			m.switchView((m.view + 1) % len(m.views))
+		case prefix == "g" && s == "T":
+			m.switchView((m.view + len(m.views) - 1) % len(m.views))
+		case s == "g":
+			m.prefix = s
+			m.count = n
+			if !hadCount {
+				m.count = 0
+			}
+		case s == "j" || s == "down":
+			m.scrollStats(n)
+		case s == "k" || s == "up":
+			m.scrollStats(-n)
+		case s == "G" || s == "end":
+			if s == "G" && hadCount {
+				m.statsScroll = max(0, min(n-1, max(0, len(m.statsLines)-m.bodyRows())))
+			} else {
+				m.statsScroll = max(0, len(m.statsLines)-m.bodyRows())
+			}
+		case s == "ctrl+d":
+			m.scrollStats(max(1, m.bodyRows()/2) * n)
+		case s == "ctrl+u":
+			m.scrollStats(-max(1, m.bodyRows()/2) * n)
+		case s == "ctrl+f":
+			m.scrollStats(max(1, m.bodyRows()) * n)
+		case s == "ctrl+b":
+			m.scrollStats(-max(1, m.bodyRows()) * n)
+		case s == "R":
+			if m.opts.Store != nil {
+				m.opts.Store.Refresh()
+			}
+			if m.opts.Changes != nil {
+				m.opts.Changes.Refresh()
+			}
+		}
+		return m, nil
+	}
 	if m.isBoard() && m.navigateBoard(s, n, hadCount, prefix) {
 		if m.detailOpen && m.selected != previousSelection {
 			return m, m.scheduleDetail()

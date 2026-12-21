@@ -116,6 +116,10 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.scrollDetail(delta)
 			return m, nil
 		}
+		if m.isStats() {
+			m.scrollStats(delta)
+			return m, nil
+		}
 		m.detailFocus = false
 		m.detached = nil
 		if m.isBoard() {
@@ -165,6 +169,9 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	// y is the body row; the blank rows beside the bars do nothing.
 	y := p.Y - m.bodyY()
 	if y < 0 || y >= m.bodyRows() {
+		return m, nil
+	}
+	if m.isStats() {
 		return m, nil
 	}
 	if split && p.X == m.listWidth() && !right {

@@ -33,7 +33,7 @@ func (m Model) gap() int {
 func (m Model) bodyY() int    { return 1 + m.gap() }
 func (m Model) bodyRows() int { return max(0, m.height-2-2*m.gap()) }
 func (m Model) page() int     { return max(1, m.bodyRows()-1) }
-func (m Model) split() bool   { return m.detailOpen && m.width >= 120 }
+func (m Model) split() bool   { return m.detailOpen && !m.isStats() && m.width >= 120 }
 
 // cell sanitizes and clips provider text to exactly width terminal cells.
 func cell(s string, width int) string {
@@ -716,7 +716,7 @@ func (m Model) tabs() (string, []span, int) {
 		if i == m.view {
 			query = m.query
 		}
-		if query != v.Base.Query || v.Config.Layout != v.Base.Layout || !slices.Equal(v.Config.Columns, v.Base.Columns) {
+		if query != v.Base.Query || v.Config.Layout != v.Base.Layout || v.Config.Since != v.Base.Since || !slices.Equal(v.Config.Columns, v.Base.Columns) {
 			name += "•"
 		}
 		labels[i] = " " + name + " "
@@ -834,6 +834,9 @@ func (m Model) headerLine() string {
 // fixed-width glyph, once it outlasts loadingDelay, so the status bar neither
 // reflows nor blinks while results arrive.
 func (m Model) stale() bool {
+	if m.isStats() {
+		return m.statsPending()
+	}
 	return m.loading || m.applied != m.request || m.prepared != m.serial
 }
 
@@ -924,7 +927,7 @@ func (m Model) visualTag() string {
 func (m Model) queryPrefix() string {
 	t := m.theme
 	prefix := ""
-	if layout := m.views[m.view].Config.Layout; layout != "" && layout != "list" && layout != "board" && layout != "tree" {
+	if layout := m.views[m.view].Config.Layout; layout != "" && layout != "list" && layout != "board" && layout != "tree" && layout != "stats" {
 		prefix = t.yellow.render(textutil.Line(layout)+" unavailable") + "  "
 	}
 	if m.queryWarning != "" {
@@ -936,6 +939,9 @@ func (m Model) queryPrefix() string {
 // position is the selected item's ordinal among the items, once there is an
 // answer to count.
 func (m Model) position() string {
+	if m.isStats() {
+		return "stats · " + m.statsSince()
+	}
 	switch {
 	case m.data.items > 0 && m.selected < len(m.data.rows):
 		return strconv.Itoa(m.data.rows[m.selected].ordinal) + "/" + strconv.Itoa(m.data.items)

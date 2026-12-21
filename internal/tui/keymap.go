@@ -29,36 +29,38 @@ type action struct {
 // searchAliases are words the palette and help also match an action by, so
 // the verbs people type find it ("close" finds Done). They are never shown.
 var searchAliases = map[string]string{
-	"go-to":       "find search open jump",
-	"query":       "filter search",
-	"refresh":     "reload",
-	"status":      "set change move state",
-	"start":       "begin progress",
-	"done":        "close complete finish resolve",
-	"priority":    "set change urgency",
-	"assignees":   "set change assign owner",
-	"assign-me":   "take",
-	"labels":      "set change tag",
-	"milestone":   "set change",
-	"sprint":      "set change iteration cycle",
-	"due":         "set change deadline date schedule postpone",
-	"blocker":     "set change block depends dependency",
-	"parent":      "set change epic",
-	"title":       "rename",
-	"description": "body",
-	"comment":     "reply",
-	"review":      "approve request changes pull request",
-	"note":        "plan",
-	"criterion":   "check acceptance resolve unresolve review thread",
-	"claim":       "lease lock unclaim",
-	"archive":     "delete remove trash",
-	"new":         "create add",
-	"new-child":   "create add subtask",
-	"adopt":       "create add pull request",
-	"actions":     "run",
-	"open-url":    "browser link",
-	"open-pull":   "change view merge request pr",
-	"quit":        "exit",
+	"go-to":        "find search open jump",
+	"query":        "filter search",
+	"refresh":      "reload",
+	"status":       "set change move state",
+	"start":        "begin progress",
+	"done":         "close complete finish resolve",
+	"priority":     "set change urgency",
+	"assignees":    "set change assign owner",
+	"assign-me":    "take",
+	"labels":       "set change tag",
+	"milestone":    "set change",
+	"sprint":       "set change iteration cycle",
+	"due":          "set change deadline date schedule postpone",
+	"blocker":      "set change block depends dependency",
+	"parent":       "set change epic",
+	"title":        "rename",
+	"description":  "body",
+	"comment":      "reply",
+	"review":       "approve request changes pull request",
+	"note":         "plan",
+	"criterion":    "check acceptance resolve unresolve review thread",
+	"claim":        "lease lock unclaim",
+	"archive":      "delete remove trash",
+	"new":          "create add",
+	"new-child":    "create add subtask",
+	"adopt":        "create add pull request",
+	"actions":      "run",
+	"open-url":     "browser link",
+	"open-pull":    "change view merge request pr",
+	"stats":        "metrics insights analytics report",
+	"stats-window": "since range period 7d 4w 12w",
+	"quit":         "exit",
 }
 
 // itemAction reports whether an action acts on the selected item.
@@ -107,6 +109,8 @@ func defaultKeymap() []action {
 		{id: "previous-view", label: "Previous view", canonical: "g T", bindings: []string{"g T"}},
 		{id: "board", label: "Board layout", canonical: "B", bindings: []string{"B"}},
 		{id: "tree", label: "Tree layout", canonical: "T", bindings: []string{"T"}},
+		{id: "stats", label: "Stats layout", canonical: "I", bindings: []string{"I"}},
+		{id: "stats-window", label: "Stats window", canonical: "=", bindings: []string{"="}},
 		{id: "query", label: "Edit query / find", canonical: "/", bindings: []string{"/"}},
 		{id: "reset-view", label: "Reset view", canonical: "F", bindings: []string{"F"}},
 		{id: "save-view", label: "Save view", canonical: "ctrl+s", bindings: []string{"ctrl+s"}},
@@ -387,6 +391,12 @@ func (m Model) executeAction(a action) (tea.Model, tea.Cmd) {
 		m.notice = "Disabled: " + reason
 		return m, nil
 	}
+	if a.id == "stats-window" || m.isStats() {
+		if reason := m.disabledReason(a); reason != "" {
+			m.notice = "Disabled: " + reason
+			return m, nil
+		}
+	}
 	switch a.id {
 	case "actions":
 		m.actionSession, m.actionChange, m.actionHookEvent = "", nil, ""
@@ -439,7 +449,7 @@ func (m Model) onDiff() bool {
 // listViewAction reports a filter, sort, group, fold or layout action, which
 // changes the list without acting on an item.
 func listViewAction(id string) bool {
-	return id == "board" || id == "tree" || id == "reset-view" || zCommand(id) ||
+	return id == "board" || id == "tree" || id == "stats" || id == "stats-window" || id == "reset-view" || zCommand(id) ||
 		strings.HasPrefix(id, "filter-") || strings.HasPrefix(id, "sort-") || strings.HasPrefix(id, "group-")
 }
 
@@ -464,6 +474,18 @@ func (m Model) disabledReason(a action) string {
 	}
 	if a.id == "refresh" && m.opts.Store == nil {
 		return "source refresh is unavailable"
+	}
+	if a.id == "stats-window" && !m.isStats() {
+		return "switch to stats layout first"
+	}
+	if m.isStats() {
+		if slices.Contains([]string{"detail", "next-detail-tab", "previous-detail-tab", "left", "right", "next-item", "previous-item", "mark", "visual", "mark-all", "actions", "claim"}, a.id) {
+			return "select an item"
+		}
+		if slices.Contains([]string{"screen-top", "screen-middle", "screen-bottom", "previous-group", "next-group"}, a.id) ||
+			zCommand(a.id) || strings.HasPrefix(a.id, "sort-") || strings.HasPrefix(a.id, "group-") {
+			return "unavailable in stats layout"
+		}
 	}
 	if (a.id == "split-left" || a.id == "split-right") && (!m.detailOpen || m.width < 120) {
 		return "open split detail first"

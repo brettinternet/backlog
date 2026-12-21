@@ -196,6 +196,11 @@ func (m Model) updateSave(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		state.Config.Name = name
 		state.Config.Sort = ""
 		state.Config.Group = ""
+		if state.Config.Layout == "stats" {
+			state.Config.Since = m.statsSince()
+		} else {
+			state.Config.Since = ""
+		}
 		destination, save := m.save.project, m.opts.SaveView
 		m.save.busy = true
 		return m, func() tea.Msg {

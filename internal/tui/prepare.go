@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"sort"
 
 	tea "charm.land/bubbletea/v2"
@@ -176,6 +177,9 @@ func (m *Model) project() { m.requestProjection(false) }
 // completions while the editor is open. Every request carries the draft, so a
 // background refresh can't empty the completion list.
 func (m *Model) requestProjection(refreshClaims bool) {
+	if m.isStats() {
+		m.requestStats()
+	}
 	if m.snapshot == nil || m.opts.Projector == nil {
 		return
 	}
@@ -212,15 +216,23 @@ func (m *Model) switchView(n int) {
 	m.foldAll = m.views[n].foldAll
 	m.selected = 0
 	m.top = 0
+	m.statsScroll = 0
 	m.board = boardState{}
 	m.loading = true
 	m.folded = m.views[n].folded
+	if m.isStats() {
+		m.closeDetail()
+	}
 	m.project()
+	if m.isStats() && m.statsApplied == m.statsRequest && m.statsReport != nil {
+		m.held = nil
+	}
 }
 
 // toggleLayout switches the current view between list and layout. The view's
 // session state keeps the choice.
 func (m *Model) toggleLayout(layout string) tea.Cmd {
+	m.views = slices.Clone(m.views)
 	v := &m.views[m.view].Config
 	if v.Layout == layout {
 		v.Layout = "list"
@@ -228,6 +240,12 @@ func (m *Model) toggleLayout(layout string) tea.Cmd {
 		v.Layout = layout
 	}
 	m.board = boardState{}
+	if v.Layout == "stats" {
+		m.closeDetail()
+		m.statsScroll = 0
+		m.requestStats()
+		return nil
+	}
 	m.serial++
 	return m.prepare()
 }

@@ -20,6 +20,7 @@ isolated-host guarantees.
 | Native single-field write ≤ 50 ms | 10k 26.10 ms; 50k 38.66 ms | BL-50 |
 | `bl new` duplicate-title check added, 50k ≤ 20 ms | 11.98 ms with a match, 10.96 ms without (`BenchmarkDuplicateTitle50k`, warm cache) | BL-184 |
 | Stats aggregate over cached inputs, 12-week window: 10k ≤ 30 ms; 50k ≤ 80 ms | 10k 0.68 ms; 50k 3.92 ms (`BenchmarkStats10k` / `BenchmarkStats50k`, BL-12 distribution) | BL-228 |
+| Stats layout first frame, warm inputs, 10k ≤ 100 ms | 7.85 ms (`TestStatsMeasurements`, n=20 p95); held `j` 40 Hz × 5 s: 8.50 ms release-to-`gg` | BL-229 |
 | CLI peak RSS, 10k ≤ 150 MiB; 50k ≤ 400 MiB | 116.6 / 383.8 MiB (`ls`) | BL-48 |
 | TUI warm first content, 10k ≤ 100 ms | 37.60 ms | BL-58 |
 | TUI cold first content, 10k ≤ 400 ms | 54.50 ms, before the load completes | BL-58 |
