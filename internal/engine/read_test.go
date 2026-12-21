@@ -819,4 +819,15 @@ func TestUpgradeFlowTimesEmitsNoUpdatedEvent(t *testing.T) {
 			t.Fatalf("upgrade emitted spurious item.updated event: %+v", ev)
 		}
 	}
+	// Started and Closed are stats-only and must not leak into hook event payloads or changes.
+	payload := eventItemData(postUpgrade)
+	if _, hasStarted := payload["started"]; hasStarted {
+		t.Fatalf("eventItemData leaked started: %+v", payload)
+	}
+	if _, hasClosed := payload["closed"]; hasClosed {
+		t.Fatalf("eventItemData leaked closed: %+v", payload)
+	}
+	if changes := itemChanges(preUpgrade, postUpgrade); len(changes) != 0 {
+		t.Fatalf("itemChanges leaked flow timestamps: %+v", changes)
+	}
 }
