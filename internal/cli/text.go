@@ -18,6 +18,7 @@ import (
 	"github.com/brettinternet/backlog/internal/itemjson"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/textutil"
 	"github.com/brettinternet/backlog/internal/tour"
 )
@@ -499,6 +500,87 @@ func writeDoctor(out io.Writer, checks []doctorCheck) error {
 			b.WriteString(strings.Repeat(" ", name+8) + "Fix: " + textutil.Line(c.Fix) + "\n")
 		}
 	}
+	_, err := io.WriteString(out, b.String())
+	return err
+}
+
+func writeStats(out io.Writer, r stats.Report) error {
+	p := paletteFor(out)
+	var b strings.Builder
+
+	panelHeader := func(title, right string) {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		if right != "" {
+			fmt.Fprintf(&b, "%s  %s\n", p.paint("1", textutil.Line(title)), textutil.Line(right))
+		} else {
+			fmt.Fprintf(&b, "%s\n", p.paint("1", textutil.Line(title)))
+		}
+	}
+	statusNote := func(status, reason string) string {
+		if reason != "" {
+			return status + " · " + reason
+		}
+		return status
+	}
+
+	// Flow
+	flowTitle := "Flow"
+	if r.Flow.Query != "" {
+		flowTitle += " · " + r.Flow.Query
+	}
+	if r.Flow.Status != stats.StatusOK {
+		panelHeader(flowTitle, statusNote(r.Flow.Status, r.Flow.Reason))
+	} else {
+		summary := ""
+		if r.Flow.Open != nil {
+			summary = fmt.Sprintf("%d open", r.Flow.Open.Count)
+		}
+		panelHeader(flowTitle, summary)
+	}
+	if r.Flow.Open != nil {
+		if len(r.Flow.Open.ByStatus) > 0 {
+			nameWidth := len("STATUS")
+			for _, st := range r.Flow.Open.ByStatus {
+				nameWidth = max(nameWidth, ansi.StringWidth(textutil.Line(cmp.Or(st.Name, st.Status))))
+			}
+			fmt.Fprintf(&b, "  %-*s  %s\n", nameWidth, "STATUS", "OPEN")
+			for _, st := range r.Flow.Open.ByStatus {
+				label := textutil.Line(cmp.Or(st.Name, st.Status))
+				fmt.Fprintf(&b, "  %s  %d\n", pad(p.category(model.StatusCategory(st.Category), label), label, nameWidth), st.Count)
+			}
+		}
+		age := r.Flow.Open.Age
+		if age.N > 0 {
+			line := fmt.Sprintf("  Age of open  p50 %s  p85 %s", stats.FormatDuration(*age.P50), stats.FormatDuration(*age.P85))
+			if age.Max != nil {
+				line += "  oldest " + stats.FormatDuration(*age.Max)
+			}
+			if age.Unknown > 0 {
+				line += fmt.Sprintf("  %d unknown", age.Unknown)
+			}
+			b.WriteString(line + "\n")
+		} else if age.Unknown > 0 {
+			fmt.Fprintf(&b, "  Age of open  %d unknown\n", age.Unknown)
+		}
+	}
+	if len(r.Flow.Created) > 0 && len(r.Window.Buckets) == len(r.Flow.Created) {
+		col := "DAY"
+		if r.Window.Bucket == stats.BucketWeek {
+			col = "WEEK TO"
+		}
+		fmt.Fprintf(&b, "  %-10s  %s\n", col, "CREATED")
+		for i, label := range r.Window.Buckets {
+			fmt.Fprintf(&b, "  %-10s  %d\n", label, r.Flow.Created[i])
+		}
+	}
+
+	// Reviews, Activity, Agents
+	panelHeader("Reviews", statusNote(r.Reviews.Status, r.Reviews.Reason))
+	panelHeader("Activity", statusNote(r.Activity.Status, r.Activity.Reason))
+	panelHeader("Agents", statusNote(r.Agents.Status, r.Agents.Reason))
+
 	_, err := io.WriteString(out, b.String())
 	return err
 }

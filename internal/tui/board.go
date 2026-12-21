@@ -45,26 +45,11 @@ func (m Model) boardStatusGroup() bool {
 // filter cards, not columns, so a search keeps the workflow's columns while
 // the Board tab's is:open -category:backlog drops Draft, Done, and Canceled.
 func boardEmpty(q query.Query, statuses []project.StatusConfig) func(project.StatusConfig) bool {
-	var columns query.Query
-	for _, term := range q.Terms {
-		if term.Field == "status" || term.Field == "category" || term.Field == "is" && statusOnly(term) {
-			columns.Terms = append(columns.Terms, term)
-		}
-	}
+	_, columns, _ := q.SplitState()
 	snapshot := query.Snapshot{Settings: project.Settings{Statuses: statuses}}
 	return func(s project.StatusConfig) bool {
 		return columns.Match(model.Item{Status: s.Key, Category: model.StatusCategory(s.Category)}, snapshot, nil)
 	}
-}
-
-// statusOnly reports whether an is: term depends only on status category.
-func statusOnly(term query.Term) bool {
-	for _, v := range term.Values {
-		if !strings.EqualFold(v.Text, "open") && !strings.EqualFold(v.Text, "closed") {
-			return false
-		}
-	}
-	return true
 }
 
 // boardGroups orders status columns by workflow, followed by undeclared

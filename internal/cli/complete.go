@@ -128,7 +128,7 @@ func complete(ctx context.Context, root *urfave.Command, words []string, out io.
 }
 
 func queryCommand(path string) bool {
-	return path == "ls" || path == "next" || path == "tui" || path == "events"
+	return path == "ls" || path == "next" || path == "stats" || path == "tui" || path == "events"
 }
 
 // inherited lists the flags of the last command in chain, then the flags its
@@ -246,7 +246,7 @@ func (c *completer) arguments(root *urfave.Command, path string, args []string, 
 		}
 	case "set":
 		return c.set(args, current)
-	case "ls", "next", "tui", "events":
+	case "ls", "next", "stats", "tui", "events":
 		return c.query(current, query.Options{Hook: path == "events"})
 	case "instructions":
 		if len(args) == 0 {

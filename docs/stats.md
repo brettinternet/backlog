@@ -1,6 +1,6 @@
 # Stats
 
-**Status:** Planned. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. Nothing here ships yet. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
+**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats` and MCP `stats` ship with snapshot Flow counts (`BL-228`); the TUI layout and remaining panels are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
 
 Stats answer two questions about a backlog: what to expect from it, and where work waits. They are read-only and computed from sources each time. They are not engineering reporting: there is no score, no stored history, and no export beyond `--json`.
 
@@ -198,7 +198,7 @@ Reading it: the tab is Mine, so Flow drops `is:open` and reports `assignee:me` i
 
 ## JSON
 
-Illustrative until `BL-228` freezes it in [cli.md](cli.md). Arrays under a panel align with `window.buckets`.
+The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-duration---workspace-name). Arrays under a panel align with `window.buckets`; the example below illustrates all four panels populated.
 
 ```json
 {

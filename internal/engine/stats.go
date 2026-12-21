@@ -1,0 +1,338 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/brettinternet/backlog/internal/hooks"
+	"github.com/brettinternet/backlog/internal/model"
+	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/query"
+	"github.com/brettinternet/backlog/internal/source"
+	"github.com/brettinternet/backlog/internal/stats"
+)
+
+// StatsPanels lets callers or future panel implementations supply non-Flow
+// panels. Any nil callback yields unavailable with reason "not-implemented".
+// A callback that returns an error marks only its own panel unavailable and
+// never fails the report.
+type StatsPanels struct {
+	Flow     func(context.Context) (stats.FlowPanel, error)
+	Reviews  func(context.Context) (stats.ReviewsPanel, error)
+	Activity func(context.Context) (stats.ActivityPanel, error)
+	Agents   func(context.Context) (stats.AgentsPanel, error)
+}
+
+// ParseStatsWindow resolves a --since duration string against now using
+// hooks.ParseSince (defaulting to stats.DefaultSince when empty).
+func ParseStatsWindow(raw string, now time.Time) (stats.Window, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		raw = stats.DefaultSince
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	since, err := hooks.ParseSince(raw, now)
+	if err != nil {
+		return stats.Window{}, fmt.Errorf("invalid since %q: %w", raw, err)
+	}
+	if !since.IsTime() {
+		return stats.Window{}, fmt.Errorf("invalid since %q: expected a positive duration (e.g. 7d, 4w, 12w)", raw)
+	}
+	dur := now.Sub(since.Time)
+	if dur <= 0 {
+		return stats.Window{}, fmt.Errorf("invalid since %q: must be in the past", raw)
+	}
+	return stats.NewWindow(now, dur)
+}
+
+// ComputeStats computes a stats.Report over an immutable query.Snapshot,
+// returning early with ctx.Err() if ctx is cancelled (design.md D14).
+// Individual panel providers in panels (when non-nil) are isolated so a
+// failing or panel-cancelled provider marks only that panel unavailable.
+func ComputeStats(ctx context.Context, snap query.Snapshot, q query.Query, w stats.Window, now time.Time, panels StatsPanels) (stats.Report, error) {
+	if now.IsZero() {
+		now = snap.Now
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	report := stats.Report{
+		Window:   w,
+		Reviews:  stats.UnavailableReviews(stats.NotImplementedReason),
+		Activity: stats.UnavailableActivity(stats.NotImplementedReason),
+		Agents:   stats.UnavailableAgents(stats.NotImplementedReason),
+	}
+
+	if panels.Flow != nil {
+		panel, err := panels.Flow(ctx)
+		if err != nil {
+			report.Flow = stats.UnavailableFlow(panelErrorReason(err))
+		} else {
+			report.Flow = panel
+		}
+	} else {
+		samples, err := stats.ComputeFlow(ctx, snap, q, w, now)
+		if err != nil {
+			return stats.Report{}, err
+		}
+		report.Flow = stats.BuildFlow(samples)
+	}
+
+	populateSecondaryPanels(ctx, &report, panels)
+	return report, nil
+}
+
+func populateSecondaryPanels(ctx context.Context, report *stats.Report, panels StatsPanels) {
+	if panels.Reviews != nil {
+		if panel, err := panels.Reviews(ctx); err != nil {
+			report.Reviews = stats.UnavailableReviews(panelErrorReason(err))
+		} else {
+			report.Reviews = panel
+		}
+	}
+	if panels.Activity != nil {
+		if panel, err := panels.Activity(ctx); err != nil {
+			report.Activity = stats.UnavailableActivity(panelErrorReason(err))
+		} else {
+			report.Activity = panel
+		}
+	}
+	if panels.Agents != nil {
+		if panel, err := panels.Agents(ctx); err != nil {
+			report.Agents = stats.UnavailableAgents(panelErrorReason(err))
+		} else {
+			report.Agents = panel
+		}
+	}
+}
+
+func panelErrorReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "cancelled"
+	}
+	return err.Error()
+}
+
+// LoadStats loads active and archived items for cfg (or each project in a
+// workspace) and computes a stats.Report for queryText and since.
+func LoadStats(ctx context.Context, cfg project.Config, queryText, since string, now time.Time) (stats.Report, []string, error) {
+	return loadStatsWithPanels(ctx, cfg, queryText, since, now, StatsPanels{})
+}
+
+func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, since string, now time.Time, panels StatsPanels) (stats.Report, []string, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	w, err := ParseStatsWindow(since, now)
+	if err != nil {
+		return stats.Report{}, nil, source.Refuse("usage", err.Error())
+	}
+	parsed, err := query.Parse(queryText, query.Options{})
+	if err != nil {
+		return stats.Report{}, nil, source.Refuse("usage", err.Error())
+	}
+	_, _, applied := parsed.SplitState()
+	applied.Sort = nil
+	applied.Group = ""
+	appliedText := applied.String()
+
+	if cfg.Workspace != nil {
+		return loadWorkspaceStats(ctx, cfg, applied, appliedText, w, now, panels)
+	}
+	// Stats never starts a Worklease process (stats.md "Inputs").
+	loadCfg := cfg
+	loadCfg.Coordination = project.CoordinationConfig{}
+	snap, err := LoadReads(ctx, loadCfg, true, appliedText)
+	if err != nil {
+		return stats.Report{}, nil, err
+	}
+	snap.Query.Now = now
+	if errs := applied.Validate(snap.Query); len(errs) > 0 {
+		return stats.Report{}, snap.Warnings, source.Refuse("usage", errs[0].Error())
+	}
+	prepareTextMatches(&snap, applied)
+	report, err := ComputeStats(ctx, snap.Query, applied, w, now, panels)
+	if err != nil {
+		return stats.Report{}, snap.Warnings, err
+	}
+	return report, snap.Warnings, nil
+}
+
+func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Query, appliedText string, w stats.Window, now time.Time, panels StatsPanels) (stats.Report, []string, error) {
+	sprints := WantsSprints(cfg, appliedText)
+	wantsChanges := MentionsChanges(appliedText)
+
+	type projectData struct {
+		snap ReadSnapshot
+	}
+	loaded := make([]projectData, 0, len(cfg.Workspace.Projects))
+	combined := query.Snapshot{
+		Settings:     cfg.Settings,
+		Me:           cfg.Identities(),
+		Now:          now,
+		States:       map[model.Ref]query.State{},
+		Coordination: false,
+	}
+	var warnings []string
+
+	for _, p := range cfg.Workspace.Projects {
+		// Stats never starts a Worklease process (stats.md "Inputs").
+		loadProject := p
+		loadProject.Coordination = project.CoordinationConfig{}
+		reads, err := loadReads(ctx, loadProject, true, true, sprints)
+		if err != nil {
+			return stats.Report{}, warnings, err
+		}
+		deriveBlocks(reads.Query.Items)
+		if wantsChanges {
+			linkReads(ctx, p, &reads)
+		}
+		warnings = append(warnings, reads.Warnings...)
+
+		// Alias source IDs to workspace keys so source:PROJECT/SRC and
+		// source:SRC both match, while keeping each project's own Settings.
+		aliasByLocal := map[string]string{}
+		for alias, entry := range cfg.Workspace.Sources {
+			if cfg.Workspace.Projects[entry.Project].Project.ID == p.Project.ID {
+				aliasByLocal[entry.ID] = alias
+			}
+		}
+		reads.Query.Now = now
+		me := maps.Clone(reads.Query.Me)
+		for local, alias := range aliasByLocal {
+			if v, ok := reads.Query.Me[local]; ok {
+				me[alias] = v
+			}
+		}
+		reads.Query.Me = me
+
+		aliasedStates := make(map[model.Ref]query.State, len(reads.Query.States))
+		for n, item := range reads.Query.Items {
+			oldRef := item.Ref
+			if alias, ok := aliasByLocal[item.Ref.Source]; ok {
+				item.Ref.Source = alias
+			}
+			item.Project = p.Project.ID
+			reads.Query.Items[n] = item
+			state := reads.Query.States[oldRef]
+			aliasedStates[item.Ref] = state
+			combined.States[item.Ref] = state
+			combined.Items = append(combined.Items, item)
+		}
+		reads.Query.States = aliasedStates
+		for n, sp := range reads.Query.Sprints {
+			if alias, ok := aliasByLocal[sp.Source]; ok {
+				reads.Query.Sprints[n].Source = alias
+			}
+			combined.Sprints = append(combined.Sprints, reads.Query.Sprints[n])
+		}
+		if len(reads.searchers) > 0 {
+			aliased := make([]func(context.Context, string) (map[model.Ref]bool, error), len(reads.searchers))
+			for idx, fn := range reads.searchers {
+				if fn == nil {
+					continue
+				}
+				searchFn := fn
+				aliased[idx] = func(sctx context.Context, text string) (map[model.Ref]bool, error) {
+					found, err := searchFn(sctx, text)
+					if found == nil || err != nil {
+						return found, err
+					}
+					out := make(map[model.Ref]bool, len(found))
+					for ref, ok := range found {
+						if alias, exists := aliasByLocal[ref.Source]; exists {
+							ref.Source = alias
+						}
+						out[ref] = ok
+					}
+					return out, nil
+				}
+			}
+			reads.searchers = aliased
+		}
+		loaded = append(loaded, projectData{snap: reads})
+	}
+
+	if errs := applied.Validate(combined); len(errs) > 0 {
+		return stats.Report{}, warnings, source.Refuse("usage", errs[0].Error())
+	}
+
+	parts := make([]stats.FlowSamples, 0, len(loaded))
+	for i := range loaded {
+		prepareTextMatches(&loaded[i].snap, applied)
+		samples, err := stats.ComputeFlow(ctx, loaded[i].snap.Query, applied, w, now)
+		if err != nil {
+			return stats.Report{}, warnings, err
+		}
+		parts = append(parts, samples)
+	}
+
+	projects := make([]stats.ProjectRef, 0, len(cfg.Workspace.Projects))
+	for _, p := range cfg.Workspace.Projects {
+		projects = append(projects, stats.ProjectRef{ID: p.Project.ID, Root: p.Discovery.ControlRoot})
+	}
+
+	report := stats.Report{
+		Window:   w,
+		Projects: projects,
+		Flow:     stats.MergeFlow(appliedText, len(w.Bounds), parts...),
+		Reviews:  stats.UnavailableReviews(stats.NotImplementedReason),
+		Activity: stats.UnavailableActivity(stats.NotImplementedReason),
+		Agents:   stats.UnavailableAgents(stats.NotImplementedReason),
+	}
+	if panels.Flow != nil {
+		if panel, err := panels.Flow(ctx); err != nil {
+			report.Flow = stats.UnavailableFlow(panelErrorReason(err))
+		} else {
+			report.Flow = panel
+		}
+	}
+	populateSecondaryPanels(ctx, &report, panels)
+	return report, warnings, nil
+}
+
+func prepareTextMatches(s *ReadSnapshot, q query.Query) {
+	if !slices.ContainsFunc(q.Terms, func(t query.Term) bool { return t.Field == "text" }) {
+		return
+	}
+	s.Query.TextMatches = map[string]map[model.Ref]bool{}
+	for _, term := range q.Terms {
+		if term.Field != "text" {
+			continue
+		}
+		for _, value := range term.Values {
+			if _, ok := s.Query.TextMatches[value.Text]; ok {
+				continue
+			}
+			matches := map[model.Ref]bool{}
+			complete := len(s.searchers) > 0
+			for _, search := range s.searchers {
+				if search == nil {
+					complete = false
+					break
+				}
+				found, e := search(s.ctx, value.Text)
+				if e != nil || found == nil {
+					complete = false
+					break
+				}
+				for ref := range found {
+					matches[ref] = true
+				}
+			}
+			if complete {
+				s.Query.TextMatches[value.Text] = matches
+			}
+		}
+	}
+}

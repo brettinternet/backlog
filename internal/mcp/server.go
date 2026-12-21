@@ -49,6 +49,7 @@ func New(cfg project.Config, version ...string) *Server {
 	mcp.AddTool(s.server, &mcp.Tool{Name: "heartbeat", Description: "Renew a caller-managed claim."}, s.heartbeat)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "next", Description: "Return ready backlog items in readiness order."}, s.next)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "query", Description: "Search backlog items using the bl query language."}, s.query)
+	mcp.AddTool(s.server, &mcp.Tool{Name: "stats", Description: "Compute read-only backlog stats over a time window."}, s.stats)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "show", Description: "Read one backlog item."}, s.show)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "history", Description: "Read one item's history: events, claims, sessions, comments, linked changes, and Git commits, oldest first, with each provider's status."}, s.history)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "changes", Description: "Read one item's linked changes: worktrees, branches, pull requests, and landed commits, furthest first, with stage, state, checks, review, URL, and each provider's status; detail adds each open pull request's merge verdict and reasons, check timing, reviewers, and review threads."}, s.changes)
@@ -144,6 +145,11 @@ type NextArgs struct {
 type QueryArgs struct {
 	Query string `json:"query" jsonschema:"bl query-language expression."`
 	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of items to return (0 or omitted: all)."`
+}
+type StatsArgs struct {
+	Query     string `json:"query,omitempty" jsonschema:"bl query-language expression; current workflow-state terms are ignored for Flow."`
+	Since     string `json:"since,omitempty" jsonschema:"Window duration (e.g. 7d, 4w, 12w); defaults to 4w."`
+	Workspace string `json:"workspace,omitempty" jsonschema:"Named workspace from user config; sums counts and merges distributions across projects."`
 }
 type EventsArgs struct {
 	Since string `json:"since,omitempty" jsonschema:"Exclusive event ID cursor, positive duration (e.g. 30m, 12h, 7d, 2w), RFC3339 timestamp, or YYYY-MM-DD date; pass the previous cursor to continue."`
@@ -364,6 +370,22 @@ func (s *Server) query(ctx context.Context, _ *mcp.CallToolRequest, args QueryAr
 		items = items[:args.Limit]
 	}
 	return nil, ItemsResult{itemjson.Summaries(items)}, nil
+}
+func (s *Server) stats(ctx context.Context, _ *mcp.CallToolRequest, args StatsArgs) (*mcp.CallToolResult, any, error) {
+	cfg := s.cfg
+	if args.Workspace != "" {
+		var err error
+		cfg, err = project.OpenWorkspace(s.cfg, args.Workspace, nil)
+		if err != nil {
+			return failed[any]("invalid-config", err.Error())
+		}
+	}
+	ctx = engine.WithCoordination(ctx, s.coordinator, model.CallerContext{})
+	report, _, err := engine.LoadStats(ctx, cfg, args.Query, args.Since, time.Now())
+	if err != nil {
+		return failed[any](reason(err), engine.ErrorMessage(err))
+	}
+	return nil, report, nil
 }
 func (s *Server) events(ctx context.Context, _ *mcp.CallToolRequest, args EventsArgs) (*mcp.CallToolResult, any, error) {
 	if args.Limit < 0 {

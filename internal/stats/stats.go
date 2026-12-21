@@ -1,0 +1,372 @@
+// Package stats aggregates read-only backlog metrics over a time window.
+// All functions here are pure and perform no I/O (design.md D48).
+package stats
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"time"
+)
+
+const (
+	DefaultSince = "4w"
+
+	StatusOK          = "ok"
+	StatusPartial     = "partial"
+	StatusStale       = "stale"
+	StatusUnavailable = "unavailable"
+
+	BucketDay  = "day"
+	BucketWeek = "week"
+
+	NotImplementedReason = "not-implemented"
+
+	dayBucketsMaxDays = 14
+	maxWindowDays     = 36500
+)
+
+// Bucket is one half-open time interval [Start, End) labeled by its last day.
+type Bucket struct {
+	Start time.Time
+	End   time.Time
+	Label string
+}
+
+// Window describes the time range and buckets of a stats report.
+type Window struct {
+	Since   time.Time `json:"since"`
+	Until   time.Time `json:"until"`
+	Bucket  string    `json:"bucket"`
+	Buckets []string  `json:"buckets"`
+	Bounds  []Bucket  `json:"-"`
+}
+
+// NewWindow builds a calendar-aligned window ending at the end of now's local
+// day. Windows of 14 days or less use calendar-day buckets; longer windows use
+// seven-day buckets ending today, extending back to the start of the oldest
+// bucket so every bucket is whole (stats.md "Window and buckets").
+func NewWindow(now time.Time, dur time.Duration) (Window, error) {
+	if dur <= 0 {
+		return Window{}, fmt.Errorf("window duration must be positive")
+	}
+	const day = 24 * time.Hour
+	days := int((dur + day - 1) / day)
+	if days < 1 {
+		days = 1
+	}
+	if days > maxWindowDays {
+		return Window{}, fmt.Errorf("window duration %s exceeds maximum (%d days)", dur, maxWindowDays)
+	}
+	loc := now.Location()
+	y, m, d := now.Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	until := today.AddDate(0, 0, 1)
+
+	kind := BucketDay
+	span := 1
+	count := days
+	if days > dayBucketsMaxDays {
+		kind = BucketWeek
+		span = 7
+		count = (days + 6) / 7
+	}
+	bounds := make([]Bucket, count)
+	labels := make([]string, count)
+	for i := range count {
+		start := until.AddDate(0, 0, -(count-i)*span)
+		end := until.AddDate(0, 0, -(count-1-i)*span)
+		label := end.AddDate(0, 0, -1).Format(time.DateOnly)
+		bounds[i] = Bucket{Start: start, End: end, Label: label}
+		labels[i] = label
+	}
+	return Window{
+		Since:   bounds[0].Start,
+		Until:   until,
+		Bucket:  kind,
+		Buckets: labels,
+		Bounds:  bounds,
+	}, nil
+}
+
+// BucketIndex returns the index of the bucket containing t, or -1 if t lies
+// outside [Since, Until).
+func (w Window) BucketIndex(t time.Time) int {
+	if len(w.Bounds) == 0 || t.Before(w.Since) || !t.Before(w.Until) {
+		return -1
+	}
+	lo, hi := 0, len(w.Bounds)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if !t.Before(w.Bounds[mid].End) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(w.Bounds) && !t.Before(w.Bounds[lo].Start) && t.Before(w.Bounds[lo].End) {
+		return lo
+	}
+	return -1
+}
+
+// Dist summarizes a sample of durations (integer seconds) using nearest-rank
+// percentiles. P50, P85, and Max are omitted when N is zero.
+type Dist struct {
+	P50     *int64 `json:"p50,omitempty"`
+	P85     *int64 `json:"p85,omitempty"`
+	Max     *int64 `json:"max,omitempty"`
+	N       int    `json:"n"`
+	Unknown int    `json:"unknown"`
+}
+
+// ComputeDist computes a Dist from samples, sorting samples in place.
+func ComputeDist(samples []int64, unknown int, includeMax bool) Dist {
+	d := Dist{N: len(samples), Unknown: unknown}
+	if len(samples) == 0 {
+		return d
+	}
+	slices.Sort(samples)
+	p50 := NearestRank(samples, 50)
+	p85 := NearestRank(samples, 85)
+	d.P50 = &p50
+	d.P85 = &p85
+	if includeMax {
+		mx := samples[len(samples)-1]
+		d.Max = &mx
+	}
+	return d
+}
+
+// NearestRank returns the p-th percentile (1..100) from a nonempty sorted slice.
+func NearestRank(sorted []int64, p int) int64 {
+	idx := (len(sorted)*p+99)/100 - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+// FormatDuration formats an integer-second duration as a compact human string
+// (e.g. "38m", "5h", "3d", "6w").
+func FormatDuration(seconds int64) string {
+	if seconds < 0 {
+		seconds = 0
+	}
+	if seconds < 60 {
+		return fmt.Sprintf("%ds", seconds)
+	}
+	if seconds < 3600 {
+		m := (seconds + 30) / 60
+		if m < 60 {
+			return fmt.Sprintf("%dm", m)
+		}
+		return "1h"
+	}
+	if seconds < 86400 {
+		h := (seconds + 1800) / 3600
+		if h < 24 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return "1d"
+	}
+	const week = 7 * 86400
+	if seconds < 6*week {
+		d := (seconds + 43200) / 86400
+		if d < 42 {
+			return fmt.Sprintf("%dd", d)
+		}
+		return "6w"
+	}
+	w := (seconds + week/2) / week
+	return fmt.Sprintf("%dw", w)
+}
+
+// ProjectRef identifies a workspace project included in a report.
+type ProjectRef struct {
+	ID   string `json:"id"`
+	Root string `json:"root,omitempty"`
+}
+
+// Report is the unified stats result shared across CLI, MCP, and TUI.
+type Report struct {
+	Window   Window        `json:"window"`
+	Projects []ProjectRef  `json:"projects,omitempty"`
+	Flow     FlowPanel     `json:"flow"`
+	Reviews  ReviewsPanel  `json:"reviews"`
+	Activity ActivityPanel `json:"activity"`
+	Agents   AgentsPanel   `json:"agents"`
+}
+
+// FlowPanel reports item flow metrics for the applied query.
+type FlowPanel struct {
+	Status   string        `json:"status"`
+	Reason   string        `json:"reason,omitempty"`
+	Query    string        `json:"query"`
+	Open     *FlowOpen     `json:"open,omitempty"`
+	Created  []int         `json:"created,omitempty"`
+	Closed   []int         `json:"closed,omitempty"`
+	Canceled []int         `json:"canceled,omitempty"`
+	Lead     *Dist         `json:"lead,omitempty"`
+	Cycle    *Dist         `json:"cycle,omitempty"`
+	InStatus []StatusDist  `json:"inStatus,omitempty"`
+	PastP85  *int          `json:"pastP85,omitempty"`
+	Forecast *FlowForecast `json:"forecast,omitempty"`
+}
+
+// MarshalJSON ensures an unavailable FlowPanel emits only status and reason,
+// while available panels always include the applied query string.
+func (f FlowPanel) MarshalJSON() ([]byte, error) {
+	if f.Status == StatusUnavailable {
+		return json.Marshal(struct {
+			Status string `json:"status"`
+			Reason string `json:"reason,omitempty"`
+		}{Status: f.Status, Reason: f.Reason})
+	}
+	type wire FlowPanel
+	return json.Marshal(wire(f))
+}
+
+type FlowOpen struct {
+	Count    int           `json:"count"`
+	ByStatus []StatusCount `json:"byStatus"`
+	Age      Dist          `json:"age"`
+}
+
+type StatusCount struct {
+	Status     string `json:"status"`
+	Name       string `json:"name"`
+	Category   string `json:"category"`
+	Count      int    `json:"count"`
+	Configured bool   `json:"-"`
+}
+
+type StatusDist struct {
+	Status string `json:"status"`
+	Name   string `json:"name"`
+	Dist
+}
+
+type FlowForecast struct {
+	Open      int `json:"open"`
+	Weeks     int `json:"weeks"`
+	WeeksSlow int `json:"weeksSlow,omitempty"`
+	Rate      int `json:"rate"`
+	RateSlow  int `json:"rateSlow,omitempty"`
+}
+
+type ReviewsPanel struct {
+	Status string       `json:"status"`
+	Reason string       `json:"reason,omitempty"`
+	Forges []ForgeStats `json:"forges,omitempty"`
+}
+
+type ForgeStats struct {
+	Name           string          `json:"name"`
+	Status         string          `json:"status,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	Opened         []int           `json:"opened"`
+	Merged         []int           `json:"merged"`
+	ClosedUnmerged []int           `json:"closedUnmerged"`
+	FirstReview    *Dist           `json:"firstReview,omitempty"`
+	Merge          *Dist           `json:"merge,omitempty"`
+	Unreviewed     *WaitCount      `json:"unreviewed,omitempty"`
+	Reviewers      []ReviewerStats `json:"reviewers,omitempty"`
+	Authors        []AuthorStats   `json:"authors,omitempty"`
+}
+
+type WaitCount struct {
+	Count  int    `json:"count"`
+	Oldest *int64 `json:"oldest,omitempty"`
+}
+
+type ReviewerStats struct {
+	Login            string     `json:"login"`
+	Me               bool       `json:"me,omitempty"`
+	Bot              bool       `json:"bot,omitempty"`
+	Reviewed         int        `json:"reviewed"`
+	Approved         int        `json:"approved"`
+	ChangesRequested int        `json:"changesRequested"`
+	Comments         int        `json:"comments"`
+	FirstReview      *int64     `json:"firstReview,omitempty"`
+	Waiting          *WaitCount `json:"waiting,omitempty"`
+}
+
+type AuthorStats struct {
+	Login  string `json:"login"`
+	Me     bool   `json:"me,omitempty"`
+	Bot    bool   `json:"bot,omitempty"`
+	Opened int    `json:"opened"`
+	Merged int    `json:"merged"`
+	Merge  *int64 `json:"merge,omitempty"`
+}
+
+type ActivityPanel struct {
+	Status string      `json:"status"`
+	Reason string      `json:"reason,omitempty"`
+	Repos  []RepoStats `json:"repos,omitempty"`
+}
+
+type RepoStats struct {
+	Name    string        `json:"name"`
+	Branch  string        `json:"branch"`
+	Commits []int         `json:"commits"`
+	Added   []int         `json:"added"`
+	Removed []int         `json:"removed"`
+	Authors []CommitStats `json:"authors,omitempty"`
+}
+
+type CommitStats struct {
+	Name    string `json:"name"`
+	Me      bool   `json:"me,omitempty"`
+	Commits int    `json:"commits"`
+	Added   int    `json:"added"`
+	Removed int    `json:"removed"`
+}
+
+type AgentsPanel struct {
+	Status     string        `json:"status"`
+	Reason     string        `json:"reason,omitempty"`
+	Host       string        `json:"host,omitempty"`
+	Closed     int           `json:"closed,omitempty"`
+	Unknown    int           `json:"unknown,omitempty"`
+	Sessions   *SessionStats `json:"sessions,omitempty"`
+	HandedOver *RatioCount   `json:"handedOver,omitempty"`
+	Kinds      []AgentKind   `json:"kinds,omitempty"`
+}
+
+type SessionStats struct {
+	P50    *int64  `json:"p50,omitempty"`
+	P85    *int64  `json:"p85,omitempty"`
+	Single float64 `json:"single"`
+}
+
+type RatioCount struct {
+	Count int `json:"count"`
+	Of    int `json:"of"`
+}
+
+type AgentKind struct {
+	Agent       string `json:"agent"`
+	Closed      int    `json:"closed"`
+	ClaimToDone *Dist  `json:"claimToDone,omitempty"`
+}
+
+func UnavailableFlow(reason string) FlowPanel {
+	return FlowPanel{Status: StatusUnavailable, Reason: reason}
+}
+
+func UnavailableReviews(reason string) ReviewsPanel {
+	return ReviewsPanel{Status: StatusUnavailable, Reason: reason}
+}
+
+func UnavailableActivity(reason string) ActivityPanel {
+	return ActivityPanel{Status: StatusUnavailable, Reason: reason}
+}
+
+func UnavailableAgents(reason string) AgentsPanel {
+	return AgentsPanel{Status: StatusUnavailable, Reason: reason}
+}
