@@ -3,19 +3,25 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/source"
 	"github.com/brettinternet/backlog/internal/source/remote"
+	"github.com/brettinternet/backlog/internal/stats"
 )
 
 // Opt-in only. Inputs must identify a newly created disposable project whose
@@ -518,4 +524,143 @@ func TestLiveActivity(t *testing.T) {
 		t.Logf("%s %s %s", a.Time.Format(time.RFC3339), a.Actor, a.Summary)
 	}
 	t.Logf("%d entries, truncated=%v", len(activity), truncated)
+}
+
+// Opt-in and read-only: measures requests made and rate-limit points spent for
+// a first backfill and an incremental refresh against a real repository with
+// at least 200 pull requests in the window (BL-230, docs/github.md).
+func TestLiveReviewStats(t *testing.T) {
+	if os.Getenv("BL_PROVIDER_TESTS") != "1" {
+		t.Skip("set BL_PROVIDER_TESTS=1 to measure live GitHub review stats")
+	}
+	repo := os.Getenv("BL_GITHUB_STATS_REPO")
+	if repo == "" {
+		repo = "cli/cli"
+	}
+	user := os.Getenv("BL_GITHUB_TEST_USER")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if user == "" {
+		out, err := exec.CommandContext(ctx, "gh", "api", "user", "--jq", ".login").Output()
+		if err != nil {
+			t.Fatalf("resolve gh user: %v", err)
+		}
+		user = strings.TrimSpace(string(out))
+	}
+	windowDays := 84 // 12w
+	if raw := os.Getenv("BL_GITHUB_STATS_DAYS"); raw != "" {
+		if d, err := strconv.Atoi(raw); err == nil && d > 0 {
+			windowDays = d
+		}
+	}
+
+	var mu sync.Mutex
+	var reqCount int
+	var firstRem, lastRem int
+	hasRem := false
+	transport := http.DefaultTransport
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := transport.RoundTrip(r)
+		if err != nil {
+			return resp, err
+		}
+		mu.Lock()
+		reqCount++
+		used := resp.Header.Get("X-RateLimit-Used")
+		remStr := resp.Header.Get("X-RateLimit-Remaining")
+		if rem, err := strconv.Atoi(remStr); err == nil {
+			if !hasRem {
+				firstRem = rem
+				hasRem = true
+			}
+			lastRem = rem
+		}
+		t.Logf("  req #%d status=%d used=%s rem=%s", reqCount, resp.StatusCode, used, remStr)
+		mu.Unlock()
+		return resp, nil
+	})}
+
+	secrets := &remote.Secrets{}
+	cachePath := filepath.Join(t.TempDir(), "live.pulls.json")
+	f, err := NewForge(Options{
+		ID:          "forge:live",
+		Host:        "github.com",
+		Repo:        repo,
+		Account:     project.AccountConfig{Host: "github.com", User: user, Credential: []string{"gh", "auth", "token", "--hostname", "github.com", "--user", user}},
+		HTTP:        client,
+		Scheduler:   remote.NewScheduler(),
+		Secrets:     secrets,
+		Credentials: &remote.Credentials{Secrets: secrets},
+	}, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reset := func() {
+		mu.Lock()
+		reqCount, firstRem, lastRem, hasRem = 0, 0, 0, false
+		mu.Unlock()
+	}
+	snapshot := func() (int, int, int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return reqCount, firstRem, lastRem, hasRem
+	}
+
+	// Warm credential verification so counts reflect only review-stats queries,
+	// and capture exact rate-limit remaining right before the backfill begins.
+	if _, err := f.s.authenticateRead(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, preRem, _ := snapshot()
+
+	now := time.Now().UTC()
+	win, err := stats.NewWindow(now, time.Duration(windowDays)*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First backfill.
+	reset()
+	startBackfill := time.Now()
+	var data changes.ReviewStatsData
+	for {
+		data, err = f.ReviewStats(ctx, win.Since)
+		if err == nil {
+			break
+		}
+		var partial *changes.PartialReviewStats
+		if ok := errors.As(err, &partial); !ok || partial.LowQuota || partial.Err != nil {
+			t.Fatalf("backfill failed: %v", err)
+		}
+	}
+	backfillDur := time.Since(startBackfill)
+	bfReqs, _, bfLast, _ := snapshot()
+	t.Logf("backfill repo=%s window=%dd prs=%d requests=%d points=%d rem=%d->%d elapsed=%s",
+		repo, windowDays, len(data.Rows), bfReqs, preRem-bfLast, preRem, bfLast, backfillDur.Round(time.Millisecond))
+	if len(data.Rows) < 200 {
+		t.Fatalf("expected >= 200 pull requests in window, got %d (increase BL_GITHUB_STATS_DAYS or pick a busier repo)", len(data.Rows))
+	}
+
+	// 2. Incremental refresh immediately after backfill.
+	reset()
+	startInc := time.Now()
+	data2, err := f.ReviewStats(ctx, win.Since)
+	if err != nil {
+		t.Fatalf("incremental refresh failed: %v", err)
+	}
+	incDur := time.Since(startInc)
+	incReqs, _, incLast, _ := snapshot()
+	t.Logf("incremental repo=%s prs=%d requests=%d points=%d rem=%d->%d elapsed=%s",
+		repo, len(data2.Rows), incReqs, bfLast-incLast, bfLast, incLast, incDur.Round(time.Millisecond))
+
+	panel := stats.ComputeReviews([]stats.ForgeInput{{
+		Name:           f.Name(),
+		Viewer:         data2.Viewer,
+		Stats:          data2.Rows,
+		StatsSupported: true,
+		HitBound:       data2.Progress.HitBound,
+	}}, win, now)
+	t.Logf("computed status=%s reason=%q reviewers=%d authors=%d",
+		panel.Status, panel.Reason, len(panel.Forges[0].Reviewers), len(panel.Forges[0].Authors))
 }

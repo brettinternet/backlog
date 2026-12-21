@@ -196,14 +196,17 @@ in `views`; `ctrl-s` saves both). `=` cycles the window (`7d`, `4w`, `12w`),
 shown on the right of the status bar (`stats · 4w`). Editing the filter
 re-aggregates on a background worker with latest-wins cancellation and
 per-snapshot caching, loading archived items only while stats is showing without
-changing what list, board, or tree see. The Agents panel reads this host's event
-log once per request on that worker without starting Worklease, naming the host
-in its header and reporting sessions per item, handed-over count, and closed and
-claim-to-done metrics per agent kind (`partial` without coordination,
-`unavailable` without an event log). Panels render side by side at 100 columns
-or wider and stack narrower; `unavailable` panels render as their header line
-alone, and `partial`/`stale` panels show their status and reason without
-affecting other panels. See [Stats](stats.md).
+changing what list, board, or tree see. The Reviews panel renders immediately
+from cached inputs on the first frame and runs its demand-gated forge backfill
+in the background only while a stats layout is showing, updating live as pages
+arrive. The Agents panel reads this host's event log once per request on that
+worker without starting Worklease, naming the host in its header and reporting
+sessions per item, handed-over count, and closed and claim-to-done metrics per
+agent kind (`partial` without coordination, `unavailable` without an event log).
+Panels render side by side at 100 columns or wider and stack narrower;
+`unavailable` panels render as their header line alone, and `partial`/`stale`
+panels show their status and reason without affecting other panels. See
+[Stats](stats.md).
 
 ## Navigation
 

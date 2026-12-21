@@ -576,8 +576,132 @@ func writeStats(out io.Writer, r stats.Report) error {
 		}
 	}
 
-	// Reviews, Activity, Agents
-	panelHeader("Reviews", statusNote(r.Reviews.Status, r.Reviews.Reason))
+	// Reviews
+	if r.Reviews.Status == stats.StatusUnavailable || len(r.Reviews.Forges) == 0 {
+		panelHeader("Reviews", statusNote(r.Reviews.Status, r.Reviews.Reason))
+	} else {
+		for _, forge := range r.Reviews.Forges {
+			st := cmp.Or(forge.Status, r.Reviews.Status)
+			rsn := forge.Reason
+			if forge.Status == "" {
+				rsn = r.Reviews.Reason
+			}
+			right := ""
+			if st != stats.StatusOK && st != "" {
+				right = statusNote(st, rsn)
+			} else {
+				mergedTotal := 0
+				for _, n := range forge.Merged {
+					mergedTotal += n
+				}
+				right = fmt.Sprintf("%d merged", mergedTotal)
+			}
+			panelHeader("Reviews · "+forge.Name, right)
+			if st == stats.StatusUnavailable {
+				continue
+			}
+			if len(r.Window.Buckets) > 0 && len(r.Window.Buckets) == len(forge.Opened) {
+				col := "DAY"
+				if r.Window.Bucket == stats.BucketWeek {
+					col = "WEEK TO"
+				}
+				fmt.Fprintf(&b, "  %-10s  %6s  %6s  %6s\n", col, "OPENED", "MERGED", "CLOSED")
+				for i, label := range r.Window.Buckets {
+					m, c := 0, 0
+					if i < len(forge.Merged) {
+						m = forge.Merged[i]
+					}
+					if i < len(forge.ClosedUnmerged) {
+						c = forge.ClosedUnmerged[i]
+					}
+					fmt.Fprintf(&b, "  %-10s  %6d  %6d  %6d\n", label, forge.Opened[i], m, c)
+				}
+			}
+			if forge.FirstReview != nil && forge.FirstReview.N > 0 {
+				line := fmt.Sprintf("  First review     p50 %s  p85 %s", stats.FormatDuration(*forge.FirstReview.P50), stats.FormatDuration(*forge.FirstReview.P85))
+				if forge.FirstReview.Unknown > 0 {
+					line += fmt.Sprintf("  %d unknown", forge.FirstReview.Unknown)
+				}
+				b.WriteString(line + "\n")
+			}
+			if forge.Merge != nil && forge.Merge.N > 0 {
+				line := fmt.Sprintf("  Merge            p50 %s  p85 %s", stats.FormatDuration(*forge.Merge.P50), stats.FormatDuration(*forge.Merge.P85))
+				if forge.Merge.Unknown > 0 {
+					line += fmt.Sprintf("  %d unknown", forge.Merge.Unknown)
+				}
+				b.WriteString(line + "\n")
+			}
+			if forge.Unreviewed != nil {
+				line := fmt.Sprintf("  Unreviewed       %d open", forge.Unreviewed.Count)
+				if forge.Unreviewed.Count > 0 && forge.Unreviewed.Oldest != nil {
+					line += " · oldest " + stats.FormatDuration(*forge.Unreviewed.Oldest)
+				}
+				b.WriteString(line + "\n")
+			}
+			if len(forge.ClosedUnmerged) > 0 {
+				closedTotal := 0
+				for _, n := range forge.ClosedUnmerged {
+					closedTotal += n
+				}
+				fmt.Fprintf(&b, "  Closed unmerged  %d\n", closedTotal)
+			}
+			if len(forge.Reviewers) > 0 {
+				nameW := len("REVIEWER")
+				labels := make([]string, len(forge.Reviewers))
+				for i, rev := range forge.Reviewers {
+					lbl := textutil.Line(rev.Login)
+					if rev.Me {
+						lbl += "  me"
+					}
+					if rev.Bot {
+						lbl += "  bot"
+					}
+					labels[i] = lbl
+					nameW = max(nameW, ansi.StringWidth(lbl))
+				}
+				fmt.Fprintf(&b, "  %-*s  %8s  %8s  %7s  %8s  %12s  %s\n", nameW, "REVIEWER", "REVIEWED", "APPROVED", "CHANGES", "COMMENTS", "FIRST REVIEW", "WAITING")
+				for i, rev := range forge.Reviewers {
+					fr := "—"
+					if rev.FirstReview != nil {
+						fr = stats.FormatDuration(*rev.FirstReview)
+					}
+					wait := ""
+					if rev.Waiting != nil && rev.Waiting.Count > 0 {
+						wait = fmt.Sprintf("%d", rev.Waiting.Count)
+						if rev.Waiting.Oldest != nil {
+							wait += " · " + stats.FormatDuration(*rev.Waiting.Oldest)
+						}
+					}
+					fmt.Fprintf(&b, "  %-*s  %8d  %8d  %7d  %8d  %12s  %s\n", nameW, labels[i], rev.Reviewed, rev.Approved, rev.ChangesRequested, rev.Comments, fr, wait)
+				}
+			}
+			if len(forge.Authors) > 0 {
+				nameW := len("AUTHOR")
+				labels := make([]string, len(forge.Authors))
+				for i, a := range forge.Authors {
+					lbl := textutil.Line(a.Login)
+					if a.Me {
+						lbl += "  me"
+					}
+					if a.Bot {
+						lbl += "  bot"
+					}
+					labels[i] = lbl
+					nameW = max(nameW, ansi.StringWidth(lbl))
+				}
+				fmt.Fprintf(&b, "  %-*s  %6s  %6s  %6s\n", nameW, "AUTHOR", "OPENED", "MERGED", "MERGE")
+				for i, a := range forge.Authors {
+					mg := "—"
+					if a.Merge != nil {
+						mg = stats.FormatDuration(*a.Merge)
+					}
+					fmt.Fprintf(&b, "  %-*s  %6d  %6d  %6s\n", nameW, labels[i], a.Opened, a.Merged, mg)
+				}
+			}
+		}
+	}
+
+	// Activity, Agents
 	panelHeader("Activity", statusNote(r.Activity.Status, r.Activity.Reason))
 
 	agentsTitle := "Agents"

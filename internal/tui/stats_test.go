@@ -11,6 +11,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/engine"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/stats"
@@ -641,4 +642,130 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 	if strings.Contains(partialOut, "Claim to done") || strings.Contains(partialOut, "Handed over") {
 		t.Errorf("partial Agents panel without coordination must omit claim metrics:\n%s", partialOut)
 	}
+}
+
+type demandTestForge struct {
+	statsCalls atomic.Int32
+	gate       chan struct{}
+	now        time.Time
+}
+
+func (f *demandTestForge) Name() string { return "github acme/app" }
+func (f *demandTestForge) Web() string  { return "https://github.com/acme/app" }
+func (f *demandTestForge) PullRequests(context.Context) ([]changes.PullRequest, error) {
+	return []changes.PullRequest{{
+		Repo: "acme/app", Number: 7, State: changes.StateOpen, Author: "dana",
+		Created: f.now.Add(-24 * time.Hour), Updated: f.now.Add(-time.Hour),
+	}}, nil
+}
+func (f *demandTestForge) Verdicts(context.Context, []changes.PullID) (map[changes.PullID]changes.PullVerdict, error) {
+	return nil, nil
+}
+func (f *demandTestForge) Pull(context.Context, int) (changes.Detail, error) {
+	return changes.Detail{}, nil
+}
+func (f *demandTestForge) Review(context.Context, int, string, bool) (changes.Review, bool, error) {
+	return changes.Review{}, false, nil
+}
+func (f *demandTestForge) ReviewStats(ctx context.Context, since time.Time) (changes.ReviewStatsData, error) {
+	f.statsCalls.Add(1)
+	select {
+	case <-f.gate:
+	case <-ctx.Done():
+		return changes.ReviewStatsData{}, ctx.Err()
+	}
+	return changes.ReviewStatsData{
+		Repo:   "acme/app",
+		Viewer: "bob",
+		Progress: changes.ReviewStatsProgress{
+			Cursor:       f.now,
+			CoveredSince: since,
+		},
+		Fetched: f.now,
+		Rows: map[int]changes.ReviewStatsRow{
+			7: {
+				Number: 7, State: changes.StateOpen, Author: "dana",
+				Created: f.now.Add(-24 * time.Hour), Updated: f.now.Add(-time.Hour),
+				Reviews: []changes.ReviewEvent{{
+					Author: "alice", State: "APPROVED", SubmittedAt: f.now.Add(-12 * time.Hour), CommentCount: 2,
+				}},
+			},
+		},
+	}, nil
+}
+
+// AC4 + AC6: list-layout TUI and ordinary changes refresh issue zero review-stats
+// requests; toggling to stats layout triggers demand without delaying first frame.
+func TestStatsReviewDemandGatingAndFirstFrame(t *testing.T) {
+	now := time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	forge := &demandTestForge{gate: make(chan struct{}), now: now}
+	tracker := changes.Track(ctx, map[string]changes.Options{
+		"proj": {Forges: []changes.Forge{forge}},
+	})
+	if tracker == nil {
+		t.Fatal("expected tracker")
+	}
+	// Wait for initial ordinary forge refresh.
+	select {
+	case <-tracker.Updates():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial changes update")
+	}
+	tracker.Refresh()
+	time.Sleep(50 * time.Millisecond)
+
+	cfg := project.Config{Project: project.ProjectConfig{ID: "proj"}}
+	worker := engine.NewStatsWorkerWithClock(ctx, cfg, func() time.Time { return now })
+	defer worker.Close()
+
+	m := New(Options{
+		Context: ctx,
+		Changes: tracker,
+		Stats:   worker,
+		Views: []project.SavedView{{
+			ID:         "user:Next",
+			ViewConfig: project.ViewConfig{Name: "Next", Query: "is:open", Layout: "list"},
+		}},
+		View: "Next",
+	})
+	m.width, m.height = 120, 40
+	m.snapshot = &engine.Snapshot{Generation: 1}
+	m.changes = tracker.Latest()
+	m.project()
+	_ = m.View()
+	time.Sleep(50 * time.Millisecond)
+
+	// List-layout TUI and ordinary changes refresh must issue zero stats requests.
+	if got := forge.statsCalls.Load(); got != 0 {
+		t.Fatalf("list-layout session issued %d ReviewStats requests, want 0", got)
+	}
+
+	// Toggle to stats layout while forge.ReviewStats is still blocked on gate.
+	start := time.Now()
+	m.toggleLayout("stats")
+	select {
+	case res := <-worker.Results():
+		m.receiveStats(statsResultMsg(res))
+	case <-time.After(time.Second):
+		t.Fatal("first stats frame delayed waiting on forge")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("first stats frame took %s, expected immediate cached render", elapsed)
+	}
+	if m.statsReport == nil {
+		t.Fatal("expected immediate first stats report")
+	}
+
+	// Demand should now invoke ReviewStats in the background.
+	deadline := time.Now().Add(3 * time.Second)
+	for forge.statsCalls.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("stats layout did not trigger ReviewStats demand")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(forge.gate)
 }

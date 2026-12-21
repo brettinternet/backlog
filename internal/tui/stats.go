@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/engine"
 	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/textutil"
@@ -20,6 +21,7 @@ var statsWindows = []string{"7d", "4w", "12w"}
 
 type statsCacheKey struct {
 	generation uint64
+	changes    *changes.State
 	project    string
 	query      string
 	since      string
@@ -45,11 +47,27 @@ func nextStatsWindow(cur string) string {
 	return statsWindows[0]
 }
 
+func (m *Model) syncStatsDemand() {
+	if m.opts.Changes == nil {
+		return
+	}
+	if !m.isStats() {
+		m.opts.Changes.SetStatsWindow(time.Time{})
+		return
+	}
+	win, err := engine.ParseStatsWindow(m.statsSince(), time.Now())
+	if err != nil {
+		return
+	}
+	m.opts.Changes.SetStatsWindow(win.Since)
+}
+
 func (m *Model) cycleStatsWindow() {
 	m.views = slices.Clone(m.views)
 	v := &m.views[m.view].Config
 	v.Since = nextStatsWindow(m.statsSince())
 	m.statsScroll = 0
+	m.syncStatsDemand()
 	m.requestStats()
 }
 
@@ -58,6 +76,7 @@ func (m Model) statsPending() bool {
 }
 
 func (m *Model) requestStats() {
+	m.syncStatsDemand()
 	if !m.isStats() || m.snapshot == nil || m.opts.Stats == nil {
 		return
 	}
@@ -72,6 +91,7 @@ func (m *Model) requestStats() {
 	since := m.statsSince()
 	key := statsCacheKey{
 		generation: m.snapshot.Generation,
+		changes:    m.changes,
 		project:    scope,
 		query:      qText,
 		since:      since,
@@ -92,6 +112,7 @@ func (m *Model) requestStats() {
 		Project: scope,
 		Query:   qText,
 		Since:   since,
+		Changes: m.changes,
 	})
 }
 
@@ -135,6 +156,7 @@ func (m *Model) receiveStats(msg statsResultMsg) {
 	}
 	m.statsCache[statsCacheKey{
 		generation: msg.Generation,
+		changes:    m.changes,
 		project:    scope,
 		query:      msg.Query,
 		since:      msg.Since,

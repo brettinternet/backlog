@@ -28,6 +28,7 @@ type Forge struct {
 	s       *Source
 	cache   string
 	mu      sync.Mutex
+	statsMu sync.Mutex
 	reviews *changes.Reviews
 	checks  *changes.Checks
 }

@@ -59,6 +59,11 @@ type Forge interface {
 	// same head unless fresh. On failure it returns the last read, if any,
 	// with ok, and the error.
 	Review(ctx context.Context, number int, head string, fresh bool) (r Review, ok bool, err error)
+	// ReviewStats reads pull request review activity for pull requests updated
+	// since since, caching rows beside .pulls.json. It runs only on demand for
+	// stats (design.md D48); forges that do not support it return
+	// ErrReviewStatsUnsupported.
+	ReviewStats(ctx context.Context, since time.Time) (ReviewStatsData, error)
 }
 
 // Data is one project's raw changes, before linking. Default is the default
@@ -72,6 +77,7 @@ type Data struct {
 	LandedHead                     string
 	PullRequests                   []PullRequest
 	Statuses                       []Status
+	ReviewStats                    map[string]ForgeReviewStats
 }
 
 // Branch is a branch seen locally or as an already-fetched remote-tracking

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/model"
@@ -62,11 +63,11 @@ func forges(p project.Config) []changes.Forge {
 // Untrusted ones wait for bl trust. Cache is its pull request cache, empty
 // without one.
 type ResolvedForge struct {
-	Type, Host, Repo, Account string
-	Explicit, Untrusted       bool
-	Cache                     string
-	Forge                     changes.Forge
-	Err                       error
+	Type, Host, Repo, Account, User string
+	Explicit, Untrusted             bool
+	Cache                           string
+	Forge                           changes.Forge
+	Err                             error
 }
 
 // ForgeGap is why a GitHub or GitLab origin gave no forge: Accounts are the
@@ -120,7 +121,7 @@ func ResolveForges(p project.Config) (out []ResolvedForge, gap *ForgeGap) {
 		if r.Err == nil {
 			var account project.AccountConfig
 			if account, r.Err = p.ForgeAccount(f); r.Err == nil {
-				r.Account, r.Cache = cmp.Or(account.Name, account.User), forgePath(p, f, account)
+				r.Account, r.User, r.Cache = cmp.Or(account.Name, account.User), account.User, forgePath(p, f, account)
 				r.Forge, r.Err = newForge(p, f)
 			}
 		}
@@ -199,6 +200,9 @@ func (f failedForge) Pull(context.Context, int) (changes.Detail, error) {
 }
 func (f failedForge) Review(context.Context, int, string, bool) (changes.Review, bool, error) {
 	return changes.Review{}, false, f.err
+}
+func (f failedForge) ReviewStats(context.Context, time.Time) (changes.ReviewStatsData, error) {
+	return changes.ReviewStatsData{}, f.err
 }
 
 // LinkChanges links items to state's changes, each item only within its own

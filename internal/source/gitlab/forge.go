@@ -139,6 +139,12 @@ func (f *Forge) Verdicts(context.Context, []changes.PullID) (map[changes.PullID]
 	return nil, nil
 }
 
+// ReviewStats is not implemented for GitLab (design.md D48); the Reviews panel
+// reports list-derived numbers and marks reviewers partial with a reason.
+func (f *Forge) ReviewStats(context.Context, time.Time) (changes.ReviewStatsData, error) {
+	return changes.ReviewStatsData{Repo: f.o.Repo, Viewer: f.o.Account.User}, changes.ErrReviewStatsUnsupported
+}
+
 // PullRequests returns the cached list after merging in every merge request
 // updated since the last refresh. On failure it returns the cached list with
 // the error, so its entries read as stale.
@@ -185,7 +191,7 @@ func (f *Forge) Probe(ctx context.Context) ([]string, error) {
 // Fields every GitLab edition serves: approval counts and rules are Premium.
 // detailedMergeStatus names only the first blocking check, and is often
 // UNCHECKED, so review reads approved and reviewer states instead.
-const mergeRequestsQuery = `query($path:ID!,$state:MergeRequestState,$updatedAfter:Time,$after:String){project(fullPath:$path){id mergeRequests(state:$state,updatedAfter:$updatedAfter,sort:UPDATED_DESC,first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{iid title description webUrl state draft sourceBranch diffHeadSha mergeCommitSha sourceProjectId targetProjectId createdAt updatedAt mergedAt squashOnMerge detailedMergeStatus approved diffStatsSummary{additions deletions} approvedBy{nodes{username}} reviewers{nodes{mergeRequestInteraction{reviewState}}} headPipeline{status}}}}}`
+const mergeRequestsQuery = `query($path:ID!,$state:MergeRequestState,$updatedAfter:Time,$after:String){project(fullPath:$path){id mergeRequests(state:$state,updatedAfter:$updatedAfter,sort:UPDATED_DESC,first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{iid title description webUrl state draft sourceBranch diffHeadSha mergeCommitSha sourceProjectId targetProjectId createdAt updatedAt mergedAt squashOnMerge detailedMergeStatus approved author{username bot} diffStatsSummary{additions deletions} approvedBy{nodes{username}} reviewers{nodes{mergeRequestInteraction{reviewState}}} headPipeline{status}}}}}`
 
 type mergeRequest struct {
 	IID, Title, Description, WebURL, State string
@@ -197,7 +203,11 @@ type mergeRequest struct {
 	MergedAt                               *time.Time
 	SquashOnMerge, Approved                bool
 	DetailedMergeStatus                    string
-	Reviewers                              *struct {
+	Author                                 *struct {
+		Username string
+		Bot      bool
+	}
+	Reviewers *struct {
 		Nodes []struct {
 			MergeRequestInteraction *struct{ ReviewState string }
 		}
@@ -279,6 +289,9 @@ func (n mergeRequest) pull(repo string) changes.PullRequest {
 	}
 	if n.MergedAt != nil {
 		pr.Merged = n.MergedAt.UTC()
+	}
+	if n.Author != nil {
+		pr.Author, pr.Bot = n.Author.Username, n.Author.Bot
 	}
 	if n.MergeCommitSha != nil {
 		pr.MergeSHA = *n.MergeCommitSha

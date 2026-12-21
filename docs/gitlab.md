@@ -58,3 +58,11 @@ Conversation the description, pipeline jobs, reviewers, and discussions: a
 resolvable discussion is a thread, other notes are comments, and system notes
 are left out. A job allowed to fail reads as skipped. GitLab sends
 `RateLimit-Reset` as a Unix time; the request queue waits until then.
+
+## Review stats
+
+For the [Stats](stats.md#reviews) Reviews panel, a GitLab forge reports all
+list-derived numbers from its cached merge requests — opened, merged, and
+closed unmerged per bucket, merge time distribution, and per-author opened,
+merged, and median merge time — and marks the panel `partial` with a reason
+because the GitLab reviewer read is not implemented.

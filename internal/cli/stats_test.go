@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/cli"
 	"github.com/brettinternet/backlog/internal/hooks"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/stats"
@@ -251,5 +253,105 @@ func TestStatsCLIAgents(t *testing.T) {
 		if !strings.Contains(outText, want) {
 			t.Errorf("text output missing %q:\n%s", want, outText)
 		}
+	}
+}
+
+func TestStatsReviewsTextAndListDemandOnly(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	win, err := stats.NewWindow(now, 28*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i64 := func(v int64) *int64 { return &v }
+	report := stats.Report{
+		Window: win,
+		Flow:   stats.UnavailableFlow("none"),
+		Reviews: stats.ReviewsPanel{
+			Status: stats.StatusPartial,
+			Reason: "read 120 of 340 pull requests",
+			Forges: []stats.ForgeStats{{
+				Name:           "github acme/app",
+				Status:         stats.StatusPartial,
+				Reason:         "read 120 of 340 pull requests",
+				Opened:         []int{12, 8, 15, 7},
+				Merged:         []int{10, 9, 12, 16},
+				ClosedUnmerged: []int{1, 0, 2, 0},
+				FirstReview:    &stats.Dist{P50: i64(18000), P85: i64(172800), N: 44},
+				Merge:          &stats.Dist{P50: i64(86400), P85: i64(345600), N: 47},
+				Unreviewed:     &stats.WaitCount{Count: 5, Oldest: i64(518400)},
+				Reviewers: []stats.ReviewerStats{
+					{Login: "review-bot", Bot: true, Reviewed: 52, Comments: 140, FirstReview: i64(120)},
+					{Login: "bob", Me: true, Reviewed: 18, Approved: 15, ChangesRequested: 2, Comments: 31, FirstReview: i64(32400), Waiting: &stats.WaitCount{Count: 7, Oldest: i64(518400)}},
+				},
+				Authors: []stats.AuthorStats{
+					{Login: "bob", Me: true, Opened: 22, Merged: 24, Merge: i64(86400)},
+				},
+			}},
+		},
+		Activity: stats.UnavailableActivity(stats.NotImplementedReason),
+		Agents:   stats.UnavailableAgents(stats.NotImplementedReason),
+	}
+	var buf bytes.Buffer
+	if err := cli.WriteStats(&buf, report); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Reviews · github acme/app",
+		"partial · read 120 of 340 pull requests",
+		"OPENED", "MERGED", "CLOSED",
+		"First review", "Merge", "Unreviewed", "5 open · oldest 6d", "Closed unmerged  3",
+		"REVIEWER", "review-bot  bot", "bob  me", "7 · 6d",
+		"AUTHOR",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("reviews text output missing %q:\n%s", want, out)
+		}
+	}
+
+	// AC4: bl ls must never trigger a review-stats read even when a trusted forge
+	// and account are configured (whereas bl stats on the exact same project does).
+	home := testkit.Isolate(t)
+	root := t.TempDir()
+	for _, d := range []string{".git", "backlog"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(t, filepath.Join(root, ".git", "config"), "[core]\n bare = false\n[remote \"origin\"]\n url = https://github.com/acme/app.git\n")
+	marker := filepath.Join(t.TempDir(), "cred-called")
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, paths.ConfigFile, "accounts:\n  github:\n    - name: gh\n      host: github.com\n      user: bob\n      credential: [sh, -c, 'touch \"$1\"; exit 1', sh, "+marker+"]\n")
+	put(t, filepath.Join(root, "backlog.yaml"), "version: 1\nsources: [{id: tasks, type: native, path: backlog, prefix: BL}]\n")
+	put(t, filepath.Join(root, "backlog", "BL-1.md"), "---\nid: BL-1\ntitle: Task\nstatus: todo\ncreated: 2026-12-20T00:00:00Z\nupdated: 2026-12-20T00:00:00Z\n---\n")
+
+	code, stdout, stderr := run("-C", root, "ls", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("bl ls: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("bl ls invoked forge credential helper; must issue no stats request")
+	}
+	var foundStats []string
+	_ = filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".review-stats.json") {
+			foundStats = append(foundStats, p)
+		}
+		return nil
+	})
+	if len(foundStats) != 0 {
+		t.Fatalf("bl ls created review-stats cache files: %v", foundStats)
+	}
+
+	// Sanity check: bl stats on the exact same config DOES resolve the forge and invoke the credential helper.
+	_, _, _ = run("-C", root, "stats", "--json")
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("bl stats did not resolve the configured forge (test would be vacuous): %v", err)
 	}
 }

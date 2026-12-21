@@ -177,6 +177,7 @@ func (m *Model) project() { m.requestProjection(false) }
 // completions while the editor is open. Every request carries the draft, so a
 // background refresh can't empty the completion list.
 func (m *Model) requestProjection(refreshClaims bool) {
+	m.syncStatsDemand()
 	if m.isStats() {
 		m.requestStats()
 	}
@@ -246,6 +247,7 @@ func (m *Model) toggleLayout(layout string) tea.Cmd {
 		m.requestStats()
 		return nil
 	}
+	m.syncStatsDemand()
 	m.serial++
 	return m.prepare()
 }

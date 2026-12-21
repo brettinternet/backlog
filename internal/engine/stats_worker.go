@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
@@ -21,6 +22,7 @@ type StatsQuery struct {
 	Project string
 	Query   string
 	Since   string
+	Changes *changes.State
 }
 
 // StatsResult is the asynchronous outcome of a StatsWorker request.
@@ -183,9 +185,9 @@ func (w *StatsWorker) run() {
 
 			var report stats.Report
 			if w.cfg.Workspace != nil && req.query.Project == "" {
-				report, err = w.computeWorkspace(req.ctx, req.snapshot, archivedItems, applied, appliedText, win, now)
+				report, err = w.computeWorkspace(req.ctx, req.snapshot, req.query.Changes, archivedItems, applied, appliedText, win, now)
 			} else {
-				report, err = w.computeSingle(req.ctx, req.snapshot, req.query.Project, archivedItems, applied, win, now)
+				report, err = w.computeSingle(req.ctx, req.snapshot, req.query.Project, req.query.Changes, archivedItems, applied, win, now)
 			}
 			if req.ctx.Err() != nil {
 				continue
@@ -205,7 +207,7 @@ func (w *StatsWorker) run() {
 	}
 }
 
-func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, error) {
+func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, state *changes.State, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, error) {
 	cfg := w.cfg
 	var localByAlias map[string]string
 	if w.cfg.Workspace != nil && scopeProject != "" {
@@ -253,6 +255,11 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 		return stats.Report{}, errs[0]
 	}
 	panels := w.panels
+	if panels.Reviews == nil {
+		panels.Reviews = func(context.Context) (stats.ReviewsPanel, error) {
+			return cachedReviewsPanel(w.cfg, scopeProject, state, win, now), nil
+		}
+	}
 	if panels.Agents == nil {
 		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
 			return loadAgentsPanelWithAliases(pctx, cfg, base, applied, win, localByAlias)
@@ -261,7 +268,7 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 	return ComputeStats(ctx, base, applied, win, now, panels)
 }
 
-func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, error) {
+func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, state *changes.State, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, error) {
 	wsSnap := workspaceSnapshot(w.cfg, snap, "")
 	byProject := make(map[string]*query.Snapshot, len(w.cfg.Workspace.Projects))
 	aliasByProject := make(map[string]map[string]string, len(w.cfg.Workspace.Projects))
@@ -347,14 +354,19 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, arch
 		Activity: stats.UnavailableActivity(stats.NotImplementedReason),
 		Agents:   stats.UnavailableAgents(stats.NotImplementedReason),
 	}
-	if w.panels.Flow != nil {
-		if panel, err := w.panels.Flow(ctx); err != nil {
+	panels := w.panels
+	if panels.Reviews == nil {
+		panels.Reviews = func(context.Context) (stats.ReviewsPanel, error) {
+			return cachedReviewsPanel(w.cfg, "", state, win, now), nil
+		}
+	}
+	if panels.Flow != nil {
+		if panel, err := panels.Flow(ctx); err != nil {
 			report.Flow = stats.UnavailableFlow(panelErrorReason(err))
 		} else {
 			report.Flow = panel
 		}
 	}
-	panels := w.panels
 	if panels.Agents == nil {
 		snaps := make(map[string]query.Snapshot, len(byProject))
 		for pid, ps := range byProject {
