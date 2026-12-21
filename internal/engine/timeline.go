@@ -350,20 +350,36 @@ func readGitTimeline(
 			}
 			st := items[id]
 			if status != st.LastStatus {
-				at := c.authorTime
-				advanced := !pb.updated.IsZero() && (st.LastUpdated.IsZero() || pb.updated.After(st.LastUpdated))
+				// If the parent blob at this commit already had the same
+				// frontmatter status (e.g. a body line starting with "status:"
+				// matched -G on an item whose earlier commits were cut off by
+				// a read bound), this commit did not change status.
+				unchangedFromParent := false
+				var oldPB parsedTimelineBlob
+				hasOld := false
 				if ch.oldOID != "" {
-					if oldPB, hasOld := parsed[ch.oldOID]; hasOld {
-						advanced = !pb.updated.IsZero() && (oldPB.updated.IsZero() || pb.updated.After(oldPB.updated))
+					if pbOld, okOld := parsed[ch.oldOID]; okOld {
+						oldPB = pbOld
+						hasOld = true
+						if _, oldStatus, okRes := resolveTimelineEntry(sourceType, ch.relPath, pbOld); okRes && oldStatus == status {
+							unchangedFromParent = true
+						}
 					}
 				}
-				if advanced {
-					at = pb.updated
+				if !unchangedFromParent {
+					at := c.authorTime
+					advanced := !pb.updated.IsZero() && (st.LastUpdated.IsZero() || pb.updated.After(st.LastUpdated))
+					if hasOld {
+						advanced = !pb.updated.IsZero() && (oldPB.updated.IsZero() || pb.updated.After(oldPB.updated))
+					}
+					if advanced {
+						at = pb.updated
+					}
+					st.Transitions = append(st.Transitions, cache.TimelineTransition{
+						Time:   at,
+						Status: status,
+					})
 				}
-				st.Transitions = append(st.Transitions, cache.TimelineTransition{
-					Time:   at,
-					Status: status,
-				})
 				st.LastStatus = status
 			}
 			if !pb.updated.IsZero() && pb.updated.After(st.LastUpdated) {

@@ -414,9 +414,10 @@ func TestTimelineBoundsReportPartial(t *testing.T) {
 		r.commitAll(old, "old commit")
 		recent := now.Add(-2 * day)
 		r.write("items/BL-1.md", nativeItem("BL-1", "Old", "done", old, recent, ""))
-		// BL-2 closed > 1 year ago and only had a title edit 2 days ago: must NOT
-		// be counted as closed in the 4w window, and must count as unknown.
-		r.write("items/BL-2.md", nativeItem("BL-2", "Closed long ago (edited)", "done", old, recent, ""))
+		// BL-2 closed > 1 year ago and only had a body line starting with
+		// "status:" added 2 days ago (matching -G^status:): must NOT emit a
+		// transition or count as closed in the 4w window, and must count as unknown.
+		r.write("items/BL-2.md", nativeItem("BL-2", "Closed long ago", "done", old, recent, "Notes:\nstatus: active\n"))
 		r.commitAll(recent, "recent commit")
 
 		cfg := resolveRepoConfig(t, r.root)
@@ -426,6 +427,9 @@ func TestTimelineBoundsReportPartial(t *testing.T) {
 		}
 		if len(tl.Transitions["BL-1"]) != 1 || tl.Transitions["BL-1"][0].Status != "done" {
 			t.Errorf("kept transitions = %+v, want only recent done", tl.Transitions["BL-1"])
+		}
+		if len(tl.Transitions["BL-2"]) != 0 {
+			t.Errorf("BL-2 transitions = %+v, want empty (body status: line on old closed item must not emit transition)", tl.Transitions["BL-2"])
 		}
 		report, _, err := LoadStats(context.Background(), cfg, "", "4w", now)
 		if err != nil {
