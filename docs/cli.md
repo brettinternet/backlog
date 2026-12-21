@@ -141,7 +141,14 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
       "byStatus": [{"status": "todo", "name": "To Do", "category": "todo", "count": 14}],
       "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0}
     },
-    "created": [12, 8, 15, 7]
+    "created": [12, 8, 15, 7],
+    "closed": [9, 14, 12, 23],
+    "canceled": [0, 1, 0, 0],
+    "lead": {"p50": 259200, "p85": 950400, "n": 58, "unknown": 0},
+    "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4},
+    "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
+    "pastP85": 3,
+    "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9}
   },
   "reviews": {"status": "unavailable", "reason": "not-implemented"},
   "activity": {"status": "unavailable", "reason": "not-implemented"},

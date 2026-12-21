@@ -4,21 +4,45 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/query"
 )
 
+// StatusDistSamples holds raw time-in-status samples for one status so
+// workspace projects can merge underlying samples before computing percentiles.
+type StatusDistSamples struct {
+	Status     string
+	Name       string
+	Configured bool
+	Samples    []int64
+	Unknown    int
+}
+
 // FlowSamples holds raw counts and sample slices for one project so multiple
 // workspace projects can merge from underlying samples rather than percentiles.
 type FlowSamples struct {
-	Query        string
-	OpenCount    int
-	OpenByStatus []StatusCount
-	AgeSamples   []int64
-	AgeUnknown   int
-	Created      []int
+	Query           string
+	BucketKind      string
+	HasTimelines    bool
+	HasFullTimeline bool
+	Partial         bool
+	Reasons         []string
+	OpenCount       int
+	OpenByStatus    []StatusCount
+	AgeSamples      []int64
+	AgeUnknown      int
+	Created         []int
+	Closed          []int
+	Canceled        []int
+	LeadSamples     []int64
+	LeadUnknown     int
+	CycleSamples    []int64
+	CycleUnknown    int
+	InStatus        []StatusDistSamples
+	ActiveAges      []int64
 }
 
 // ComputeFlow computes snapshot-only Flow counts and age samples for one
@@ -26,6 +50,14 @@ type FlowSamples struct {
 // items are excluded from open, age, and created counts (they count only in
 // closed-side metrics). Returns ctx.Err() early if ctx is cancelled.
 func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Window, now time.Time) (FlowSamples, error) {
+	return ComputeFlowWithTimelines(ctx, snap, q, w, now, nil)
+}
+
+// ComputeFlowWithTimelines computes Flow counts and timeline-derived metrics
+// (closed, canceled, lead time, cycle time, time in status, active ages for
+// past-p85, and forecast inputs) for one snapshot. Passing nil timelines
+// produces snapshot-only Flow metrics.
+func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.Query, w Window, now time.Time, timelines map[string]SourceTimeline) (FlowSamples, error) {
 	_, _, applied := q.SplitState()
 	applied.Sort = nil
 	applied.Group = ""
@@ -37,15 +69,36 @@ func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Wind
 
 	byStatus := make([]StatusCount, 0, len(snap.Settings.Statuses))
 	statusIdx := make(map[string]int, len(snap.Settings.Statuses)*2)
+	catByStatus := make(map[string]model.StatusCategory, len(snap.Settings.Statuses)*2)
+	inStatus := make([]StatusDistSamples, 0, len(snap.Settings.Statuses))
+	inStatusIdx := make(map[string]int, len(snap.Settings.Statuses)*2)
+
 	for _, st := range snap.Settings.Statuses {
 		cat := model.StatusCategory(st.Category)
+		name := cmp.Or(st.Name, st.Key)
+		catByStatus[st.Key] = cat
+		isIdx := len(inStatus)
+		inStatus = append(inStatus, StatusDistSamples{
+			Status:     st.Key,
+			Name:       name,
+			Configured: true,
+		})
+		inStatusIdx[st.Key] = isIdx
+		for _, inc := range st.Includes {
+			if _, exists := catByStatus[inc]; !exists {
+				catByStatus[inc] = cat
+			}
+			if _, exists := inStatusIdx[inc]; !exists {
+				inStatusIdx[inc] = isIdx
+			}
+		}
 		if !isOpenCategory(cat) {
 			continue
 		}
 		idx := len(byStatus)
 		byStatus = append(byStatus, StatusCount{
 			Status:     st.Key,
-			Name:       cmp.Or(st.Name, st.Key),
+			Name:       name,
 			Category:   st.Category,
 			Configured: true,
 		})
@@ -57,12 +110,52 @@ func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Wind
 		}
 	}
 
+	hasTimelines := timelines != nil
+	hasFullTimeline := false
+	partial := false
+	var reasons []string
+	if hasTimelines {
+		for _, st := range timelines {
+			if st.Full {
+				hasFullTimeline = true
+			}
+			if st.Partial {
+				partial = true
+				if st.Reason != "" && !slices.Contains(reasons, st.Reason) {
+					reasons = append(reasons, st.Reason)
+				}
+			}
+		}
+		slices.Sort(reasons)
+	}
+
 	var undeclared map[string]StatusCount
+	var undeclaredInStatus map[string]*StatusDistSamples
 	created := make([]int, len(w.Bounds))
+	var closed, canceled []int
+	var leadSamples, cycleSamples, activeAges []int64
+	if hasTimelines {
+		closed = make([]int, len(w.Bounds))
+		canceled = make([]int, len(w.Bounds))
+		leadSamples = make([]int64, 0, min(len(snap.Items), 1024))
+		cycleSamples = make([]int64, 0, min(len(snap.Items), 1024))
+	}
 	ages := make([]int64, 0, min(len(snap.Items), 1024))
 	openCount := 0
 	ageUnknown := 0
+	leadUnknown := 0
+	cycleUnknown := 0
 	hasTerms := len(applied.Terms) > 0
+
+	categoryOf := func(status string, item model.Item) model.StatusCategory {
+		if cat, ok := catByStatus[status]; ok {
+			return cat
+		}
+		if status == item.Status {
+			return item.Category
+		}
+		return ""
+	}
 
 	for i, item := range snap.Items {
 		if i&255 == 0 && ctx.Err() != nil {
@@ -71,43 +164,153 @@ func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Wind
 		if hasTerms && !applied.Match(item, snap, nil) {
 			continue
 		}
-		if snap.States[item.Ref].Archived {
-			continue
-		}
-		if !item.Created.IsZero() {
-			if bucket := w.BucketIndex(item.Created); bucket >= 0 {
-				created[bucket]++
-			}
-		}
-		if !isOpenCategory(item.Category) {
-			continue
-		}
-		openCount++
-		if idx, ok := statusIdx[item.Status]; ok {
-			byStatus[idx].Count++
-		} else {
-			if undeclared == nil {
-				undeclared = map[string]StatusCount{}
-			}
-			entry, ok := undeclared[item.Status]
-			if !ok {
-				entry = StatusCount{
-					Status:   item.Status,
-					Name:     cmp.Or(item.Names[item.Status], item.Status),
-					Category: string(item.Category),
+		archived := snap.States[item.Ref].Archived
+		if !archived {
+			if !item.Created.IsZero() {
+				if bucket := w.BucketIndex(item.Created); bucket >= 0 {
+					created[bucket]++
 				}
 			}
-			entry.Count++
-			undeclared[item.Status] = entry
+			if isOpenCategory(item.Category) {
+				openCount++
+				if idx, ok := statusIdx[item.Status]; ok {
+					byStatus[idx].Count++
+				} else {
+					if undeclared == nil {
+						undeclared = map[string]StatusCount{}
+					}
+					entry, ok := undeclared[item.Status]
+					if !ok {
+						entry = StatusCount{
+							Status:   item.Status,
+							Name:     cmp.Or(item.Names[item.Status], item.Status),
+							Category: string(item.Category),
+						}
+					}
+					entry.Count++
+					undeclared[item.Status] = entry
+				}
+				if item.Created.IsZero() {
+					ageUnknown++
+				} else {
+					age := int64(now.Sub(item.Created) / time.Second)
+					if age < 0 {
+						age = 0
+					}
+					ages = append(ages, age)
+				}
+			}
 		}
-		if item.Created.IsZero() {
-			ageUnknown++
-		} else {
-			age := int64(now.Sub(item.Created) / time.Second)
+
+		if !hasTimelines {
+			continue
+		}
+		srcTL, hasSrc := timelines[item.Ref.Source]
+		if !hasSrc || !srcTL.Full {
+			if item.Category == model.Done || item.Category == model.Canceled {
+				leadUnknown++
+				cycleUnknown++
+			}
+			continue
+		}
+
+		committed := srcTL.Transitions[item.Ref.ID]
+		var extra StatusTransition
+		hasExtra := false
+		lastCommitted := ""
+		if len(committed) > 0 {
+			lastCommitted = committed[len(committed)-1].Status
+		}
+		if item.Status != "" && item.Status != lastCommitted && !item.Updated.IsZero() {
+			extra = StatusTransition{Time: item.Updated, Status: item.Status}
+			hasExtra = true
+		}
+
+		nTr := len(committed)
+		if hasExtra {
+			nTr++
+		}
+		getTr := func(k int) StatusTransition {
+			if k < len(committed) {
+				return committed[k]
+			}
+			return extra
+		}
+
+		var firstActiveAt time.Time
+		var firstClosedAt time.Time
+		var firstClosedCat model.StatusCategory
+
+		for k := range nTr {
+			tr := getTr(k)
+			cat := categoryOf(tr.Status, item)
+			if firstActiveAt.IsZero() && cat == model.Active {
+				firstActiveAt = tr.Time
+			}
+			if firstClosedAt.IsZero() && (cat == model.Done || cat == model.Canceled) {
+				firstClosedAt = tr.Time
+				firstClosedCat = cat
+			}
+			if k+1 < nTr {
+				next := getTr(k + 1)
+				if w.BucketIndex(next.Time) >= 0 {
+					dur := next.Time.Sub(tr.Time)
+					if idx, ok := inStatusIdx[tr.Status]; ok {
+						if dur < 0 {
+							inStatus[idx].Unknown++
+						} else {
+							inStatus[idx].Samples = append(inStatus[idx].Samples, int64(dur/time.Second))
+						}
+					} else {
+						if undeclaredInStatus == nil {
+							undeclaredInStatus = map[string]*StatusDistSamples{}
+						}
+						entry, ok := undeclaredInStatus[tr.Status]
+						if !ok {
+							entry = &StatusDistSamples{
+								Status: tr.Status,
+								Name:   cmp.Or(item.Names[tr.Status], tr.Status),
+							}
+							undeclaredInStatus[tr.Status] = entry
+						}
+						if dur < 0 {
+							entry.Unknown++
+						} else {
+							entry.Samples = append(entry.Samples, int64(dur/time.Second))
+						}
+					}
+				}
+			}
+		}
+
+		if !firstClosedAt.IsZero() {
+			if bucket := w.BucketIndex(firstClosedAt); bucket >= 0 {
+				closed[bucket]++
+				if firstClosedCat == model.Canceled {
+					canceled[bucket]++
+				}
+				if item.Created.IsZero() || firstClosedAt.Before(item.Created) {
+					leadUnknown++
+				} else {
+					leadSamples = append(leadSamples, int64(firstClosedAt.Sub(item.Created)/time.Second))
+				}
+				if firstActiveAt.IsZero() || firstClosedAt.Before(firstActiveAt) {
+					cycleUnknown++
+				} else {
+					cycleSamples = append(cycleSamples, int64(firstClosedAt.Sub(firstActiveAt)/time.Second))
+				}
+			}
+		} else if item.Category == model.Done || item.Category == model.Canceled {
+			leadUnknown++
+			cycleUnknown++
+		}
+
+		if !archived && item.Category == model.Active && !firstActiveAt.IsZero() {
+			age := int64(now.Sub(firstActiveAt) / time.Second)
 			if age < 0 {
 				age = 0
 			}
-			ages = append(ages, age)
+			activeAges = append(activeAges, age)
 		}
 	}
 	if ctx.Err() != nil {
@@ -124,18 +327,41 @@ func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Wind
 			byStatus = append(byStatus, undeclared[k])
 		}
 	}
+	if len(undeclaredInStatus) > 0 {
+		keys := make([]string, 0, len(undeclaredInStatus))
+		for k := range undeclaredInStatus {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			inStatus = append(inStatus, *undeclaredInStatus[k])
+		}
+	}
 
 	return FlowSamples{
-		Query:        appliedText,
-		OpenCount:    openCount,
-		OpenByStatus: byStatus,
-		AgeSamples:   ages,
-		AgeUnknown:   ageUnknown,
-		Created:      created,
+		Query:           appliedText,
+		BucketKind:      w.Bucket,
+		HasTimelines:    hasTimelines,
+		HasFullTimeline: hasFullTimeline,
+		Partial:         partial,
+		Reasons:         reasons,
+		OpenCount:       openCount,
+		OpenByStatus:    byStatus,
+		AgeSamples:      ages,
+		AgeUnknown:      ageUnknown,
+		Created:         created,
+		Closed:          closed,
+		Canceled:        canceled,
+		LeadSamples:     leadSamples,
+		LeadUnknown:     leadUnknown,
+		CycleSamples:    cycleSamples,
+		CycleUnknown:    cycleUnknown,
+		InStatus:        inStatus,
+		ActiveAges:      activeAges,
 	}, nil
 }
 
-// BuildFlow builds a FlowPanel from raw FlowSamples. It sorts AgeSamples in place.
+// BuildFlow builds a FlowPanel from raw FlowSamples. It sorts sample slices in place.
 func BuildFlow(samples FlowSamples) FlowPanel {
 	byStatus := samples.OpenByStatus
 	if byStatus == nil {
@@ -146,8 +372,15 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 		created = []int{}
 	}
 	age := ComputeDist(samples.AgeSamples, samples.AgeUnknown, true)
-	return FlowPanel{
-		Status: StatusOK,
+	status := StatusOK
+	reason := ""
+	if samples.Partial {
+		status = StatusPartial
+		reason = strings.Join(samples.Reasons, "; ")
+	}
+	panel := FlowPanel{
+		Status: status,
+		Reason: reason,
 		Query:  samples.Query,
 		Open: &FlowOpen{
 			Count:    samples.OpenCount,
@@ -156,10 +389,82 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 		},
 		Created: created,
 	}
+	if !samples.HasTimelines {
+		return panel
+	}
+	closed := samples.Closed
+	if closed == nil {
+		closed = []int{}
+	}
+	canceled := samples.Canceled
+	if canceled == nil {
+		canceled = []int{}
+	}
+	lead := ComputeDist(samples.LeadSamples, samples.LeadUnknown, false)
+	cycle := ComputeDist(samples.CycleSamples, samples.CycleUnknown, false)
+	panel.Closed = closed
+	panel.Canceled = canceled
+	panel.Lead = &lead
+	panel.Cycle = &cycle
+
+	if samples.HasFullTimeline {
+		for _, entry := range samples.InStatus {
+			if len(entry.Samples) == 0 && entry.Unknown == 0 {
+				continue
+			}
+			panel.InStatus = append(panel.InStatus, StatusDist{
+				Status: entry.Status,
+				Name:   entry.Name,
+				Dist:   ComputeDist(entry.Samples, entry.Unknown, false),
+			})
+		}
+	}
+
+	if cycle.P85 != nil {
+		past := 0
+		threshold := *cycle.P85
+		for _, age := range samples.ActiveAges {
+			if age > threshold {
+				past++
+			}
+		}
+		panel.PastP85 = &past
+	}
+
+	if samples.BucketKind == BucketWeek && len(closed) >= 4 {
+		rates := make([]int64, len(closed))
+		for i, c := range closed {
+			rates[i] = int64(c)
+		}
+		slices.Sort(rates)
+		rate := int(NearestRank(rates, 50))
+		rateSlow := int(NearestRank(rates, 15))
+		if rate > 0 {
+			weeks := 0
+			if samples.OpenCount > 0 {
+				weeks = (samples.OpenCount + rate - 1) / rate
+			}
+			fc := &FlowForecast{
+				Open:  samples.OpenCount,
+				Weeks: weeks,
+				Rate:  rate,
+			}
+			if rateSlow > 0 {
+				weeksSlow := 0
+				if samples.OpenCount > 0 {
+					weeksSlow = (samples.OpenCount + rateSlow - 1) / rateSlow
+				}
+				fc.WeeksSlow = weeksSlow
+				fc.RateSlow = rateSlow
+			}
+			panel.Forecast = fc
+		}
+	}
+	return panel
 }
 
 // MergeFlow combines FlowSamples across workspace projects by summing counts
-// and merging raw age samples before computing percentiles (design.md D30).
+// and merging raw samples before computing percentiles (design.md D30).
 func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowPanel {
 	merged := FlowSamples{
 		Query:   appliedQuery,
@@ -170,11 +475,44 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 	var undeclared []StatusCount
 	undeclaredIdx := map[string]int{}
 
-	totalAges := 0
+	var configuredInStatus []StatusDistSamples
+	configuredInStatusIdx := map[string]int{}
+	var undeclaredInStatus []StatusDistSamples
+	undeclaredInStatusIdx := map[string]int{}
+
+	totalAges, totalLead, totalCycle, totalActive := 0, 0, 0, 0
 	for _, p := range parts {
 		totalAges += len(p.AgeSamples)
+		totalLead += len(p.LeadSamples)
+		totalCycle += len(p.CycleSamples)
+		totalActive += len(p.ActiveAges)
+		if p.BucketKind != "" && merged.BucketKind == "" {
+			merged.BucketKind = p.BucketKind
+		}
+		if p.HasTimelines {
+			merged.HasTimelines = true
+		}
+		if p.HasFullTimeline {
+			merged.HasFullTimeline = true
+		}
+		if p.Partial {
+			merged.Partial = true
+			for _, r := range p.Reasons {
+				if r != "" && !slices.Contains(merged.Reasons, r) {
+					merged.Reasons = append(merged.Reasons, r)
+				}
+			}
+		}
 	}
+	slices.Sort(merged.Reasons)
 	merged.AgeSamples = make([]int64, 0, totalAges)
+	if merged.HasTimelines {
+		merged.Closed = make([]int, bucketCount)
+		merged.Canceled = make([]int, bucketCount)
+		merged.LeadSamples = make([]int64, 0, totalLead)
+		merged.CycleSamples = make([]int64, 0, totalCycle)
+		merged.ActiveAges = make([]int64, 0, totalActive)
+	}
 
 	for _, p := range parts {
 		merged.OpenCount += p.OpenCount
@@ -182,6 +520,49 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		merged.AgeSamples = append(merged.AgeSamples, p.AgeSamples...)
 		for i := 0; i < len(p.Created) && i < len(merged.Created); i++ {
 			merged.Created[i] += p.Created[i]
+		}
+		if merged.HasTimelines {
+			merged.LeadUnknown += p.LeadUnknown
+			merged.CycleUnknown += p.CycleUnknown
+			merged.LeadSamples = append(merged.LeadSamples, p.LeadSamples...)
+			merged.CycleSamples = append(merged.CycleSamples, p.CycleSamples...)
+			merged.ActiveAges = append(merged.ActiveAges, p.ActiveAges...)
+			for i := 0; i < len(p.Closed) && i < len(merged.Closed); i++ {
+				merged.Closed[i] += p.Closed[i]
+			}
+			for i := 0; i < len(p.Canceled) && i < len(merged.Canceled); i++ {
+				merged.Canceled[i] += p.Canceled[i]
+			}
+			for _, is := range p.InStatus {
+				if is.Configured {
+					if idx, ok := configuredInStatusIdx[is.Status]; ok {
+						configuredInStatus[idx].Samples = append(configuredInStatus[idx].Samples, is.Samples...)
+						configuredInStatus[idx].Unknown += is.Unknown
+					} else {
+						configuredInStatusIdx[is.Status] = len(configuredInStatus)
+						configuredInStatus = append(configuredInStatus, StatusDistSamples{
+							Status:     is.Status,
+							Name:       is.Name,
+							Configured: true,
+							Samples:    slices.Clone(is.Samples),
+							Unknown:    is.Unknown,
+						})
+					}
+				} else {
+					if idx, ok := undeclaredInStatusIdx[is.Status]; ok {
+						undeclaredInStatus[idx].Samples = append(undeclaredInStatus[idx].Samples, is.Samples...)
+						undeclaredInStatus[idx].Unknown += is.Unknown
+					} else {
+						undeclaredInStatusIdx[is.Status] = len(undeclaredInStatus)
+						undeclaredInStatus = append(undeclaredInStatus, StatusDistSamples{
+							Status:  is.Status,
+							Name:    is.Name,
+							Samples: slices.Clone(is.Samples),
+							Unknown: is.Unknown,
+						})
+					}
+				}
+			}
 		}
 		for _, sc := range p.OpenByStatus {
 			if sc.Configured {
@@ -203,7 +584,7 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 	}
 
 	// If a status was configured in one project and undeclared in another,
-	// fold the undeclared count into the configured entry.
+	// fold the undeclared entry into the configured entry.
 	var remainingUndeclared []StatusCount
 	for _, sc := range undeclared {
 		if idx, ok := configuredIdx[sc.Status]; ok {
@@ -216,6 +597,21 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		return cmp.Compare(a.Status, b.Status)
 	})
 	merged.OpenByStatus = append(configured, remainingUndeclared...)
+
+	var remainingUndeclaredInStatus []StatusDistSamples
+	for _, is := range undeclaredInStatus {
+		if idx, ok := configuredInStatusIdx[is.Status]; ok {
+			configuredInStatus[idx].Samples = append(configuredInStatus[idx].Samples, is.Samples...)
+			configuredInStatus[idx].Unknown += is.Unknown
+		} else {
+			remainingUndeclaredInStatus = append(remainingUndeclaredInStatus, is)
+		}
+	}
+	slices.SortFunc(remainingUndeclaredInStatus, func(a, b StatusDistSamples) int {
+		return cmp.Compare(a.Status, b.Status)
+	})
+	merged.InStatus = append(configuredInStatus, remainingUndeclaredInStatus...)
+
 	return BuildFlow(merged)
 }
 

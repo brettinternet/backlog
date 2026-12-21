@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -21,25 +22,114 @@ import (
 	"github.com/brettinternet/backlog/internal/project"
 )
 
+func baseArgs(dir string, args ...string) []string {
+	base := make([]string, 0, 9+len(args))
+	base = append(base, "--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-C", dir)
+	return append(base, args...)
+}
+
+func cmdName(args []string) string {
+	if len(args) > 0 {
+		return "git " + args[0]
+	}
+	return "git"
+}
+
 // Run runs git in dir and returns its standard output. Commands that diff
 // still pass --no-ext-diff and --no-textconv themselves.
 func Run(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	base := []string{"--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-C", dir}
-	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd := exec.CommandContext(ctx, "git", baseArgs(dir, args...)...)
 	cmd.Env = env()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		name := "git"
-		if len(args) > 0 {
-			name += " " + args[0]
-		}
-		return nil, fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("%s: %w: %s", cmdName(args), err, strings.TrimSpace(stderr.String()))
 	}
 	return out, nil
+}
+
+// Stream runs git in dir with D43's flags and environment, passing stdout to
+// consume while the process runs. Unlike Run, Stream does not impose a
+// 10-second timeout; callers bound runtime with ctx. If consume returns an
+// error, the process is cancelled and consume's error is returned.
+func Stream(ctx context.Context, dir string, consume func(io.Reader) error, args ...string) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", baseArgs(dir, args...)...)
+	cmd.Env = env()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("%s: %w", cmdName(args), err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("%s: %w", cmdName(args), err)
+	}
+	consumeErr := consume(stdout)
+	if consumeErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if consumeErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return consumeErr
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%s: %w: %s", cmdName(args), waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// StreamIO runs git in dir with D43's flags and environment, passing stdin and
+// stdout pipes to run while the process runs. Unlike Run, StreamIO does not
+// impose a 10-second timeout; callers bound runtime with ctx. Callers should
+// close stdin when done writing so git can exit cleanly.
+func StreamIO(ctx context.Context, dir string, run func(stdin io.WriteCloser, stdout io.Reader) error, args ...string) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", baseArgs(dir, args...)...)
+	cmd.Env = env()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("%s: %w", cmdName(args), err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("%s: %w", cmdName(args), err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("%s: %w", cmdName(args), err)
+	}
+	runErr := run(stdin, stdout)
+	_ = stdin.Close()
+	if runErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if runErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return runErr
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%s: %w: %s", cmdName(args), waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // RepoFilter reports whether the repository's own config, rather than the

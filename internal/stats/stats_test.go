@@ -347,3 +347,202 @@ func TestUnavailablePanelsJSONShape(t *testing.T) {
 		}
 	}
 }
+
+// Catches closed/canceled bucketing, cycle-time unknown-never-zero, time in
+// status, past-p85, working-tree overlay, and unknown counts for sources
+// without timelines.
+func TestComputeFlowWithTimelinesMetricsAndUnknowns(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, err := NewWindow(now, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := []project.StatusConfig{
+		{Key: "todo", Name: "To Do", Category: "todo"},
+		{Key: "active", Name: "In Progress", Category: "active"},
+		{Key: "done", Name: "Done", Category: "done"},
+		{Key: "canceled", Name: "Canceled", Category: "canceled"},
+	}
+	day := 24 * time.Hour
+	snap := query.Snapshot{
+		Now:      now,
+		Settings: project.Settings{Statuses: statuses},
+		States: map[model.Ref]query.State{
+			{Source: "tasks", ID: "BL-2"}: {Archived: true},
+		},
+		Items: []model.Item{
+			// BL-1: todo -> active -> done (lead 4d, cycle 1d), closed in week 3.
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "done", Category: model.Done, Created: now.Add(-14 * day), Updated: now.Add(-10 * day)},
+			// BL-2 (archived): todo -> active -> canceled (lead 5d, cycle 2d), closed in week 4.
+			{Ref: model.Ref{Source: "tasks", ID: "BL-2"}, Status: "canceled", Category: model.Canceled, Created: now.Add(-7 * day), Updated: now.Add(-2 * day)},
+			// BL-3: todo -> done with NO active status (lead 3d, cycle MUST be unknown, never 0).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "done", Category: model.Done, Created: now.Add(-4 * day), Updated: now.Add(-1 * day)},
+			// BL-4: active for 5d (exceeds cycle p85 of 2d -> counts in pastP85).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-4"}, Status: "active", Category: model.Active, Created: now.Add(-6 * day), Updated: now.Add(-5 * day)},
+			// BL-5: active for 1d (does NOT exceed cycle p85 of 2d).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-5"}, Status: "active", Category: model.Active, Created: now.Add(-2 * day), Updated: now.Add(-1 * day)},
+			// BL-6: uncommitted move from active -> done in working tree (lead 2d, cycle 1d).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-6"}, Status: "done", Category: model.Done, Created: now.Add(-3 * day), Updated: now.Add(-1 * day)},
+			// GH-1: closed item on a remote source without a timeline -> unknown in lead and cycle.
+			{Ref: model.Ref{Source: "remote", ID: "GH-1"}, Status: "done", Category: model.Done, Created: now.Add(-5 * day), Updated: now.Add(-1 * day)},
+		},
+	}
+
+	timelines := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"BL-1": {
+					{Time: now.Add(-14 * day), Status: "todo"},
+					{Time: now.Add(-11 * day), Status: "active"},
+					{Time: now.Add(-10 * day), Status: "done"},
+				},
+				"BL-2": {
+					{Time: now.Add(-7 * day), Status: "todo"},
+					{Time: now.Add(-4 * day), Status: "active"},
+					{Time: now.Add(-2 * day), Status: "canceled"},
+				},
+				"BL-3": {
+					{Time: now.Add(-4 * day), Status: "todo"},
+					{Time: now.Add(-1 * day), Status: "done"},
+				},
+				"BL-4": {
+					{Time: now.Add(-6 * day), Status: "todo"},
+					{Time: now.Add(-5 * day), Status: "active"},
+				},
+				"BL-5": {
+					{Time: now.Add(-2 * day), Status: "todo"},
+					{Time: now.Add(-1 * day), Status: "active"},
+				},
+				"BL-6": {
+					{Time: now.Add(-3 * day), Status: "todo"},
+					{Time: now.Add(-2 * day), Status: "active"},
+				},
+			},
+		},
+		"remote": {Full: false},
+	}
+
+	samples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, timelines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+	if flow.Status != StatusOK {
+		t.Fatalf("status = %q reason=%q, want ok", flow.Status, flow.Reason)
+	}
+	// Week 3: BL-1 (1 closed). Week 4: BL-2, BL-3, BL-6 (3 closed, 1 canceled).
+	if !slices.Equal(flow.Closed, []int{0, 0, 1, 3}) {
+		t.Errorf("closed = %v, want [0 0 1 3]", flow.Closed)
+	}
+	if !slices.Equal(flow.Canceled, []int{0, 0, 0, 1}) {
+		t.Errorf("canceled = %v, want [0 0 0 1]", flow.Canceled)
+	}
+	// Lead samples: [2d, 3d, 4d, 5d] -> n=4, unknown=1 (GH-1), p50=3d, p85=5d.
+	if flow.Lead == nil || flow.Lead.N != 4 || flow.Lead.Unknown != 1 || *flow.Lead.P50 != 3*86400 || *flow.Lead.P85 != 5*86400 {
+		t.Errorf("lead = %+v, want n=4 unknown=1 p50=3d p85=5d", flow.Lead)
+	}
+	// Cycle samples: [1d, 1d, 2d] -> n=3, unknown=2 (BL-3 never active + GH-1 no timeline), p50=1d, p85=2d.
+	if flow.Cycle == nil || flow.Cycle.N != 3 || flow.Cycle.Unknown != 2 || *flow.Cycle.P50 != 86400 || *flow.Cycle.P85 != 2*86400 {
+		t.Errorf("cycle = %+v, want n=3 unknown=2 p50=1d p85=2d", flow.Cycle)
+	}
+	// Past p85: BL-4 (5d > 2d) yes, BL-5 (1d <= 2d) no -> 1 active.
+	if flow.PastP85 == nil || *flow.PastP85 != 1 {
+		t.Errorf("pastP85 = %v, want 1", flow.PastP85)
+	}
+	// Time in status: todo (6 departures) and active (3 departures) in workflow order.
+	if len(flow.InStatus) != 2 || flow.InStatus[0].Status != "todo" || flow.InStatus[0].N != 6 || flow.InStatus[1].Status != "active" || flow.InStatus[1].N != 3 {
+		t.Errorf("inStatus = %+v", flow.InStatus)
+	}
+
+	// Single item closed without active status must report cycle P50==nil, N==0, Unknown==1 (never 0).
+	noActiveSnap := query.Snapshot{
+		Now:      now,
+		Settings: project.Settings{Statuses: statuses},
+		Items: []model.Item{
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "done", Category: model.Done, Created: now.Add(-4 * day), Updated: now.Add(-1 * day)},
+		},
+	}
+	noActiveSamples, err := ComputeFlowWithTimelines(context.Background(), noActiveSnap, query.Query{}, w, now, map[string]SourceTimeline{
+		"tasks": {Full: true, Transitions: map[string][]StatusTransition{
+			"BL-3": {{Time: now.Add(-4 * day), Status: "todo"}, {Time: now.Add(-1 * day), Status: "done"}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noActiveFlow := BuildFlow(noActiveSamples)
+	if noActiveFlow.Cycle == nil || noActiveFlow.Cycle.N != 0 || noActiveFlow.Cycle.Unknown != 1 || noActiveFlow.Cycle.P50 != nil || noActiveFlow.Cycle.P85 != nil {
+		t.Errorf("no-active cycle = %+v, want n=0 unknown=1 p50=nil p85=nil", noActiveFlow.Cycle)
+	}
+	if noActiveFlow.PastP85 != nil {
+		t.Errorf("pastP85 without cycle p85 = %v, want nil", *noActiveFlow.PastP85)
+	}
+}
+
+// Catches forecast omission under 4 week buckets and median-only output when
+// the 15th-percentile slow rate is zero.
+func TestComputeFlowForecastRules(t *testing.T) {
+	t.Parallel()
+
+	// Fewer than 4 week buckets -> omitted.
+	fDay := BuildFlow(FlowSamples{
+		BucketKind:   BucketDay,
+		HasTimelines: true,
+		OpenCount:    10,
+		Closed:       []int{2, 2, 2, 2, 2, 2, 2},
+	})
+	if fDay.Forecast != nil {
+		t.Errorf("day-bucket forecast = %+v, want nil", fDay.Forecast)
+	}
+	fThreeWeeks := BuildFlow(FlowSamples{
+		BucketKind:   BucketWeek,
+		HasTimelines: true,
+		OpenCount:    10,
+		Closed:       []int{3, 4, 5},
+	})
+	if fThreeWeeks.Forecast != nil {
+		t.Errorf("3-week forecast = %+v, want nil", fThreeWeeks.Forecast)
+	}
+
+	// Docs example: 31 open, closed [9, 14, 12, 23] -> rate=12 (3w), rateSlow=9 (4w).
+	fBoth := BuildFlow(FlowSamples{
+		BucketKind:   BucketWeek,
+		HasTimelines: true,
+		OpenCount:    31,
+		Closed:       []int{9, 14, 12, 23},
+	})
+	if fBoth.Forecast == nil || fBoth.Forecast.Open != 31 || fBoth.Forecast.Weeks != 3 || fBoth.Forecast.WeeksSlow != 4 || fBoth.Forecast.Rate != 12 || fBoth.Forecast.RateSlow != 9 {
+		t.Errorf("forecast = %+v, want open=31 weeks=3 weeksSlow=4 rate=12 rateSlow=9", fBoth.Forecast)
+	}
+
+	// Slow rate == 0 -> median only, slow fields omitted in JSON.
+	fZeroSlow := BuildFlow(FlowSamples{
+		BucketKind:   BucketWeek,
+		HasTimelines: true,
+		OpenCount:    31,
+		Closed:       []int{0, 12, 14, 23},
+	})
+	if fZeroSlow.Forecast == nil || fZeroSlow.Forecast.Weeks != 3 || fZeroSlow.Forecast.Rate != 12 || fZeroSlow.Forecast.WeeksSlow != 0 || fZeroSlow.Forecast.RateSlow != 0 {
+		t.Fatalf("zero-slow forecast = %+v, want weeks=3 rate=12 slow omitted", fZeroSlow.Forecast)
+	}
+	raw, err := json.Marshal(fZeroSlow.Forecast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"open":31,"weeks":3,"rate":12}` {
+		t.Errorf("zero-slow JSON = %s, want {\"open\":31,\"weeks\":3,\"rate\":12}", raw)
+	}
+
+	// Median rate == 0 -> omitted.
+	fZeroMedian := BuildFlow(FlowSamples{
+		BucketKind:   BucketWeek,
+		HasTimelines: true,
+		OpenCount:    10,
+		Closed:       []int{0, 0, 0, 2},
+	})
+	if fZeroMedian.Forecast != nil {
+		t.Errorf("zero-median forecast = %+v, want nil", fZeroMedian.Forecast)
+	}
+}

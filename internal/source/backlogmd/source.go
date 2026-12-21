@@ -391,3 +391,59 @@ func (s *Source) Watch(ctx context.Context, changed func()) error {
 		}
 	}
 }
+
+// ResolveRoot resolves a Backlog.md source path (either a project root with
+// backlog.config.yml or the backlog directory itself) to the backlog root
+// directory that contains tasks/, drafts/, and archive/.
+func ResolveRoot(path string) (string, error) {
+	cfg, err := locateSource(path)
+	if err != nil {
+		return "", err
+	}
+	return cfg.root, nil
+}
+
+// ItemPartition reports whether a slash-separated path relative to a
+// Backlog.md root belongs to a task/draft/archive partition and whether the
+// partition implies draft or completed status.
+func ItemPartition(rel string) (draft, completed, ok bool) {
+	if !strings.HasSuffix(strings.ToLower(rel), ".md") {
+		return false, false, false
+	}
+	switch {
+	case strings.HasPrefix(rel, "tasks/"), strings.HasPrefix(rel, "archive/tasks/"):
+		return false, false, true
+	case strings.HasPrefix(rel, "completed/"), strings.HasPrefix(rel, "archive/completed/"):
+		return false, true, true
+	case strings.HasPrefix(rel, "drafts/"), strings.HasPrefix(rel, "archive/drafts/"):
+		return true, false, true
+	default:
+		return false, false, false
+	}
+}
+
+// ParseTimelineBlob parses a Backlog.md item blob with its frontmatter parser
+// and returns its canonical ID, frontmatter status, and updated_date timestamp.
+// Callers apply partition overrides (drafts/ -> "draft", completed/ -> "Done")
+// using ItemPartition on the path.
+func ParseTimelineBlob(data []byte) (id, status string, updated time.Time, ok bool) {
+	doc, err := parseSourceDocument(data)
+	if err != nil {
+		return "", "", time.Time{}, false
+	}
+	rawID, err := requiredString(doc.fields, "id")
+	if err != nil {
+		return "", "", time.Time{}, false
+	}
+	id = strings.ToUpper(strings.TrimSpace(rawID))
+	if !validBacklogID(id) {
+		return "", "", time.Time{}, false
+	}
+	status, _ = scalarString(doc.fields["status"])
+	status = strings.TrimSpace(status)
+	updated, updatedOK, err := readDateField(doc.fields, "updated_date", "updated")
+	if err != nil || !updatedOK {
+		updated = time.Time{}
+	}
+	return id, status, updated, true
+}

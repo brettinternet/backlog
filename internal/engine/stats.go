@@ -57,6 +57,12 @@ func ParseStatsWindow(raw string, now time.Time) (stats.Window, error) {
 // Individual panel providers in panels (when non-nil) are isolated so a
 // failing or panel-cancelled provider marks only that panel unavailable.
 func ComputeStats(ctx context.Context, snap query.Snapshot, q query.Query, w stats.Window, now time.Time, panels StatsPanels) (stats.Report, error) {
+	return ComputeStatsWithTimelines(ctx, snap, q, w, now, nil, panels)
+}
+
+// ComputeStatsWithTimelines computes a stats.Report over snap using the
+// supplied per-source status timelines for Flow metrics.
+func ComputeStatsWithTimelines(ctx context.Context, snap query.Snapshot, q query.Query, w stats.Window, now time.Time, timelines map[string]stats.SourceTimeline, panels StatsPanels) (stats.Report, error) {
 	if now.IsZero() {
 		now = snap.Now
 	}
@@ -78,7 +84,7 @@ func ComputeStats(ctx context.Context, snap query.Snapshot, q query.Query, w sta
 			report.Flow = panel
 		}
 	} else {
-		samples, err := stats.ComputeFlow(ctx, snap, q, w, now)
+		samples, err := stats.ComputeFlowWithTimelines(ctx, snap, q, w, now, timelines)
 		if err != nil {
 			return stats.Report{}, err
 		}
@@ -172,7 +178,11 @@ func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, sin
 			return loadAgentsPanel(pctx, cfg, snap.Query, applied, w)
 		}
 	}
-	report, err := ComputeStats(ctx, snap.Query, applied, w, now, panels)
+	var timelines map[string]stats.SourceTimeline
+	if panels.Flow == nil {
+		timelines = loadProjectTimelines(ctx, cfg, timelineOptions{now: now})
+	}
+	report, err := ComputeStatsWithTimelines(ctx, snap.Query, applied, w, now, timelines, panels)
 	if err != nil {
 		return stats.Report{}, snap.Warnings, err
 	}
@@ -184,7 +194,8 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 	wantsChanges := MentionsChanges(appliedText)
 
 	type projectData struct {
-		snap ReadSnapshot
+		snap      ReadSnapshot
+		timelines map[string]stats.SourceTimeline
 	}
 	loaded := make([]projectData, 0, len(cfg.Workspace.Projects))
 	combined := query.Snapshot{
@@ -271,7 +282,18 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 			}
 			reads.searchers = aliased
 		}
-		loaded = append(loaded, projectData{snap: reads})
+		var timelines map[string]stats.SourceTimeline
+		if panels.Flow == nil {
+			rawTL := loadProjectTimelines(ctx, p, timelineOptions{now: now})
+			timelines = make(map[string]stats.SourceTimeline, len(rawTL)*2)
+			for local, tl := range rawTL {
+				timelines[local] = tl
+				if alias, ok := aliasByLocal[local]; ok {
+					timelines[alias] = tl
+				}
+			}
+		}
+		loaded = append(loaded, projectData{snap: reads, timelines: timelines})
 	}
 
 	if errs := applied.Validate(combined); len(errs) > 0 {
@@ -283,7 +305,7 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 	for i := range loaded {
 		prepareTextMatches(&loaded[i].snap, applied)
 		snaps[cfg.Workspace.Projects[i].Project.ID] = loaded[i].snap.Query
-		samples, err := stats.ComputeFlow(ctx, loaded[i].snap.Query, applied, w, now)
+		samples, err := stats.ComputeFlowWithTimelines(ctx, loaded[i].snap.Query, applied, w, now, loaded[i].timelines)
 		if err != nil {
 			return stats.Report{}, warnings, err
 		}
