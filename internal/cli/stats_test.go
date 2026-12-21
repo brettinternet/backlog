@@ -309,17 +309,34 @@ func TestStatsReviewsTextAndListDemandOnly(t *testing.T) {
 		}
 	}
 
-	// AC4: bl ls must never trigger a review-stats cache/read even when a forge is configured.
+	// AC4: bl ls must never trigger a review-stats read even when a trusted forge
+	// and account are configured (whereas bl stats on the exact same project does).
 	home := testkit.Isolate(t)
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "backlog"), 0o700); err != nil {
+	for _, d := range []string{".git", "backlog"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(t, filepath.Join(root, ".git", "config"), "[core]\n bare = false\n[remote \"origin\"]\n url = https://github.com/acme/app.git\n")
+	marker := filepath.Join(t.TempDir(), "cred-called")
+	paths, err := project.UserPaths()
+	if err != nil {
 		t.Fatal(err)
 	}
-	put(t, filepath.Join(root, "backlog.yaml"), "schema_version: 1\nsources:\n  - id: tasks\n    type: native\n    path: backlog\nchanges:\n  forges:\n    - type: github\n      repo: acme/app\n")
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, paths.ConfigFile, "accounts:\n  github:\n    - name: gh\n      host: github.com\n      user: bob\n      credential: [sh, -c, 'touch \"$1\"; exit 1', sh, "+marker+"]\n")
+	put(t, filepath.Join(root, "backlog.yaml"), "version: 1\nsources: [{id: tasks, type: native, path: backlog, prefix: BL}]\n")
 	put(t, filepath.Join(root, "backlog", "BL-1.md"), "---\nid: BL-1\ntitle: Task\nstatus: todo\ncreated: 2026-12-20T00:00:00Z\nupdated: 2026-12-20T00:00:00Z\n---\n")
-	code, _, stderr := run("-C", root, "ls", "--json")
+
+	code, stdout, stderr := run("-C", root, "ls", "--json")
 	if code != 0 || stderr != "" {
-		t.Fatalf("bl ls: code=%d stderr=%s", code, stderr)
+		t.Fatalf("bl ls: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("bl ls invoked forge credential helper; must issue no stats request")
 	}
 	var foundStats []string
 	_ = filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
@@ -330,5 +347,11 @@ func TestStatsReviewsTextAndListDemandOnly(t *testing.T) {
 	})
 	if len(foundStats) != 0 {
 		t.Fatalf("bl ls created review-stats cache files: %v", foundStats)
+	}
+
+	// Sanity check: bl stats on the exact same config DOES resolve the forge and invoke the credential helper.
+	_, _, _ = run("-C", root, "stats", "--json")
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("bl stats did not resolve the configured forge (test would be vacuous): %v", err)
 	}
 }

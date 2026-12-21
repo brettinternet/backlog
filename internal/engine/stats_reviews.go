@@ -106,18 +106,22 @@ func loadOneForgeReviews(ctx context.Context, rf ResolvedForge, w stats.Window) 
 	readCtx, cancel := context.WithTimeout(ctx, statsReadBudget)
 	defer cancel()
 
-	pulls, pullErr := rf.Forge.PullRequests(readCtx)
-	if len(pulls) == 0 {
-		if cachedPulls, _, ok := changes.ReadPullsCache(rf.Cache, rf.Repo, providerSecrets.Redact); ok {
-			pulls = cachedPulls
-		}
-	}
-	input.Pulls = pulls
-
 	if rf.Type == "gitlab" {
+		pulls, pullErr := rf.Forge.PullRequests(readCtx)
+		if len(pulls) == 0 {
+			if cachedPulls, _, ok := changes.ReadPullsCache(rf.Cache, rf.Repo, providerSecrets.Redact); ok {
+				pulls = cachedPulls
+			}
+		}
+		input.Pulls = pulls
 		input.StatsSupported = false
 		if pullErr != nil {
 			if partial := (*changes.PartialPulls)(nil); !errors.As(pullErr, &partial) {
+				if readCtx.Err() != nil && ctx.Err() == nil {
+					input.Status = stats.StatusPartial
+					input.Reason = "backfilling merge requests"
+					return input
+				}
 				input.Status = stats.StatusStale
 				input.Reason = pullErr.Error()
 				return input
@@ -126,6 +130,13 @@ func loadOneForgeReviews(ctx context.Context, rf ResolvedForge, w stats.Window) 
 		input.Status = stats.StatusPartial
 		input.Reason = "reviewers not supported for GitLab"
 		return input
+	}
+
+	// On GitHub, ReviewStatsRow carries full PR metadata; read cached pulls
+	// from disk (never blocking the stats budget on a cold list backfill) so
+	// the entire statsReadBudget goes to ReviewStats.
+	if cachedPulls, _, ok := changes.ReadPullsCache(rf.Cache, rf.Repo, providerSecrets.Redact); ok {
+		input.Pulls = cachedPulls
 	}
 
 	// Loop ReviewStats until backfill finishes, low-quota triggers, error occurs,
@@ -149,13 +160,18 @@ func loadOneForgeReviews(ctx context.Context, rf ResolvedForge, w stats.Window) 
 		}
 		break
 	}
+	if len(rsData.Rows) == 0 {
+		if cached, ok := changes.ReadReviewStatsCache(rf.Cache, rf.Repo, providerSecrets.Redact); ok {
+			rsData = cached
+		}
+	}
 	if rsData.Viewer != "" {
 		input.Viewer = rsData.Viewer
 	}
 	input.Stats = rsData.Rows
 	input.HitBound = rsData.Progress.HitBound
 
-	totalInWindow := countPullsInWindow(pulls, w.Since)
+	totalInWindow := countPullsInWindow(input.Pulls, w.Since)
 	readInWindow := countRowsInWindow(rsData.Rows, w.Since)
 
 	if rsErr != nil {
@@ -173,17 +189,18 @@ func loadOneForgeReviews(ctx context.Context, rf ResolvedForge, w stats.Window) 
 			}
 			return input
 		}
+		// If our own bounded wait (statsReadBudget) expired while backfilling,
+		// report partial progress rather than stale.
+		if readCtx.Err() != nil && ctx.Err() == nil {
+			input.Backfilling = true
+			input.ReadCount = readInWindow
+			input.TotalCount = max(totalInWindow, readInWindow)
+			return input
+		}
 		// Non-partial error: return cached rows as stale.
 		input.Status = stats.StatusStale
 		input.Reason = rsErr.Error()
 		return input
-	}
-
-	if pullErr != nil {
-		if partial := (*changes.PartialPulls)(nil); !errors.As(pullErr, &partial) && len(rsData.Rows) == 0 {
-			input.Status = stats.StatusStale
-			input.Reason = pullErr.Error()
-		}
 	}
 	return input
 }

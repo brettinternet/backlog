@@ -180,6 +180,16 @@ func TestForgeReviewStatsFakeGraphQLAndDemandOnly(t *testing.T) {
 	if _, hasCarol := byLogin["carol"]; hasCarol {
 		t.Error("carol with PENDING review should be ignored")
 	}
+	// Authors: bob (opened=1, merged=1, merge=86400s, me=true), dana (opened=1, merged=0).
+	if len(fg.Authors) != 2 {
+		t.Fatalf("authors = %+v, want 2", fg.Authors)
+	}
+	if fg.Authors[0].Login != "bob" || !fg.Authors[0].Me || fg.Authors[0].Opened != 1 || fg.Authors[0].Merged != 1 || *fg.Authors[0].Merge != 86400 {
+		t.Errorf("author[0] = %+v", fg.Authors[0])
+	}
+	if fg.Authors[1].Login != "dana" || fg.Authors[1].Opened != 1 || fg.Authors[1].Merged != 0 || fg.Authors[1].Merge != nil {
+		t.Errorf("author[1] = %+v", fg.Authors[1])
+	}
 }
 
 func TestForgeReviewStatsIncrementalResumeLowQuotaAndStale(t *testing.T) {
