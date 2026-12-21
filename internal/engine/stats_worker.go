@@ -52,22 +52,26 @@ type workerTimelineEntry struct {
 }
 
 type StatsWorker struct {
-	now          func() time.Time
-	ctx          context.Context
-	cancel       context.CancelFunc
-	cfg          project.Config
-	panels       StatsPanels
-	timelineOpts timelineOptions
-	requests     chan statsRequest
-	results      chan StatsResult
-	timelineDone chan struct{}
-	mu           sync.Mutex
-	serial       uint64
-	active       context.CancelFunc
-	refreshing   bool
-	memTimelines map[string]workerTimelineEntry
-	refreshWG    sync.WaitGroup
-	done         chan struct{}
+	now                func() time.Time
+	ctx                context.Context
+	cancel             context.CancelFunc
+	cfg                project.Config
+	panels             StatsPanels
+	timelineOpts       timelineOptions
+	activityOpts       activityOptions
+	requests           chan statsRequest
+	results            chan StatsResult
+	timelineDone       chan struct{}
+	activityDone       chan struct{}
+	mu                 sync.Mutex
+	serial             uint64
+	active             context.CancelFunc
+	refreshing         bool
+	activityRefreshing bool
+	memTimelines       map[string]workerTimelineEntry
+	memActivity        map[string]workerActivityEntry
+	refreshWG          sync.WaitGroup
+	done               chan struct{}
 }
 
 func NewStatsWorker(ctx context.Context, cfg project.Config) *StatsWorker {
@@ -92,7 +96,9 @@ func NewStatsWorkerWithPanels(ctx context.Context, cfg project.Config, now func(
 		requests:     make(chan statsRequest, 1),
 		results:      make(chan StatsResult, 1),
 		timelineDone: make(chan struct{}, 1),
+		activityDone: make(chan struct{}, 1),
 		memTimelines: map[string]workerTimelineEntry{},
+		memActivity:  map[string]workerActivityEntry{},
 		done:         make(chan struct{}),
 	}
 	go w.run()
@@ -197,6 +203,52 @@ func (w *StatsWorker) timelinesForProject(p project.Config) (map[string]stats.So
 	return tls, true
 }
 
+func (w *StatsWorker) startActivityRefresh(repos []activityRepo, wantSince time.Time) {
+	w.mu.Lock()
+	if w.activityRefreshing {
+		w.mu.Unlock()
+		return
+	}
+	w.activityRefreshing = true
+	w.refreshWG.Add(1)
+	w.mu.Unlock()
+
+	opts := w.activityOpts
+	go func() {
+		defer w.refreshWG.Done()
+		defer func() {
+			w.mu.Lock()
+			w.activityRefreshing = false
+			w.mu.Unlock()
+			select {
+			case w.activityDone <- struct{}{}:
+			default:
+			}
+		}()
+		for _, repo := range repos {
+			if w.ctx.Err() != nil {
+				return
+			}
+			in := loadRepoActivityInput(w.ctx, repo, wantSince, opts)
+			w.mu.Lock()
+			w.memActivity[repo.commonDir] = workerActivityEntry{
+				branch: repo.branch,
+				head:   repo.head,
+				since:  wantSince,
+				input:  in,
+			}
+			w.mu.Unlock()
+		}
+	}()
+}
+
+func (w *StatsWorker) activityForScope(scopeProject string, win stats.Window) (stats.ActivityPanel, []activityRepo) {
+	w.mu.Lock()
+	mem := maps.Clone(w.memActivity)
+	w.mu.Unlock()
+	return readCachedActivityPanel(w.cfg, scopeProject, win, mem)
+}
+
 func (w *StatsWorker) publish(res StatsResult) {
 	// Never block on UI sends (design.md §11 hazard 6).
 	select {
@@ -253,10 +305,11 @@ func (w *StatsWorker) run() {
 
 		var report stats.Report
 		var refreshProjects []project.Config
+		var refreshActivity []activityRepo
 		if w.cfg.Workspace != nil && req.query.Project == "" {
-			report, refreshProjects, err = w.computeWorkspace(req.ctx, req.snapshot, req.query.Changes, archivedItems, applied, appliedText, win, now)
+			report, refreshProjects, refreshActivity, err = w.computeWorkspace(req.ctx, req.snapshot, req.query.Changes, archivedItems, applied, appliedText, win, now)
 		} else {
-			report, refreshProjects, err = w.computeSingle(req.ctx, req.snapshot, req.query.Project, req.query.Changes, archivedItems, applied, win, now)
+			report, refreshProjects, refreshActivity, err = w.computeSingle(req.ctx, req.snapshot, req.query.Project, req.query.Changes, archivedItems, applied, win, now)
 		}
 		if req.ctx.Err() != nil {
 			return
@@ -275,6 +328,9 @@ func (w *StatsWorker) run() {
 		if len(refreshProjects) > 0 {
 			w.startTimelineRefresh(refreshProjects, now)
 		}
+		if len(refreshActivity) > 0 {
+			w.startActivityRefresh(refreshActivity, win.Since)
+		}
 	}
 
 	for {
@@ -288,11 +344,15 @@ func (w *StatsWorker) run() {
 			if lastReq.snapshot != nil && lastReq.ctx.Err() == nil {
 				handle(lastReq)
 			}
+		case <-w.activityDone:
+			if lastReq.snapshot != nil && lastReq.ctx.Err() == nil {
+				handle(lastReq)
+			}
 		}
 	}
 }
 
-func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, state *changes.State, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, []project.Config, error) {
+func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, state *changes.State, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, []project.Config, []activityRepo, error) {
 	cfg := w.cfg
 	var localByAlias map[string]string
 	if w.cfg.Workspace != nil && scopeProject != "" {
@@ -321,14 +381,14 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 	}
 	for ref, r := range snap.records {
 		if ctx.Err() != nil {
-			return stats.Report{}, nil, ctx.Err()
+			return stats.Report{}, nil, nil, ctx.Err()
 		}
 		base.Items = append(base.Items, *r.item)
 		base.States[ref] = query.State{Pending: r.edit.Pending, Archived: r.archived}
 	}
 	for _, item := range archived {
 		if ctx.Err() != nil {
-			return stats.Report{}, nil, ctx.Err()
+			return stats.Report{}, nil, nil, ctx.Err()
 		}
 		if _, exists := base.States[item.Ref]; exists {
 			continue
@@ -337,12 +397,20 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 		base.States[item.Ref] = query.State{Archived: true}
 	}
 	if errs := applied.Validate(base); len(errs) > 0 {
-		return stats.Report{}, nil, errs[0]
+		return stats.Report{}, nil, nil, errs[0]
 	}
 	panels := w.panels
 	if panels.Reviews == nil {
 		panels.Reviews = func(context.Context) (stats.ReviewsPanel, error) {
 			return cachedReviewsPanel(w.cfg, scopeProject, state, win, now), nil
+		}
+	}
+	var refreshActivity []activityRepo
+	if panels.Activity == nil {
+		actPanel, needsAct := w.activityForScope(scopeProject, win)
+		refreshActivity = needsAct
+		panels.Activity = func(context.Context) (stats.ActivityPanel, error) {
+			return actPanel, nil
 		}
 	}
 	if panels.Agents == nil {
@@ -360,10 +428,10 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 		}
 	}
 	report, err := ComputeStatsWithTimelines(ctx, base, applied, win, now, timelines, panels)
-	return report, refresh, err
+	return report, refresh, refreshActivity, err
 }
 
-func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, state *changes.State, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, []project.Config, error) {
+func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, state *changes.State, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, []project.Config, []activityRepo, error) {
 	wsSnap := workspaceSnapshot(w.cfg, snap, "")
 	byProject := make(map[string]*query.Snapshot, len(w.cfg.Workspace.Projects))
 	aliasByProject := make(map[string]map[string]string, len(w.cfg.Workspace.Projects))
@@ -399,7 +467,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 	}
 	for ref, r := range wsSnap.records {
 		if ctx.Err() != nil {
-			return stats.Report{}, nil, ctx.Err()
+			return stats.Report{}, nil, nil, ctx.Err()
 		}
 		item := *r.item
 		st := query.State{Pending: r.edit.Pending, Archived: r.archived}
@@ -412,7 +480,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 	}
 	for _, item := range archived {
 		if ctx.Err() != nil {
-			return stats.Report{}, nil, ctx.Err()
+			return stats.Report{}, nil, nil, ctx.Err()
 		}
 		if _, exists := combined.States[item.Ref]; exists {
 			continue
@@ -426,7 +494,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 		}
 	}
 	if errs := applied.Validate(combined); len(errs) > 0 {
-		return stats.Report{}, nil, errs[0]
+		return stats.Report{}, nil, nil, errs[0]
 	}
 
 	parts := make([]stats.FlowSamples, 0, len(w.cfg.Workspace.Projects))
@@ -451,7 +519,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 		}
 		samples, err := stats.ComputeFlowWithTimelines(ctx, *ps, applied, win, now, timelines)
 		if err != nil {
-			return stats.Report{}, nil, err
+			return stats.Report{}, nil, nil, err
 		}
 		parts = append(parts, samples)
 	}
@@ -468,6 +536,14 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 	if panels.Reviews == nil {
 		panels.Reviews = func(context.Context) (stats.ReviewsPanel, error) {
 			return cachedReviewsPanel(w.cfg, "", state, win, now), nil
+		}
+	}
+	var refreshActivity []activityRepo
+	if panels.Activity == nil {
+		actPanel, needsAct := w.activityForScope("", win)
+		refreshActivity = needsAct
+		panels.Activity = func(context.Context) (stats.ActivityPanel, error) {
+			return actPanel, nil
 		}
 	}
 	if panels.Flow != nil {
@@ -487,7 +563,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 		}
 	}
 	populateSecondaryPanels(ctx, &report, panels)
-	return report, refresh, nil
+	return report, refresh, refreshActivity, nil
 }
 
 // loadArchivedForStats loads archived items from local sources (native and

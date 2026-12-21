@@ -106,7 +106,9 @@ and write tools return `item`, each an item summary:
 
 `stats` returns `window`, `flow`, `reviews`, `activity`, `agents`, and, with
 `workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)),
-including the demand-gated per-forge `reviews` panel. `agents` aggregates this
+including the demand-gated per-forge `reviews` panel and the cached,
+incremental default-branch `activity` panel (mailmap-resolved authors sorted by
+commits, binary files adding to neither line count). `agents` aggregates this
 host's event log without starting Worklease (`partial` without coordination,
 `unavailable` without an event log). `since` defaults to `4w`;
 malformed or non-positive durations return `usage`.

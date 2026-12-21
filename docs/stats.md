@@ -1,6 +1,6 @@
 # Stats
 
-**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats`, MCP `stats`, and the TUI `stats` layout ship with the Flow panel and Git-derived status timelines for native and Backlog.md sources (`BL-228`, `BL-229`, `BL-231`), the Reviews panel (`BL-230`), and the Agents panel (`BL-234`); remote Flow times (`BL-232`) and the Activity panel (`BL-233`) are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
+**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats`, MCP `stats`, and the TUI `stats` layout ship with the Flow panel and Git-derived status timelines for native and Backlog.md sources (`BL-228`, `BL-229`, `BL-231`), the Reviews panel (`BL-230`), the Activity panel (`BL-233`), and the Agents panel (`BL-234`); remote Flow times (`BL-232`) are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last task lands.
 
 Stats answer two questions about a backlog: what to expect from it, and where work waits. They are read-only and computed from sources each time. They are not engineering reporting: there is no score, no stored history, and no export beyond `--json`.
 

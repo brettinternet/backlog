@@ -116,7 +116,7 @@ func TestStatsMatchesCLI(t *testing.T) {
 	mcpOne := callMCP(map[string]any{"query": "assignee:me is:open", "since": "7d"})
 	if cliOne.Window.Bucket != mcpOne.Window.Bucket || len(cliOne.Window.Buckets) != len(mcpOne.Window.Buckets) ||
 		cliOne.Flow.Query != mcpOne.Flow.Query || cliOne.Flow.Open.Count != mcpOne.Flow.Open.Count ||
-		cliOne.Reviews.Status != mcpOne.Reviews.Status {
+		cliOne.Reviews.Status != mcpOne.Reviews.Status || cliOne.Activity.Status != mcpOne.Activity.Status {
 		t.Fatalf("single project mismatch:\nCLI: %+v\nMCP: %+v", cliOne, mcpOne)
 	}
 

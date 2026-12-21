@@ -771,8 +771,68 @@ func writeStats(out io.Writer, r stats.Report) error {
 		}
 	}
 
-	// Activity, Agents
-	panelHeader("Activity", statusNote(r.Activity.Status, r.Activity.Reason))
+	// Activity
+	if r.Activity.Status == stats.StatusUnavailable || len(r.Activity.Repos) == 0 {
+		panelHeader("Activity", statusNote(r.Activity.Status, r.Activity.Reason))
+	} else {
+		multi := len(r.Activity.Repos) > 1
+		for _, repo := range r.Activity.Repos {
+			title := "Activity"
+			if multi && repo.Name != "" && repo.Branch != "" {
+				title += " · " + repo.Name + " · " + repo.Branch
+			} else if repo.Branch != "" {
+				title += " · " + repo.Branch
+			} else if repo.Name != "" {
+				title += " · " + repo.Name
+			}
+			var right string
+			if r.Activity.Status != stats.StatusOK && r.Activity.Status != "" {
+				right = statusNote(r.Activity.Status, r.Activity.Reason)
+			} else {
+				total := 0
+				for _, n := range repo.Commits {
+					total += n
+				}
+				right = fmt.Sprintf("%d commits", total)
+			}
+			panelHeader(title, right)
+			if len(r.Window.Buckets) > 0 && len(r.Window.Buckets) == len(repo.Commits) {
+				col := "DAY"
+				if r.Window.Bucket == stats.BucketWeek {
+					col = "WEEK TO"
+				}
+				fmt.Fprintf(&b, "  %-10s  %7s  %7s  %7s\n", col, "COMMITS", "ADDED", "REMOVED")
+				for i, label := range r.Window.Buckets {
+					add, rem := 0, 0
+					if i < len(repo.Added) {
+						add = repo.Added[i]
+					}
+					if i < len(repo.Removed) {
+						rem = repo.Removed[i]
+					}
+					fmt.Fprintf(&b, "  %-10s  %7d  %7d  %7d\n", label, repo.Commits[i], add, rem)
+				}
+			}
+			if len(repo.Authors) > 0 {
+				nameW := len("AUTHOR")
+				labels := make([]string, len(repo.Authors))
+				for i, a := range repo.Authors {
+					lbl := textutil.Line(a.Name)
+					if a.Me {
+						lbl += "  me"
+					}
+					labels[i] = lbl
+					nameW = max(nameW, ansi.StringWidth(lbl))
+				}
+				fmt.Fprintf(&b, "  %-*s  %7s  %7s  %7s\n", nameW, "AUTHOR", "COMMITS", "ADDED", "REMOVED")
+				for i, a := range repo.Authors {
+					fmt.Fprintf(&b, "  %-*s  %7d  %7d  %7d\n", nameW, labels[i], a.Commits, a.Added, a.Removed)
+				}
+			}
+		}
+	}
+
+	// Agents
 
 	agentsTitle := "Agents"
 	if r.Agents.Host != "" {
