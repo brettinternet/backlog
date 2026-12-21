@@ -72,6 +72,27 @@ func ReadPullSync(path, repo string) PullSync {
 	return PullSync{Kept: len(cached.Pulls), Refreshed: cached.Fetched.UTC(), Reading: cached.Resume != ""}
 }
 
+// ReadPullsCache reads repo's cached pull requests from disk without issuing
+// any network request.
+func ReadPullsCache(path, repo string, redact func(string) string) ([]PullRequest, PullSync, bool) {
+	if path == "" {
+		return nil, PullSync{}, false
+	}
+	var cached pullCache
+	if data, err := os.ReadFile(path); err != nil || json.Unmarshal(data, &cached) != nil || cached.Repo != repo {
+		return nil, PullSync{}, false
+	}
+	sync := PullSync{Kept: len(cached.Pulls), Refreshed: cached.Fetched.UTC(), Reading: cached.Resume != ""}
+	if redact == nil {
+		return cached.Pulls, sync, true
+	}
+	pulls, err := redactPulls(cached, redact)
+	if err != nil {
+		return nil, PullSync{}, false
+	}
+	return pulls, sync, true
+}
+
 // RefreshPulls merges a forge's newest reads into its cache at path and
 // returns the merged list, redacted before anything is kept or shown, as
 // provider activity is. open reads every open pull request, whose checks

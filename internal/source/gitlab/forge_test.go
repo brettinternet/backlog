@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/source/remote"
+	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/testkit"
 )
 
@@ -195,6 +198,38 @@ func TestForge(t *testing.T) {
 	}
 	if len(r.Threads) != 1 || r.Threads[0].Path != "new.go" || r.Threads[0].Line != 3 || r.Threads[0].Resolved || len(r.Threads[0].Comments) != 2 {
 		t.Fatalf("threads: %+v", r.Threads)
+	}
+
+	// GitLab declines review stats and reports list-derived numbers + partial for reviewers (D48).
+	if _, err := forge.ReviewStats(context.Background(), time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)); !errors.Is(err, changes.ErrReviewStatsUnsupported) {
+		t.Fatalf("ReviewStats err = %v, want ErrReviewStatsUnsupported", err)
+	}
+	open["author"] = map[string]any{"username": "alice", "bot": false}
+	prs = read()
+	if prs[7].Author != "alice" || prs[7].Bot {
+		t.Fatalf("author = %q bot = %v, want alice false", prs[7].Author, prs[7].Bot)
+	}
+	now := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
+	win, err := stats.NewWindow(now, 28*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := make([]changes.PullRequest, 0, len(prs))
+	for _, pr := range prs {
+		list = append(list, pr)
+	}
+	panel := stats.ComputeReviews([]stats.ForgeInput{{
+		Name:           forge.Name(),
+		Viewer:         "alice",
+		Pulls:          list,
+		StatsSupported: false,
+		Reason:         "reviewers not supported for GitLab",
+	}}, win, now)
+	if panel.Status != stats.StatusPartial || panel.Reason != "reviewers not supported for GitLab" || len(panel.Forges) != 1 {
+		t.Fatalf("gitlab stats panel = %+v", panel)
+	}
+	if panel.Forges[0].Reviewers != nil || panel.Forges[0].FirstReview != nil || len(panel.Forges[0].Authors) == 0 {
+		t.Fatalf("gitlab forge stats = %+v", panel.Forges[0])
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -112,13 +113,18 @@ type State struct {
 // pull requests last given to SetLinked; one that names a pull request the
 // last load didn't read loads forges again.
 type Tracker struct {
-	projects map[string]Options
-	latest   atomic.Pointer[State]
-	updates  chan struct{}
-	refresh  chan struct{}
-	forged   chan struct{}
-	linked   atomic.Pointer[[]PullID]
-	relink   chan struct{}
+	projects       map[string]Options
+	latest         atomic.Pointer[State]
+	updates        chan struct{}
+	refresh        chan struct{}
+	forged         chan struct{}
+	linked         atomic.Pointer[[]PullID]
+	relink         chan struct{}
+	statsSince     atomic.Pointer[time.Time]
+	statsWake      chan struct{}
+	statsPublished chan struct{}
+	statsMu        sync.Mutex
+	reviewStats    map[string]map[string]ForgeReviewStats
 }
 
 const (
@@ -137,8 +143,18 @@ func Track(ctx context.Context, projects map[string]Options) *Tracker {
 	if !active {
 		return nil
 	}
-	t := &Tracker{projects: projects, updates: make(chan struct{}, 1), refresh: make(chan struct{}, 1), forged: make(chan struct{}, 1), relink: make(chan struct{}, 1)}
+	t := &Tracker{
+		projects:       projects,
+		updates:        make(chan struct{}, 1),
+		refresh:        make(chan struct{}, 1),
+		forged:         make(chan struct{}, 1),
+		relink:         make(chan struct{}, 1),
+		statsWake:      make(chan struct{}, 1),
+		statsPublished: make(chan struct{}, 1),
+		reviewStats:    map[string]map[string]ForgeReviewStats{},
+	}
 	go t.run(ctx)
+	go t.runReviewStats(ctx)
 	return t
 }
 
@@ -238,11 +254,39 @@ func (t *Tracker) SetLinked(pulls []PullID) {
 	}
 }
 
+// SetStatsWindow enables or disables demand-gated review-stats refreshes
+// (design.md D48). A zero time disables review-stats refreshes; a non-zero
+// time triggers background refreshes down to since without blocking the caller.
+func (t *Tracker) SetStatsWindow(since time.Time) {
+	if t == nil {
+		return
+	}
+	prev := t.statsSince.Load()
+	if prev != nil && prev.Equal(since) {
+		return
+	}
+	if prev == nil && since.IsZero() {
+		return
+	}
+	s := since
+	t.statsSince.Store(&s)
+	select {
+	case t.statsWake <- struct{}{}:
+	default:
+	}
+}
+
 // Refresh reloads local data and every forge now.
 func (t *Tracker) Refresh() {
 	select {
 	case t.refresh <- struct{}{}:
 	default:
+	}
+	if s := t.statsSince.Load(); s != nil && !s.IsZero() {
+		select {
+		case t.statsWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -286,11 +330,20 @@ func (t *Tracker) run(ctx context.Context) {
 	}
 	publish := func() {
 		next := &State{Projects: make(map[string]Data, len(t.projects))}
+		t.statsMu.Lock()
 		for key, d := range local {
 			d.PullRequests = prs[key]
 			d.Statuses = append(append([]Status(nil), d.Statuses...), forges[key]...)
+			if rs := t.reviewStats[key]; len(rs) > 0 {
+				cp := make(map[string]ForgeReviewStats, len(rs))
+				for k, v := range rs {
+					cp[k] = v
+				}
+				d.ReviewStats = cp
+			}
 			next.Projects[key] = d
 		}
+		t.statsMu.Unlock()
 		if old := t.latest.Load(); old != nil && reflect.DeepEqual(old.Projects, next.Projects) {
 			return
 		}
@@ -327,6 +380,7 @@ func (t *Tracker) run(ctx context.Context) {
 		case <-t.refresh:
 			loadLocal()
 			loadForges()
+		case <-t.statsPublished:
 		}
 		if ctx.Err() != nil {
 			return
@@ -337,6 +391,84 @@ func (t *Tracker) run(ctx context.Context) {
 			case t.forged <- struct{}{}:
 			default:
 			}
+		}
+	}
+}
+
+func (t *Tracker) runReviewStats(ctx context.Context) {
+	var again <-chan time.Time
+	var periodic <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.statsWake:
+		case <-again:
+		case <-periodic:
+		}
+		s := t.statsSince.Load()
+		if s == nil || s.IsZero() {
+			again = nil
+			periodic = nil
+			continue
+		}
+		since := *s
+		partial := false
+		for key, o := range t.projects {
+			if ctx.Err() != nil {
+				return
+			}
+			for _, f := range o.Forges {
+				cur := t.statsSince.Load()
+				if cur == nil || cur.IsZero() {
+					break
+				}
+				data, err := f.ReviewStats(ctx, since)
+				if ctx.Err() != nil {
+					return
+				}
+				entry := ForgeReviewStats{Data: data, Status: OK}
+				switch {
+				case errors.Is(err, ErrReviewStatsUnsupported):
+					entry.Unsupported = true
+					entry.Status = Partial
+					entry.Reason = "reviewers not supported"
+				case err != nil:
+					if p := (*PartialReviewStats)(nil); errors.As(err, &p) {
+						entry.Status = Partial
+						entry.Reason = p.Error()
+						entry.Backfilling = true
+						if !p.LowQuota {
+							partial = true
+						}
+					} else {
+						entry.Status = StateStale
+						entry.Reason = err.Error()
+					}
+				}
+				t.statsMu.Lock()
+				if t.reviewStats[key] == nil {
+					t.reviewStats[key] = map[string]ForgeReviewStats{}
+				}
+				t.reviewStats[key][f.Name()] = entry
+				t.statsMu.Unlock()
+				select {
+				case t.statsPublished <- struct{}{}:
+				default:
+				}
+			}
+		}
+		if cur := t.statsSince.Load(); cur == nil || cur.IsZero() {
+			again = nil
+			periodic = nil
+			continue
+		}
+		if partial {
+			again = time.After(partialInterval)
+			periodic = nil
+		} else {
+			again = nil
+			periodic = time.After(forgeInterval)
 		}
 	}
 }

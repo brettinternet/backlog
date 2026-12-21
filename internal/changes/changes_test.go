@@ -272,6 +272,9 @@ func (reviewForge) Pull(context.Context, int) (Detail, error) { return Detail{},
 func (f reviewForge) Review(context.Context, int, string, bool) (Review, bool, error) {
 	return f.review, true, nil
 }
+func (reviewForge) ReviewStats(context.Context, time.Time) (ReviewStatsData, error) {
+	return ReviewStatsData{}, ErrReviewStatsUnsupported
+}
 
 // Catches a check run reading passing on an open pull request whose checks
 // ran on another commit than the local branch head (D43).

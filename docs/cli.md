@@ -103,6 +103,15 @@ spaces.
   (`ok`, `partial`, `stale`, or `unavailable`) and `reason` when not `ok`. A
   failing or cancelled panel never fails the command. An `unavailable` panel
   carries only `status` and `reason`.
+- `reviews` reports per-forge pull request counts (opened, merged, closed
+  unmerged per bucket), first-review and merge time distributions measured from
+  the later of opened and last marked ready, unreviewed open non-draft pull
+  requests, per-reviewer activity and waiting requests (sorted by reviewed), and
+  per-author counts and median merge time (sorted by opened). On GitHub it runs
+  a demand-gated, incremental, single-flight read with a bounded wait, returning
+  `partial` during backfill and `stale` with cached rows after a failed refresh.
+  On GitLab it reports list-derived numbers and `partial` for reviewers with a
+  reason.
 - `agents` reads this host's event log once per request (`hooks.Log.VisitSince`,
   starting no Worklease process) for matched items that transitioned into a
   `done` category in the window: `host`, `closed`, `unknown`, `sessions`

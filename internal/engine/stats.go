@@ -146,6 +146,12 @@ func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, sin
 	applied.Group = ""
 	appliedText := applied.String()
 
+	if panels.Reviews == nil {
+		panels.Reviews = func(rctx context.Context) (stats.ReviewsPanel, error) {
+			return loadReviewsPanel(rctx, cfg, w, now), nil
+		}
+	}
+
 	if cfg.Workspace != nil {
 		return loadWorkspaceStats(ctx, cfg, applied, appliedText, w, now, panels)
 	}

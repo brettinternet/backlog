@@ -492,6 +492,33 @@ needs `repo` (or `public_repo`). Device login needs `--write` and `bl-cli`'s
 Pull requests read/write permission, an owner step (BL-155): the owner grants
 it on the app and each installation approves it. Until then `c`, `r`, and `x` are disabled, naming the missing permission.
 
+### Review stats
+
+The [Stats](stats.md#reviews) Reviews panel adds one demand-gated paged GraphQL
+read over `pullRequests` ordered by `UPDATED_AT` descending down to the window
+start (`reviews(first:100)` with comment counts, `comments(first:100)`,
+`reviewRequests(first:20)`, and the last `READY_FOR_REVIEW_EVENT` timeline
+item). Review threads are never paged. It needs no token permission beyond the
+pull request list (`repo` or `public_repo`, or the app's Pull requests read
+permission).
+
+The read runs only while a TUI stats layout is open or `bl stats` / MCP `stats`
+runs; an ordinary changes refresh, `bl ls`, and list layouts never trigger it.
+Rows are cached redacted beside `.pulls.json` in `.review-stats.json`, read
+incrementally by update time, single-flight across processes, with page-halving
+on server/GraphQL errors, resume after interrupted backfills, and the same
+low-quota stop (under 10% remaining) as the pull request list. A pull request
+with more than 100 reviews or comments is counted to that bound and marks the
+panel `partial`.
+
+Measured against `cli/cli` (`BL_PROVIDER_TESTS=1`, 12-week window, 372 pull
+requests):
+
+| Phase | Requests | Rate-limit points | Elapsed |
+| --- | --- | --- | --- |
+| First backfill (372 PRs) | 9 | 24 | ~27.4 s |
+| Incremental refresh | 1 | 2 | ~2.2 s |
+
 ## Pull requests as items
 
 A `github-pulls` source makes each open pull request that nothing else in the
