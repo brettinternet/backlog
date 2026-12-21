@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/brettinternet/backlog/internal/changes"
+	"github.com/brettinternet/backlog/internal/git"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
@@ -45,6 +46,11 @@ type statsRequest struct {
 // StatsWorker runs stats aggregation on one bounded latest-wins worker, off the
 // Bubble Tea update loop (design.md D14, D48). Newer requests cancel older ones
 // and background sends never block waiting on the UI (design.md §11 hazard 6).
+type workerTimelineEntry struct {
+	head      string
+	timelines map[string]stats.SourceTimeline
+}
+
 type StatsWorker struct {
 	now          func() time.Time
 	ctx          context.Context
@@ -59,6 +65,7 @@ type StatsWorker struct {
 	serial       uint64
 	active       context.CancelFunc
 	refreshing   bool
+	memTimelines map[string]workerTimelineEntry
 	refreshWG    sync.WaitGroup
 	done         chan struct{}
 }
@@ -85,6 +92,7 @@ func NewStatsWorkerWithPanels(ctx context.Context, cfg project.Config, now func(
 		requests:     make(chan statsRequest, 1),
 		results:      make(chan StatsResult, 1),
 		timelineDone: make(chan struct{}, 1),
+		memTimelines: map[string]workerTimelineEntry{},
 		done:         make(chan struct{}),
 	}
 	go w.run()
@@ -159,9 +167,34 @@ func (w *StatsWorker) startTimelineRefresh(projects []project.Config, now time.T
 			if w.ctx.Err() != nil {
 				return
 			}
-			_ = loadProjectTimelines(w.ctx, p, opts)
+			head := ""
+			if p.Discovery.GitDir != "" {
+				head = git.Head(p.Discovery)
+			}
+			tls := loadProjectTimelines(w.ctx, p, opts)
+			w.mu.Lock()
+			w.memTimelines[p.Project.ID] = workerTimelineEntry{head: head, timelines: tls}
+			w.mu.Unlock()
 		}
 	}()
+}
+
+func (w *StatsWorker) timelinesForProject(p project.Config) (map[string]stats.SourceTimeline, bool) {
+	tls, needs := readCachedProjectTimelines(p)
+	if !needs {
+		return tls, false
+	}
+	head := ""
+	if p.Discovery.GitDir != "" {
+		head = git.Head(p.Discovery)
+	}
+	w.mu.Lock()
+	entry, ok := w.memTimelines[p.Project.ID]
+	w.mu.Unlock()
+	if ok && entry.head == head {
+		return entry.timelines, false
+	}
+	return tls, true
 }
 
 func (w *StatsWorker) publish(res StatsResult) {
@@ -321,7 +354,7 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 	var refresh []project.Config
 	if panels.Flow == nil {
 		var needs bool
-		timelines, needs = readCachedProjectTimelines(cfg)
+		timelines, needs = w.timelinesForProject(cfg)
 		if needs {
 			refresh = []project.Config{cfg}
 		}
@@ -404,7 +437,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 		ps := byProject[p.Project.ID]
 		var timelines map[string]stats.SourceTimeline
 		if w.panels.Flow == nil {
-			rawTL, needs := readCachedProjectTimelines(p)
+			rawTL, needs := w.timelinesForProject(p)
 			if needs {
 				refresh = append(refresh, p)
 			}

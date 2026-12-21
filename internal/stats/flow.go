@@ -221,7 +221,11 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 		if len(committed) > 0 {
 			lastCommitted = committed[len(committed)-1].Status
 		}
-		if item.Status != "" && item.Status != lastCommitted && !item.Updated.IsZero() {
+		// Only apply the working-tree overlay when we observed a prior
+		// committed status or when the timeline is complete; under a partial
+		// read, an item with no observed transitions may have closed before
+		// the read bound and must count as unknown rather than closed at updated.
+		if item.Status != "" && item.Status != lastCommitted && !item.Updated.IsZero() && (len(committed) > 0 || !srcTL.Partial) {
 			extra = StatusTransition{Time: item.Updated, Status: item.Status}
 			hasExtra = true
 		}

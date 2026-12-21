@@ -117,29 +117,33 @@ func TestTimelineNativeTimingBodyArchiveAndWorkingTree(t *testing.T) {
 	r.write("items/BL-1.md", nativeItem("BL-1", "Main", "todo", t1, t1, ""))
 	r.write("items/BL-2.md", nativeItem("BL-2", "Archived", "todo", t1, t1, ""))
 	r.write("items/BL-3.md", nativeItem("BL-3", "Hand edited", "todo", t1, t1, ""))
+	r.write("items/BL-4.md", nativeItem("BL-4", "Title then hand edit", "todo", t1, t1, ""))
 	r.commitAll(c1, "c1: initial")
 
 	// Commit 2:
 	// - BL-1 advances updated -> timed by t2 (not c2).
-	// - BL-1 body adds a line starting with "status: done" in commit 3 -> must NOT emit a transition.
 	// - BL-2 moves to active with advanced updated t2.
 	// - BL-3 is hand-edited to active with UNCHANGED updated t1 -> must be timed by c2!
+	// - BL-4 only edits its title and advances updated to t2 (skipped by -G^status:).
 	t2 := now.Add(-6 * day)
 	c2 := now.Add(-6*day + 3*time.Hour)
 	r.write("items/BL-1.md", nativeItem("BL-1", "Main", "active", t1, t2, ""))
 	r.write("items/BL-2.md", nativeItem("BL-2", "Archived", "active", t1, t2, ""))
 	r.write("items/BL-3.md", nativeItem("BL-3", "Hand edited", "active", t1, t1, ""))
+	r.write("items/BL-4.md", nativeItem("BL-4", "Renamed title", "todo", t1, t2, ""))
 	r.commitAll(c2, "c2: activate")
 
 	// Commit 3:
 	// - BL-1 adds a body line starting with "status: done" while frontmatter remains "active".
 	// - BL-2 is archived to items/archive/BL-2.md with status: done and updated t3.
+	// - BL-4 is hand-edited to active leaving updated at t2 (unchanged from skipped commit c2) -> must be timed by c3!
 	t3 := now.Add(-3 * day)
 	c3 := now.Add(-3*day + time.Hour)
 	r.write("items/BL-1.md", nativeItem("BL-1", "Main", "active", t1, t3, "Notes:\nstatus: done\n"))
 	r.remove("items/BL-2.md")
 	r.write("items/archive/BL-2.md", nativeItem("BL-2", "Archived", "done", t1, t3, ""))
-	r.commitAll(c3, "c3: body status line and archive")
+	r.write("items/BL-4.md", nativeItem("BL-4", "Renamed title", "active", t1, t2, ""))
+	r.commitAll(c3, "c3: body status line, archive, and hand edit after skipped commit")
 
 	cfg := resolveRepoConfig(t, r.root)
 	timelines := loadProjectTimelines(context.Background(), cfg, timelineOptions{now: now})
@@ -174,6 +178,16 @@ func TestTimelineNativeTimingBodyArchiveAndWorkingTree(t *testing.T) {
 	}
 	if !slices.Equal(tl.Transitions["BL-3"], wantBL3) {
 		t.Errorf("BL-3 transitions = %+v, want %+v", tl.Transitions["BL-3"], wantBL3)
+	}
+
+	// BL-4 (title commit bumped updated to t2, then hand-edited status with unchanged updated t2):
+	// must be timed by c3 (commit author time), not t2.
+	wantBL4 := []stats.StatusTransition{
+		{Time: t1, Status: "todo"},
+		{Time: c3, Status: "active"},
+	}
+	if !slices.Equal(tl.Transitions["BL-4"], wantBL4) {
+		t.Errorf("BL-4 transitions = %+v, want %+v", tl.Transitions["BL-4"], wantBL4)
 	}
 
 	// Uncommitted working-tree status change on BL-1: active -> done timed by t4 (item.Updated).
@@ -396,9 +410,13 @@ func TestTimelineBoundsReportPartial(t *testing.T) {
 			"statuses: [{key: todo, name: To Do, category: todo}, {key: done, name: Done, category: done}]\n")
 		old := now.Add(-400 * day)
 		r.write("items/BL-1.md", nativeItem("BL-1", "Old", "todo", old, old, ""))
+		r.write("items/BL-2.md", nativeItem("BL-2", "Closed long ago", "done", old, old, ""))
 		r.commitAll(old, "old commit")
 		recent := now.Add(-2 * day)
 		r.write("items/BL-1.md", nativeItem("BL-1", "Old", "done", old, recent, ""))
+		// BL-2 closed > 1 year ago and only had a title edit 2 days ago: must NOT
+		// be counted as closed in the 4w window, and must count as unknown.
+		r.write("items/BL-2.md", nativeItem("BL-2", "Closed long ago (edited)", "done", old, recent, ""))
 		r.commitAll(recent, "recent commit")
 
 		cfg := resolveRepoConfig(t, r.root)
@@ -408,6 +426,19 @@ func TestTimelineBoundsReportPartial(t *testing.T) {
 		}
 		if len(tl.Transitions["BL-1"]) != 1 || tl.Transitions["BL-1"][0].Status != "done" {
 			t.Errorf("kept transitions = %+v, want only recent done", tl.Transitions["BL-1"])
+		}
+		report, _, err := LoadStats(context.Background(), cfg, "", "4w", now)
+		if err != nil {
+			t.Fatalf("LoadStats: %v", err)
+		}
+		if report.Flow.Status != stats.StatusPartial {
+			t.Errorf("flow status = %q, want partial", report.Flow.Status)
+		}
+		if !slices.Equal(report.Flow.Closed, []int{0, 0, 0, 1}) {
+			t.Errorf("closed = %v, want [0 0 0 1] (BL-2 closed before 1y bound excluded)", report.Flow.Closed)
+		}
+		if report.Flow.Lead == nil || report.Flow.Lead.N != 1 || report.Flow.Lead.Unknown != 1 {
+			t.Errorf("lead = %+v, want n=1 unknown=1 (BL-2)", report.Flow.Lead)
 		}
 	})
 
@@ -538,5 +569,81 @@ func TestStatsWorkerTimelinePartialThenComplete(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for completed timeline stats result")
+	}
+}
+
+// Catches StatsWorker spinning in a tight loop when a timeline read times out
+// or fails, instead of publishing the partial reason once for that HEAD.
+func TestStatsWorkerTimelineTimeoutNoSpin(t *testing.T) {
+	r := newTestGitRepo(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+
+	r.write("backlog.yaml", "version: 1\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\n"+
+		"statuses: [{key: todo, name: To Do, category: todo}, {key: done, name: Done, category: done}]\n")
+	t1 := now.Add(-2 * day)
+	r.write("items/BL-1.md", nativeItem("BL-1", "Item", "done", t1, t1, ""))
+	r.commitAll(t1, "c1")
+
+	cfg := resolveRepoConfig(t, r.root)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	snap := &Snapshot{
+		Generation: 1,
+		records: map[model.Ref]*record{
+			{Source: "tasks", ID: "BL-1"}: {item: &model.Item{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-1"},
+				Title:    "Item",
+				Status:   "done",
+				Category: model.Done,
+				Created:  t1,
+				Updated:  t1,
+			}},
+		},
+	}
+
+	var mu sync.Mutex
+	calls := 0
+	worker := NewStatsWorkerWithClock(ctx, cfg, func() time.Time { return now })
+	defer worker.Close()
+	worker.timelineOpts = timelineOptions{
+		now:      now,
+		deadline: time.Nanosecond,
+		stream: func(gctx context.Context, dir string, consume func(io.Reader) error, args ...string) error {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return context.DeadlineExceeded
+		},
+	}
+
+	reqID := worker.Request(snap, StatsQuery{Since: "4w"})
+
+	// First result: immediate partial ("reading git timeline").
+	select {
+	case first := <-worker.Results():
+		if first.Request != reqID || first.Report.Flow.Status != stats.StatusPartial || first.Report.Flow.Reason != StatsTimelineLoadingReason {
+			t.Fatalf("first = %+v", first.Report.Flow)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first partial result")
+	}
+
+	// Second result: partial with "read timed out", NOT spinning.
+	select {
+	case second := <-worker.Results():
+		if second.Request != reqID || second.Report.Flow.Status != stats.StatusPartial || !strings.Contains(second.Report.Flow.Reason, "timed out") {
+			t.Fatalf("second = status:%q reason:%q, want partial timed out", second.Report.Flow.Status, second.Report.Flow.Reason)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for timed-out partial result")
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("git timeline read ran %d times on timeout, want 1 (no spin loop)", gotCalls)
 	}
 }

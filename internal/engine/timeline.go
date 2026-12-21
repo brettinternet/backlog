@@ -65,6 +65,7 @@ func (o timelineOptions) withDefaults() timelineOptions {
 
 type timelineChange struct {
 	relPath string
+	oldOID  string
 	oid     string
 }
 
@@ -350,7 +351,13 @@ func readGitTimeline(
 			st := items[id]
 			if status != st.LastStatus {
 				at := c.authorTime
-				if !pb.updated.IsZero() && (st.LastUpdated.IsZero() || pb.updated.After(st.LastUpdated)) {
+				advanced := !pb.updated.IsZero() && (st.LastUpdated.IsZero() || pb.updated.After(st.LastUpdated))
+				if ch.oldOID != "" {
+					if oldPB, hasOld := parsed[ch.oldOID]; hasOld {
+						advanced = !pb.updated.IsZero() && (oldPB.updated.IsZero() || pb.updated.After(oldPB.updated))
+					}
+				}
+				if advanced {
 					at = pb.updated
 				}
 				st.Transitions = append(st.Transitions, cache.TimelineTransition{
@@ -448,7 +455,7 @@ func runTimelineLog(
 						if len(commits) == 0 {
 							continue
 						}
-						oid, statusCode, ok := parseRawHeader(tok)
+						oldOID, oid, statusCode, ok := parseRawHeader(tok)
 						if !ok || statusCode == "D" || isZeroOID(oid) {
 							continue
 						}
@@ -463,8 +470,17 @@ func runTimelineLog(
 						if !isTimelineItemPath(sourceType, rel) {
 							continue
 						}
+						if isZeroOID(oldOID) {
+							oldOID = ""
+						}
 						cur := &commits[len(commits)-1]
-						cur.changes = append(cur.changes, timelineChange{relPath: rel, oid: oid})
+						cur.changes = append(cur.changes, timelineChange{relPath: rel, oldOID: oldOID, oid: oid})
+						if oldOID != "" {
+							if _, exists := seenOID[oldOID]; !exists {
+								seenOID[oldOID] = struct{}{}
+								uniqueOIDs = append(uniqueOIDs, oldOID)
+							}
+						}
 						if _, exists := seenOID[oid]; !exists {
 							seenOID[oid] = struct{}{}
 							uniqueOIDs = append(uniqueOIDs, oid)
@@ -493,13 +509,13 @@ func runTimelineLog(
 	return commits, uniqueOIDs, partial, reason, false, nil
 }
 
-func parseRawHeader(tok string) (newOID, statusCode string, ok bool) {
+func parseRawHeader(tok string) (oldOID, newOID, statusCode string, ok bool) {
 	// Format: :<oldmode> <newmode> <oldoid> <newoid> <status>
 	fields := strings.Fields(tok[1:])
 	if len(fields) < 5 {
-		return "", "", false
+		return "", "", "", false
 	}
-	return fields[3], fields[4], true
+	return fields[2], fields[3], fields[4], true
 }
 
 func isZeroOID(oid string) bool {
