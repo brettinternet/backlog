@@ -14,7 +14,7 @@ exact name instead of the last one used. Every key is remappable, and the
    `:` lists every action with its binding.
 3. **Vim muscle memory.** Counts, `gg`/`G`, `ctrl-d`/`ctrl-u`, `.` repeat, `u`
    undo, `/` filter, `z` folds. Emacs motion and cancel keys work too.
-4. **One program.** Views are tabs; layouts are list, board, and tree; detail is
+4. **One program.** Views are tabs; layouts are list, board, tree, and stats; detail is
    a pane.
 5. **Show only what works.** Actions appear only when the source supports them
    (D10); the palette says why one is disabled.
@@ -137,7 +137,8 @@ views:
     query: 'assignee:me label:bug is:open'
     sort: priority
     group: milestone
-    layout: list        # list | board | tree
+    layout: list        # list | board | tree | stats
+    since: 4w           # stats window (7d, 4w, 12w, or any positive duration)
     columns: [id, priority, status, title, updated]
   - {name: Sprint, query: "sprint:current", layout: board}
 ```
@@ -162,6 +163,7 @@ under a file lock. The tab appears at once and persists.
 | List | Group headers with counts. `za` folds, `[` `]` jump groups. | All item keys |
 | Board | A column per status (or group value). `h`/`l` change column, `j`/`k` move within it. | `<`/`>` move to the previous or next status the source accepts |
 | Tree | Parent/child hierarchy. `h` collapses or goes to the parent; `l` expands or goes to the first child. | All item keys |
+| Stats | One scrolling pane of Flow, Reviews, Activity, and Agents panels (`j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, `G`). `=` cycles the window (`7d`, `4w`, `12w`). | Item keys are disabled |
 
 **Board:** configured statuses in workflow order, including empty ones, then
 undeclared statuses. Keys a status `includes` share its column, and cards keep
@@ -189,6 +191,16 @@ expand all. `▣ a/b` counts all descendants, including filtered-out ones. Missi
 parents become roots; cycles are cut so each item appears once (`bl check`
 finds them). Indentation is capped for very deep trees.
 
+**Stats:** toggles with `I` on any tab (or `layout: stats` with optional `since`
+in `views`; `ctrl-s` saves both). `=` cycles the window (`7d`, `4w`, `12w`),
+shown on the right of the status bar (`stats · 4w`). Editing the filter
+re-aggregates on a background worker with latest-wins cancellation and
+per-snapshot caching, loading archived items only while stats is showing without
+changing what list, board, or tree see. Panels render side by side at 100
+columns or wider and stack narrower; `unavailable` panels render as their header
+line alone, and `partial`/`stale` panels show their status and reason without
+affecting other panels. See [Stats](stats.md).
+
 ## Navigation
 
 `j`/`k` and arrows move by display row, including group headers. Counts work
@@ -207,7 +219,7 @@ previous item from either pane, counting from where a moved item was. From a
 change view they open the next item's furthest open pull request on the same
 tab; an item without one shows its item tabs. At split
 widths, `h` returns to the list without closing detail; a second `h` closes it.
-Filter, sort, group, fold, and layout keys (`f`, `o`, `z`, `F`, `B`, `T`) act
+Filter, sort, group, fold, and layout keys (`f`, `o`, `z`, `F`, `B`, `T`, `I`) act
 on the list from split detail too, and detail keeps its item if it leaves the
 view. Narrower, they need the list focused.
 
@@ -783,6 +795,8 @@ keys:
 | `previous-view` | `g T` | Previous view |
 | `board` | `B` | Board layout |
 | `tree` | `T` | Tree layout |
+| `stats` | `I` | Stats layout |
+| `stats-window` | `=` | Stats window |
 | `query` | `/` | Edit query / find |
 | `reset-view` | `F` | Reset view |
 | `save-view` | `ctrl+s` | Save view |

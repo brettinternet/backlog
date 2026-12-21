@@ -1,6 +1,6 @@
 # Stats
 
-**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats` and MCP `stats` ship with snapshot Flow counts (`BL-228`); the TUI layout and remaining panels are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
+**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats`, MCP `stats`, and the TUI `stats` layout ship with snapshot Flow counts (`BL-228`, `BL-229`); the remaining panels are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
 
 Stats answer two questions about a backlog: what to expect from it, and where work waits. They are read-only and computed from sources each time. They are not engineering reporting: there is no score, no stored history, and no export beyond `--json`.
 
@@ -132,7 +132,7 @@ Budgets are in [design.md §11](design.md#11-performance): the aggregate over ca
 
 ## Layout
 
-The layout replaces the list body. Panels stack in one scrolling pane; `j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, and `G` scroll it, and keys that need a selected item are disabled. The status bar keeps the query on the left and shows the window on the right. A panel that isn't `ok` shows its status and reason at the right of its header line.
+The layout replaces the list body (`I` toggles it on any tab, or declare `layout: stats` with optional `since` in `views`; `ctrl-s` saves both). Panels stack in one scrolling pane; `j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, and `G` scroll it, `=` cycles the window (`7d`, `4w`, `12w`), and keys that need a selected item are disabled. The status bar keeps the query on the left and shows the window on the right (`stats · 4w`). A panel that isn't `ok` shows its status and reason at the right of its header line, and an `unavailable` panel renders as its header line alone.
 
 At 100 columns or wider, a panel puts its bucket chart beside its figures as below; narrower, they stack. Bars are block characters with the number beside each, so nothing depends on color.
 

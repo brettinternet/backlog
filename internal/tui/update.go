@@ -82,10 +82,16 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.retheme()
 	case tea.WindowSizeMsg:
 		oldDetailWidth := m.detailWidth()
+		oldWidth := m.width
 		m.width, m.height = max(1, msg.Width), max(1, msg.Height)
 		m.held = nil
 		if m.width < 120 {
 			m.detailFocus = m.detailOpen // the detail pane replaces the list
+		}
+		if m.statsReport != nil && m.width != oldWidth {
+			m.rerenderStats()
+		} else if m.statsReport != nil {
+			m.clampStatsScroll()
 		}
 		diagram := m.loadDiagram()
 		if m.detailOpen && m.detailWidth() != oldDetailWidth {
@@ -137,6 +143,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case forgedMsg:
 		m.pollPull()
 		return m, m.waitChanges()
+	case statsResultMsg:
+		m.receiveStats(msg)
+		if m.isStats() && m.statsApplied == m.statsRequest {
+			m.held = nil
+		}
+		return m, m.waitStats()
 	case projectionMsg:
 		if msg.Request != m.request {
 			return m, m.waitProjection()

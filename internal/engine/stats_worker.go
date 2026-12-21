@@ -1,0 +1,441 @@
+package engine
+
+import (
+	"context"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/brettinternet/backlog/internal/model"
+	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/query"
+	"github.com/brettinternet/backlog/internal/source"
+	"github.com/brettinternet/backlog/internal/stats"
+)
+
+// StatsQuery describes one TUI stats aggregation request.
+type StatsQuery struct {
+	Project string
+	Query   string
+	Since   string
+}
+
+// StatsResult is the asynchronous outcome of a StatsWorker request.
+type StatsResult struct {
+	Request    uint64
+	Generation uint64
+	Query      string
+	Since      string
+	Report     stats.Report
+	Error      error
+}
+
+type statsRequest struct {
+	id       uint64
+	snapshot *Snapshot
+	query    StatsQuery
+	ctx      context.Context
+}
+
+// StatsWorker runs stats aggregation on one bounded latest-wins worker, off the
+// Bubble Tea update loop (design.md D14, D48). Newer requests cancel older ones
+// and background sends never block waiting on the UI (design.md §11 hazard 6).
+type StatsWorker struct {
+	now      func() time.Time
+	ctx      context.Context
+	cancel   context.CancelFunc
+	cfg      project.Config
+	panels   StatsPanels
+	requests chan statsRequest
+	results  chan StatsResult
+	mu       sync.Mutex
+	serial   uint64
+	active   context.CancelFunc
+	done     chan struct{}
+}
+
+func NewStatsWorker(ctx context.Context, cfg project.Config) *StatsWorker {
+	return NewStatsWorkerWithPanels(ctx, cfg, time.Now, StatsPanels{})
+}
+
+func NewStatsWorkerWithClock(ctx context.Context, cfg project.Config, now func() time.Time) *StatsWorker {
+	return NewStatsWorkerWithPanels(ctx, cfg, now, StatsPanels{})
+}
+
+func NewStatsWorkerWithPanels(ctx context.Context, cfg project.Config, now func() time.Time, panels StatsPanels) *StatsWorker {
+	if now == nil {
+		now = time.Now
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	w := &StatsWorker{
+		now:      now,
+		ctx:      ctx,
+		cancel:   cancel,
+		cfg:      cfg,
+		panels:   panels,
+		requests: make(chan statsRequest, 1),
+		results:  make(chan StatsResult, 1),
+		done:     make(chan struct{}),
+	}
+	go w.run()
+	return w
+}
+
+// Request schedules a latest-wins stats aggregation and returns its serial ID.
+// Any in-flight request is cancelled immediately.
+func (w *StatsWorker) Request(snapshot *Snapshot, q StatsQuery) uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.active != nil {
+		w.active()
+	}
+	ctx, cancel := context.WithCancel(w.ctx)
+	w.active = cancel
+	w.serial++
+	select {
+	case <-w.results:
+	default:
+	}
+	select {
+	case <-w.requests:
+	default:
+	}
+	w.requests <- statsRequest{
+		id:       w.serial,
+		snapshot: snapshot,
+		query:    q,
+		ctx:      ctx,
+	}
+	return w.serial
+}
+
+func (w *StatsWorker) Results() <-chan StatsResult { return w.results }
+
+func (w *StatsWorker) Close() {
+	w.mu.Lock()
+	if w.active != nil {
+		w.active()
+	}
+	w.mu.Unlock()
+	w.cancel()
+	<-w.done
+}
+
+func (w *StatsWorker) publish(res StatsResult) {
+	// Never block on UI sends (design.md §11 hazard 6).
+	select {
+	case <-w.results:
+	default:
+	}
+	select {
+	case w.results <- res:
+	default:
+	}
+}
+
+func (w *StatsWorker) run() {
+	defer close(w.done)
+
+	var archivedGen uint64
+	var archivedScope string
+	var archivedLoaded bool
+	var archivedItems []model.Item
+
+	for {
+		select {
+		case <-w.ctx.Done():
+			return
+		case req := <-w.requests:
+			if req.snapshot == nil || req.ctx.Err() != nil {
+				continue
+			}
+			now := w.now()
+			win, err := ParseStatsWindow(req.query.Since, now)
+			if err != nil {
+				w.publish(StatsResult{Request: req.id, Generation: req.snapshot.Generation, Query: req.query.Query, Since: req.query.Since, Error: err})
+				continue
+			}
+			parsed, err := query.Parse(req.query.Query, query.Options{})
+			if err != nil {
+				w.publish(StatsResult{Request: req.id, Generation: req.snapshot.Generation, Query: req.query.Query, Since: req.query.Since, Error: err})
+				continue
+			}
+			_, _, applied := parsed.SplitState()
+			applied.Sort = nil
+			applied.Group = ""
+			appliedText := applied.String()
+
+			if !archivedLoaded || archivedGen != req.snapshot.Generation || archivedScope != req.query.Project {
+				items, loadErr := loadArchivedForStats(req.ctx, w.cfg, req.query.Project)
+				if req.ctx.Err() != nil {
+					continue
+				}
+				if loadErr == nil {
+					archivedItems = items
+					archivedGen = req.snapshot.Generation
+					archivedScope = req.query.Project
+					archivedLoaded = true
+				}
+			}
+
+			var report stats.Report
+			if w.cfg.Workspace != nil && req.query.Project == "" {
+				report, err = w.computeWorkspace(req.ctx, req.snapshot, archivedItems, applied, appliedText, win, now)
+			} else {
+				report, err = w.computeSingle(req.ctx, req.snapshot, req.query.Project, archivedItems, applied, win, now)
+			}
+			if req.ctx.Err() != nil {
+				continue
+			}
+			if err != nil {
+				w.publish(StatsResult{Request: req.id, Generation: req.snapshot.Generation, Query: req.query.Query, Since: req.query.Since, Error: err})
+				continue
+			}
+			w.publish(StatsResult{
+				Request:    req.id,
+				Generation: req.snapshot.Generation,
+				Query:      req.query.Query,
+				Since:      req.query.Since,
+				Report:     report,
+			})
+		}
+	}
+}
+
+func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopeProject string, archived []model.Item, applied query.Query, win stats.Window, now time.Time) (stats.Report, error) {
+	cfg := w.cfg
+	if w.cfg.Workspace != nil && scopeProject != "" {
+		snap = workspaceSnapshot(w.cfg, snap, scopeProject)
+		for _, p := range w.cfg.Workspace.Projects {
+			if p.Project.ID == scopeProject {
+				cfg = p
+				break
+			}
+		}
+	}
+	base := query.Snapshot{
+		Settings:     cfg.Settings,
+		Me:           cfg.Identities(),
+		Now:          now,
+		Items:        make([]model.Item, 0, snap.Len()+len(archived)),
+		States:       make(map[model.Ref]query.State, snap.Len()+len(archived)),
+		Sprints:      snap.Sprints(),
+		Coordination: false,
+	}
+	for ref, r := range snap.records {
+		if ctx.Err() != nil {
+			return stats.Report{}, ctx.Err()
+		}
+		base.Items = append(base.Items, *r.item)
+		base.States[ref] = query.State{Pending: r.edit.Pending, Archived: r.archived}
+	}
+	for _, item := range archived {
+		if ctx.Err() != nil {
+			return stats.Report{}, ctx.Err()
+		}
+		if _, exists := base.States[item.Ref]; exists {
+			continue
+		}
+		base.Items = append(base.Items, item)
+		base.States[item.Ref] = query.State{Archived: true}
+	}
+	if errs := applied.Validate(base); len(errs) > 0 {
+		return stats.Report{}, errs[0]
+	}
+	return ComputeStats(ctx, base, applied, win, now, w.panels)
+}
+
+func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, error) {
+	wsSnap := workspaceSnapshot(w.cfg, snap, "")
+	byProject := make(map[string]*query.Snapshot, len(w.cfg.Workspace.Projects))
+	aliasByProject := make(map[string]map[string]string, len(w.cfg.Workspace.Projects))
+	for alias, entry := range w.cfg.Workspace.Sources {
+		pid := w.cfg.Workspace.Projects[entry.Project].Project.ID
+		if aliasByProject[pid] == nil {
+			aliasByProject[pid] = map[string]string{}
+		}
+		aliasByProject[pid][entry.ID] = alias
+	}
+	combined := query.Snapshot{
+		Settings:     w.cfg.Settings,
+		Me:           w.cfg.Identities(),
+		Now:          now,
+		States:       make(map[model.Ref]query.State, wsSnap.Len()+len(archived)),
+		Sprints:      wsSnap.Sprints(),
+		Coordination: false,
+	}
+	for _, p := range w.cfg.Workspace.Projects {
+		me := maps.Clone(p.Identities())
+		for local, alias := range aliasByProject[p.Project.ID] {
+			if v, ok := me[local]; ok {
+				me[alias] = v
+			}
+		}
+		byProject[p.Project.ID] = &query.Snapshot{
+			Settings: p.Settings,
+			Me:       me,
+			Now:      now,
+			States:   map[model.Ref]query.State{},
+			Sprints:  wsSnap.Sprints(),
+		}
+	}
+	for ref, r := range wsSnap.records {
+		if ctx.Err() != nil {
+			return stats.Report{}, ctx.Err()
+		}
+		item := *r.item
+		st := query.State{Pending: r.edit.Pending, Archived: r.archived}
+		combined.Items = append(combined.Items, item)
+		combined.States[ref] = st
+		if ps := byProject[item.Project]; ps != nil {
+			ps.Items = append(ps.Items, item)
+			ps.States[ref] = st
+		}
+	}
+	for _, item := range archived {
+		if ctx.Err() != nil {
+			return stats.Report{}, ctx.Err()
+		}
+		if _, exists := combined.States[item.Ref]; exists {
+			continue
+		}
+		st := query.State{Archived: true}
+		combined.Items = append(combined.Items, item)
+		combined.States[item.Ref] = st
+		if ps := byProject[item.Project]; ps != nil {
+			ps.Items = append(ps.Items, item)
+			ps.States[item.Ref] = st
+		}
+	}
+	if errs := applied.Validate(combined); len(errs) > 0 {
+		return stats.Report{}, errs[0]
+	}
+
+	parts := make([]stats.FlowSamples, 0, len(w.cfg.Workspace.Projects))
+	projects := make([]stats.ProjectRef, 0, len(w.cfg.Workspace.Projects))
+	for _, p := range w.cfg.Workspace.Projects {
+		projects = append(projects, stats.ProjectRef{ID: p.Project.ID, Root: p.Discovery.ControlRoot})
+		ps := byProject[p.Project.ID]
+		samples, err := stats.ComputeFlow(ctx, *ps, applied, win, now)
+		if err != nil {
+			return stats.Report{}, err
+		}
+		parts = append(parts, samples)
+	}
+
+	report := stats.Report{
+		Window:   win,
+		Projects: projects,
+		Flow:     stats.MergeFlow(appliedText, len(win.Bounds), parts...),
+		Reviews:  stats.UnavailableReviews(stats.NotImplementedReason),
+		Activity: stats.UnavailableActivity(stats.NotImplementedReason),
+		Agents:   stats.UnavailableAgents(stats.NotImplementedReason),
+	}
+	if w.panels.Flow != nil {
+		if panel, err := w.panels.Flow(ctx); err != nil {
+			report.Flow = stats.UnavailableFlow(panelErrorReason(err))
+		} else {
+			report.Flow = panel
+		}
+	}
+	populateSecondaryPanels(ctx, &report, w.panels)
+	return report, nil
+}
+
+// loadArchivedForStats loads archived items from local sources (native and
+// backlog-md) on the stats worker without touching the live Store snapshot.
+// Remote sources are never queried over the network from the stats worker.
+func loadArchivedForStats(ctx context.Context, cfg project.Config, scopeProject string) ([]model.Item, error) {
+	if cfg.Workspace != nil {
+		var all []model.Item
+		for alias, entry := range cfg.Workspace.Sources {
+			p := cfg.Workspace.Projects[entry.Project]
+			if scopeProject != "" && p.Project.ID != scopeProject {
+				continue
+			}
+			for _, c := range p.Sources {
+				if c.ID != entry.ID {
+					continue
+				}
+				items, err := loadLocalSourceArchive(ctx, p, c)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					continue
+				}
+				for _, item := range items {
+					if scopeProject == "" {
+						item.Ref.Source = alias
+					}
+					item.Project = p.Project.ID
+					all = append(all, item)
+				}
+			}
+		}
+		return all, nil
+	}
+	var all []model.Item
+	for _, c := range cfg.Sources {
+		items, err := loadLocalSourceArchive(ctx, cfg, c)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		all = append(all, items...)
+	}
+	return all, nil
+}
+
+func loadLocalSourceArchive(ctx context.Context, cfg project.Config, c project.SourceConfig) ([]model.Item, error) {
+	if c.Type != "native" && c.Type != "backlog-md" {
+		return nil, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	path := c.Path
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cfg.Discovery.ControlRoot, path)
+	}
+	archiveDir := filepath.Join(path, "archive")
+	if c.Type == "backlog-md" {
+		archiveDir = filepath.Join(path, "archive", "tasks")
+	}
+	if !dirHasMarkdown(archiveDir) {
+		return nil, nil
+	}
+	backend, err := readSource(cfg, c)
+	if err != nil {
+		return nil, err
+	}
+	delta, err := loadObservation(ctx, backend, source.Cursor{IncludeArchive: true})
+	if err != nil {
+		return nil, err
+	}
+	var archived []model.Item
+	for _, item := range delta.Items {
+		if delta.Archived[item.Ref] {
+			archived = append(archived, item)
+		}
+	}
+	return archived, nil
+}
+
+func dirHasMarkdown(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			return true
+		}
+	}
+	return false
+}

@@ -284,6 +284,9 @@
             "type": "string"
           },
           "layout": {
+            "enum": ["list", "board", "tree", "stats"]
+          },
+          "since": {
             "type": "string"
           },
           "columns": {

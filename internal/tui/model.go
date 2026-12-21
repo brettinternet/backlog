@@ -15,6 +15,7 @@ import (
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
+	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/tour"
 )
 
@@ -26,6 +27,7 @@ type Options struct {
 	Project                    string // display name
 	Store                      *engine.Store
 	Projector                  *engine.Projector
+	Stats                      *engine.StatsWorker
 	Changes                    *changes.Tracker // nil when no project reads changes
 	Tour                       func(model.Ref, string) (tour.Stored, bool, error)
 	Context                    context.Context
@@ -159,6 +161,14 @@ type Model struct {
 	changes                  *changes.State // linked into each projection
 	request                  uint64
 	applied, prepared        uint64 // latest projection and preparation shown
+	statsRequest             uint64
+	statsApplied             uint64
+	statsReport              *stats.Report
+	statsError               string
+	statsLines               []string
+	statsScroll              int
+	statsCache               map[statsCacheKey]stats.Report
+	statsCacheGen            uint64
 	detailOpen               bool
 	detailFocus              bool
 	detailTab                detailTab
@@ -353,6 +363,9 @@ func (m Model) Init() tea.Cmd {
 	if m.opts.Store != nil {
 		commands = append(commands, m.waitSnapshot(), m.waitProjection())
 	}
+	if m.opts.Stats != nil {
+		commands = append(commands, m.waitStats())
+	}
 	if m.goToWorker != nil {
 		commands = append(commands, m.waitGoTo())
 	}
@@ -449,6 +462,9 @@ func (m Model) isMe(source, assignee string) bool {
 }
 
 func (m Model) selectedRow() (engine.Row, bool) {
+	if m.isStats() {
+		return engine.Row{}, false
+	}
 	if m.detached != nil && m.detailOpen {
 		return *m.detached, true
 	}
@@ -475,6 +491,7 @@ func (m *Model) retheme() tea.Cmd {
 	if m.theme.key() == previous {
 		return nil
 	}
+	m.rerenderStats()
 	diagram := m.loadDiagram()
 	if m.detailOpen {
 		return tea.Batch(diagram, m.scheduleDetail())

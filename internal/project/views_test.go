@@ -91,3 +91,24 @@ func TestSavedViewCatalogOrder(t *testing.T) {
 		t.Fatalf("D16 replacement changed: %+v", cfg.Views)
 	}
 }
+
+func TestSaveViewStatsLayoutAndSince(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	put(t, path, "me: {default: '@owner'}\n")
+	v := project.ViewConfig{Name: "Flow", Query: "assignee:me", Layout: "stats", Since: "12w"}
+	if err := project.SaveView(path, true, v); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := project.Load(project.Paths{ConfigFile: path}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.SavedViews) != 1 {
+		t.Fatalf("saved views = %+v", cfg.SavedViews)
+	}
+	got := cfg.SavedViews[0].ViewConfig
+	if got.Layout != "stats" || got.Since != "12w" || got.Query != "assignee:me" {
+		t.Fatalf("stats view did not round trip: %+v", got)
+	}
+}

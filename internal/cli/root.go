@@ -206,6 +206,8 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 		defer store.Close()
 		projector := engine.NewProjector(session, cfg)
 		defer projector.Close()
+		statsWorker := engine.NewStatsWorker(session, cfg)
+		defer statsWorker.Close()
 		snapshots, unsubscribe := store.Subscribe()
 		defer unsubscribe()
 		sources := make([]string, 0, len(cfg.Sources))
@@ -277,7 +279,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 				err := project.SaveView(path, !shared, v)
 				return project.SavedView{ID: scope + ":" + v.Name, ViewConfig: v}, err
 			},
-			Context: session, Store: store, Projector: projector, Sources: sources, Project: cmp.Or(cfg.Project.Name, cfg.Project.ID),
+			Context: session, Store: store, Projector: projector, Stats: statsWorker, Sources: sources, Project: cmp.Or(cfg.Project.Name, cfg.Project.ID),
 			Statuses: cfg.Statuses, Labels: cfg.Labels, Milestones: cfg.Milestones, Me: cfg.Identities(),
 			Read: func(readCtx context.Context, ref model.Ref) (model.Item, error) {
 				item, err := engine.ReadItem(readCtx, cfg, ref)

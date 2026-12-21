@@ -1,0 +1,597 @@
+package tui
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/brettinternet/backlog/internal/engine"
+	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/stats"
+	"github.com/brettinternet/backlog/internal/testkit"
+	"github.com/brettinternet/backlog/internal/tui/ptytest"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func i64(v int64) *int64 { return &v }
+func iptr(v int) *int    { return &v }
+
+func fullMockupReport() stats.Report {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, _ := stats.NewWindow(now, 4*7*24*time.Hour)
+	return stats.Report{
+		Window: w,
+		Flow: stats.FlowPanel{
+			Status: stats.StatusOK,
+			Query:  "assignee:me",
+			Open: &stats.FlowOpen{
+				Count: 31,
+				ByStatus: []stats.StatusCount{
+					{Status: "draft", Name: "Draft", Category: "backlog", Count: 4},
+					{Status: "todo", Name: "To Do", Category: "todo", Count: 14},
+					{Status: "in-progress", Name: "In Progress", Category: "active", Count: 6},
+					{Status: "in-review", Name: "In Review", Category: "active", Count: 7},
+				},
+				Age: stats.Dist{P50: i64(6 * 86400), P85: i64(34 * 86400), Max: i64(112 * 86400), N: 31},
+			},
+			Created: []int{12, 8, 15, 7},
+			Closed:  []int{9, 14, 12, 23},
+			Lead:    &stats.Dist{P50: i64(3 * 86400), P85: i64(11 * 86400), N: 58},
+			Cycle:   &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 54, Unknown: 4},
+			InStatus: []stats.StatusDist{
+				{Status: "todo", Name: "To Do", Dist: stats.Dist{P50: i64(2 * 86400), P85: i64(9 * 86400), N: 40}},
+				{Status: "in-progress", Name: "In Progress", Dist: stats.Dist{P50: i64(4 * 3600), P85: i64(86400), N: 40}},
+				{Status: "in-review", Name: "In Review", Dist: stats.Dist{P50: i64(86400), P85: i64(4 * 86400), N: 40}},
+			},
+			PastP85:  iptr(3),
+			Forecast: &stats.FlowForecast{Open: 31, Weeks: 3, WeeksSlow: 4, Rate: 12, RateSlow: 9},
+		},
+		Reviews: stats.ReviewsPanel{
+			Status: stats.StatusPartial,
+			Reason: "read 120 of 340",
+			Forges: []stats.ForgeStats{{
+				Name:           "github acme/app",
+				Opened:         []int{12, 8, 15, 7},
+				Merged:         []int{10, 9, 12, 16},
+				ClosedUnmerged: []int{1, 0, 2, 0},
+				FirstReview:    &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 44},
+				Merge:          &stats.Dist{P50: i64(86400), P85: i64(4 * 86400), N: 47},
+				Unreviewed:     &stats.WaitCount{Count: 5, Oldest: i64(6 * 86400)},
+				Reviewers: []stats.ReviewerStats{
+					{Login: "review-bot", Bot: true, Reviewed: 52, Approved: 0, ChangesRequested: 0, Comments: 140, FirstReview: i64(120)},
+					{Login: "alice", Reviewed: 41, Approved: 33, ChangesRequested: 6, Comments: 87, FirstReview: i64(3 * 3600), Waiting: &stats.WaitCount{Count: 2, Oldest: i64(86400)}},
+					{Login: "bob", Me: true, Reviewed: 18, Approved: 15, ChangesRequested: 2, Comments: 31, FirstReview: i64(9 * 3600), Waiting: &stats.WaitCount{Count: 7, Oldest: i64(6 * 86400)}},
+				},
+				Authors: []stats.AuthorStats{
+					{Login: "bob", Me: true, Opened: 22, Merged: 24, Merge: i64(86400)},
+					{Login: "dana", Opened: 14, Merged: 15, Merge: i64(2 * 86400)},
+				},
+			}},
+		},
+		Activity: stats.ActivityPanel{
+			Status: stats.StatusOK,
+			Repos: []stats.RepoStats{{
+				Name:    "acme/app",
+				Branch:  "main",
+				Commits: []int{41, 33, 53, 59},
+				Added:   []int{3210, 2087, 4932, 1831},
+				Removed: []int{1104, 640, 2415, 751},
+				Authors: []stats.CommitStats{
+					{Name: "bob", Me: true, Commits: 97, Added: 6480, Removed: 2950},
+					{Name: "dana", Commits: 61, Added: 4120, Removed: 1310},
+				},
+			}},
+		},
+		Agents: stats.AgentsPanel{
+			Status:     stats.StatusOK,
+			Host:       "studio",
+			Closed:     58,
+			Unknown:    9,
+			Sessions:   &stats.SessionStats{P50: i64(1), P85: i64(3), Single: 0.71},
+			HandedOver: &stats.RatioCount{Count: 6, Of: 49},
+			Kinds: []stats.AgentKind{
+				{Agent: "claude", Closed: 27, ClaimToDone: &stats.Dist{P50: i64(38 * 60), P85: i64(2 * 3600), N: 27}},
+				{Agent: "person", Closed: 6, ClaimToDone: &stats.Dist{P50: i64(3 * 3600), P85: i64(86400), N: 6}},
+			},
+		},
+	}
+}
+
+func waitStatsResult(t *testing.T, m Model, worker *engine.StatsWorker) Model {
+	t.Helper()
+	if m.statsApplied == m.statsRequest && (m.statsReport != nil || m.statsError != "") {
+		return m
+	}
+	select {
+	case res := <-worker.Results():
+		next, _ := m.Update(statsResultMsg(res))
+		return next.(Model)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stats worker result")
+		return m
+	}
+}
+
+func setupStatsRepo(t *testing.T) (project.Config, *engine.Store, *engine.Projector, *engine.StatsWorker, *engine.Snapshot) {
+	t.Helper()
+	testkit.Isolate(t)
+	root := t.TempDir()
+	for _, dir := range []string{".git", "items", "items/archive"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n bare = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "version: 1\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses: [{key: todo, name: To Do, category: todo}, {key: in-progress, name: In Progress, category: active}, {key: done, name: Done, category: done}]\n"
+	if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	userCfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(userCfg, []byte("me: {default: alice}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		filepath.Join(root, "items", "BL-1.md"):            "---\nid: BL-1\ntitle: Open mine\nstatus: todo\nassignees: [alice]\nlabels: [bug]\ncreated: 2026-12-20T12:00:00Z\nupdated: 2026-12-20T12:00:00Z\n---\n",
+		filepath.Join(root, "items", "BL-2.md"):            "---\nid: BL-2\ntitle: Closed mine\nstatus: done\nassignees: [alice]\ncreated: 2026-12-19T12:00:00Z\nupdated: 2026-12-20T12:00:00Z\n---\n",
+		filepath.Join(root, "items", "BL-4.md"):            "---\nid: BL-4\ntitle: Open bob\nstatus: in-progress\nassignees: [bob]\ncreated: 2026-12-18T12:00:00Z\nupdated: 2026-12-18T12:00:00Z\n---\n",
+		filepath.Join(root, "items", "archive", "BL-3.md"): "---\nid: BL-3\ntitle: Archived mine\nstatus: done\nassignees: [alice]\ncreated: 2026-12-17T12:00:00Z\nupdated: 2026-12-18T12:00:00Z\n---\n",
+	}
+	for path, body := range files {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths.ConfigFile = userCfg
+	cfg, err := project.Resolve(paths, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	store, err := engine.OpenProjectStore(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	projector := engine.NewProjector(ctx, cfg)
+	t.Cleanup(projector.Close)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	worker := engine.NewStatsWorkerWithClock(ctx, cfg, func() time.Time { return now })
+	t.Cleanup(worker.Close)
+
+	var snap *engine.Snapshot
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s := store.Current()
+		if s.Source("tasks").Coverage == "complete" {
+			snap = s
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap == nil {
+		t.Fatal("store did not finish loading")
+	}
+	return cfg, store, projector, worker, snap
+}
+
+// AC1 & AC2: layout: stats in saved view, toggle key I, filter re-aggregation,
+// window cycling with =, status bar display, and ctrl-s saving layout+since.
+func TestStatsLayoutToggleFilterWindowAndSave(t *testing.T) {
+	cfg, store, projector, worker, snap := setupStatsRepo(t)
+	var saved project.ViewConfig
+	m := New(Options{
+		Context:   context.Background(),
+		Store:     store,
+		Projector: projector,
+		Stats:     worker,
+		Sources:   []string{"tasks"},
+		Statuses:  cfg.Statuses,
+		Me:        cfg.Identities(),
+		Views: []project.SavedView{{
+			ID:         "user:FlowView",
+			ViewConfig: project.ViewConfig{Name: "FlowView", Query: "label:bug is:open", Layout: "stats", Since: "12w"},
+		}},
+		View: "FlowView",
+		SaveView: func(v project.ViewConfig, _ bool) (project.SavedView, error) {
+			saved = v
+			return project.SavedView{ID: "user:" + v.Name, ViewConfig: v}, nil
+		},
+	})
+	m.width, m.height = 120, 36
+	next, _ := m.Update(snapshotMsg{snapshot: snap})
+	m = waitStatsResult(t, next.(Model), worker)
+
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "Flow · label:bug") {
+		t.Fatalf("saved layout:stats view missing Flow header:\n%s", view)
+	}
+	if !strings.Contains(view, "stats · 12w") {
+		t.Fatalf("status bar missing saved window stats · 12w:\n%s", view)
+	}
+
+	// Cycle window with =: 12w -> 7d -> 4w -> 12w.
+	for _, want := range []string{"7d", "4w", "12w"} {
+		m = send(m, "=")
+		m = waitStatsResult(t, m, worker)
+		if got := m.statsSince(); got != want {
+			t.Fatalf("after = window = %q, want %q", got, want)
+		}
+		if !strings.Contains(ansi.Strip(m.View().Content), "stats · "+want) {
+			t.Fatalf("status bar missing stats · %s", want)
+		}
+	}
+
+	// Cycle to 7d and save with ctrl-s: both layout: stats and since: 7d persist.
+	m = send(m, "=")
+	m = waitStatsResult(t, m, worker)
+	m = send(m, "ctrl+s")
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("ctrl-s enter returned no save command")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if saved.Layout != "stats" || saved.Since != "7d" {
+		t.Fatalf("ctrl-s saved %+v, want layout=stats since=7d", saved)
+	}
+
+	// Toggle off with I, then toggle back on with I on Next tab.
+	m = send(m, "I")
+	if m.isStats() {
+		t.Fatal("I did not toggle stats off")
+	}
+	m.switchView(0) // Next tab
+	m = send(m, "I")
+	if !m.isStats() {
+		t.Fatal("I did not toggle stats on")
+	}
+	m = waitStatsResult(t, m, worker)
+
+	// Edit filter with / and verify re-aggregation.
+	m = send(m, "/")
+	for _, r := range "assignee:bob" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = waitStatsResult(t, next.(Model), worker)
+	if m.statsReport == nil || m.statsReport.Flow.Query != "assignee:bob" || m.statsReport.Flow.Open.Count != 1 {
+		t.Fatalf("filter edit did not re-aggregate: %+v", m.statsReport)
+	}
+}
+
+// AC3: Mine tab (assignee:me is:open) shows Flow · assignee:me, includes closed
+// and archived items in stats snapshot while list/board/tree hide archived items.
+func TestStatsMineTabAndArchiveIsolation(t *testing.T) {
+	cfg, store, projector, worker, snap := setupStatsRepo(t)
+	m := New(Options{
+		Context:   context.Background(),
+		Store:     store,
+		Projector: projector,
+		Stats:     worker,
+		Sources:   []string{"tasks"},
+		Statuses:  cfg.Statuses,
+		Me:        cfg.Identities(),
+		View:      "Mine",
+	})
+	m.width, m.height = 120, 36
+	next, _ := m.Update(snapshotMsg{snapshot: snap})
+	m = next.(Model)
+
+	// Drain initial list projection for Mine tab: must hide archived BL-3 and closed BL-2.
+	select {
+	case p := <-projector.Results():
+		next, _ := m.Update(projectionMsg(p))
+		m = next.(Model)
+		if fm, ok := m.prepare()().(foldedMsg); ok {
+			next, _ = m.Update(fm)
+			m = next.(Model)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Mine list projection")
+	}
+	for _, r := range m.data.rows {
+		if r.row.Ref.ID == "BL-3" {
+			t.Fatal("archived BL-3 appeared in Mine list view")
+		}
+	}
+
+	// Toggle to stats on Mine tab.
+	m = send(m, "I")
+	m = waitStatsResult(t, m, worker)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "Flow · assignee:me") {
+		t.Fatalf("Mine stats header missing 'Flow · assignee:me':\n%s", view)
+	}
+	if m.statsReport.Flow.Open.Count != 1 {
+		t.Fatalf("Mine Open.Count = %d, want 1", m.statsReport.Flow.Open.Count)
+	}
+	// Created includes both open BL-1 and closed BL-2 (total 2), because is:open is dropped.
+	if got := sumInts(m.statsReport.Flow.Created); got != 2 {
+		t.Fatalf("Mine Created sum = %d, want 2 (includes closed item)", got)
+	}
+
+	// Switching to board and tree on the same tab must still hide archived BL-3.
+	for _, key := range []string{"B", "T"} {
+		m = send(m, key)
+		for _, r := range m.data.rows {
+			if r.row.Ref.ID == "BL-3" {
+				t.Fatalf("archived BL-3 appeared after toggling %s", key)
+			}
+		}
+	}
+}
+
+// AC4: Update returns before worker result arrives, newer request cancels older,
+// switching tabs back repaints from cache, scroll keys work, and item keys disable.
+func TestStatsAsyncUpdateCancelCacheAndKeys(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	cfg := project.Config{
+		Settings: project.Settings{
+			Statuses: []project.StatusConfig{{Key: "todo", Name: "To Do", Category: "todo"}},
+		},
+	}
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	var calls atomic.Int32
+	worker := engine.NewStatsWorkerWithPanels(context.Background(), cfg, func() time.Time { return now }, engine.StatsPanels{
+		Flow: func(ctx context.Context) (stats.FlowPanel, error) {
+			if calls.Add(1) == 1 {
+				started <- struct{}{}
+				<-ctx.Done()
+				cancelled <- struct{}{}
+				return stats.FlowPanel{}, ctx.Err()
+			}
+			return fullMockupReport().Flow, nil
+		},
+	})
+	defer worker.Close()
+
+	m := New(Options{
+		Context:  context.Background(),
+		Stats:    worker,
+		Statuses: cfg.Statuses,
+	})
+	m.width, m.height = 80, 16
+	m.snapshot = &engine.Snapshot{Generation: 7}
+
+	// Toggle to stats: Update returns immediately before result arrives.
+	m = send(m, "I")
+	if m.statsRequest == 0 || m.statsApplied == m.statsRequest {
+		t.Fatalf("expected async in-flight request: req=%d applied=%d", m.statsRequest, m.statsApplied)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not start first request")
+	}
+
+	// Cycle window with =: cancels first request and finishes second.
+	m = send(m, "=")
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("newer request did not cancel older request")
+	}
+	m = waitStatsResult(t, m, worker)
+	if m.statsReport == nil || m.statsApplied != m.statsRequest {
+		t.Fatal("second request did not apply")
+	}
+
+	// Switch to another tab and back: must repaint from cache without a new worker call.
+	beforeCalls := calls.Load()
+	m.switchView(1)
+	m.switchView(0)
+	if calls.Load() != beforeCalls {
+		t.Fatalf("switching back to cached stats tab called worker again (%d -> %d)", beforeCalls, calls.Load())
+	}
+	if m.statsReport == nil || m.statsApplied != m.statsRequest {
+		t.Fatal("cache hit did not immediately populate stats report")
+	}
+
+	// Scroll keys work (j, k, ctrl+d, ctrl+u, G, g g).
+	m = send(m, "j")
+	if m.statsScroll != 1 {
+		t.Fatalf("after j scroll = %d, want 1", m.statsScroll)
+	}
+	m = send(m, "G")
+	if m.statsScroll == 0 {
+		t.Fatal("G did not scroll to bottom")
+	}
+	m = send(m, "g")
+	m = send(m, "g")
+	if m.statsScroll != 0 {
+		t.Fatalf("gg scroll = %d, want 0", m.statsScroll)
+	}
+
+	// Keys that need a selected item are disabled with the standard hint.
+	for _, key := range []string{"s", "D", "C", "enter", "space"} {
+		m.notice = ""
+		m = send(m, key)
+		if !strings.HasPrefix(m.notice, "Disabled: ") {
+			t.Fatalf("key %q in stats layout notice = %q, want Disabled: ...", key, m.notice)
+		}
+	}
+}
+
+// AC5: unavailable, partial, and stale panels render status + reason and do not
+// affect other panels.
+func TestStatsPanelStatuses(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	r.Reviews.Status = stats.StatusPartial
+	r.Reviews.Reason = "read 120 of 340"
+	r.Activity.Status = stats.StatusStale
+	r.Activity.Reason = "git log timed out"
+	r.Agents = stats.UnavailableAgents("no local event log")
+
+	lines := renderStatsReport(r, 120, newTheme(true, false, nil, nil))
+	out := strings.Join(lines, "\n")
+
+	if !strings.Contains(out, "Flow · assignee:me") || !strings.Contains(out, "31 open · 58 closed") {
+		t.Fatalf("Flow panel affected by other panels:\n%s", out)
+	}
+	if !strings.Contains(out, "Reviews · github acme/app") || !strings.Contains(out, "partial · read 120 of 340") || !strings.Contains(out, "review-bot") {
+		t.Fatalf("partial Reviews panel missing status/reason or body:\n%s", out)
+	}
+	if !strings.Contains(out, "Activity · main") || !strings.Contains(out, "stale · git log timed out") || !strings.Contains(out, "3,210") {
+		t.Fatalf("stale Activity panel missing status/reason or body:\n%s", out)
+	}
+	if !strings.Contains(out, "Agents") || !strings.Contains(out, "unavailable · no local event log") {
+		t.Fatalf("unavailable Agents panel missing header/reason:\n%s", out)
+	}
+	if strings.Contains(out, "Sessions per item") {
+		t.Fatalf("unavailable Agents panel must render header alone:\n%s", out)
+	}
+}
+
+// AC6: Matches docs/stats.md mockup structure, stacks below 100 columns, and is
+// legible at 80 columns under NO_COLOR and high contrast.
+func TestStatsLayoutResponsiveAndAccessible(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+
+	// Wide (120 cols): Open and Week to sit on the same line; Age of open and Time in status sit on the same line.
+	wideLines := renderStatsReport(r, 120, newTheme(false, false, nil, nil))
+	foundSideBySideBuckets := false
+	foundSideBySideMetrics := false
+	for _, line := range wideLines {
+		if w := ansi.StringWidth(line); w > 120 {
+			t.Fatalf("wide line exceeds 120 cols (%d): %q", w, ansi.Strip(line))
+		}
+		plain := ansi.Strip(line)
+		if strings.Contains(plain, "Open ") && strings.Contains(plain, "Week to") && strings.Contains(plain, "Created") {
+			foundSideBySideBuckets = true
+		}
+		if strings.Contains(plain, "Age of open") && strings.Contains(plain, "Time in status") {
+			foundSideBySideMetrics = true
+		}
+	}
+	if !foundSideBySideBuckets || !foundSideBySideMetrics {
+		t.Fatalf("wide layout did not place charts beside figures:\n%s", ansi.Strip(strings.Join(wideLines, "\n")))
+	}
+
+	// Narrow (80 cols) under NO_COLOR and high contrast: must stack and stay <= 80 cells.
+	for _, tc := range []struct {
+		name         string
+		noColor      bool
+		highContrast bool
+	}{
+		{"80col-no-color", true, false},
+		{"80col-high-contrast", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := renderStatsReport(r, 80, newTheme(tc.noColor, tc.highContrast, nil, nil))
+			for i, line := range lines {
+				if tc.noColor && ansi.Strip(line) != line {
+					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
+				}
+				if w := ansi.StringWidth(line); w > 80 {
+					t.Fatalf("line %d exceeds 80 cols (%d): %q", i, w, ansi.Strip(line))
+				}
+				plain := ansi.Strip(line)
+				if strings.Contains(plain, "Open ") && strings.Contains(plain, "Week to") && strings.Contains(plain, "Created") {
+					t.Fatalf("80-col layout did not stack Open above Week to: %q", plain)
+				}
+				if strings.Contains(plain, "Age of open") && strings.Contains(plain, "Time in status") {
+					t.Fatalf("80-col layout did not stack Age of open above Time in status: %q", plain)
+				}
+			}
+			full := ansi.Strip(strings.Join(lines, "\n"))
+			for _, want := range []string{"Flow · assignee:me", "Draft", "To Do", "█", "Age of open", "Time in status", "Reviews · github acme/app", "Activity · main", "Agents · this host (studio)"} {
+				if !strings.Contains(full, want) {
+					t.Fatalf("%s missing %q:\n%s", tc.name, want, full)
+				}
+			}
+		})
+	}
+}
+
+// AC6 PTY verification: real 80x24 PTY under NO_COLOR and high contrast.
+func TestStatsPTY80Columns(t *testing.T) {
+	if os.Getenv("BL_TUI_STATS_PTY_HELPER") == "1" {
+		noColor := os.Getenv("NO_COLOR") != ""
+		highContrast := os.Getenv("BL_HIGH_CONTRAST") == "1"
+		r := fullMockupReport()
+		now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+		worker := engine.NewStatsWorkerWithPanels(context.Background(), project.Config{}, func() time.Time { return now }, engine.StatsPanels{
+			Flow:     func(context.Context) (stats.FlowPanel, error) { return r.Flow, nil },
+			Reviews:  func(context.Context) (stats.ReviewsPanel, error) { return r.Reviews, nil },
+			Activity: func(context.Context) (stats.ActivityPanel, error) { return r.Activity, nil },
+			Agents:   func(context.Context) (stats.AgentsPanel, error) { return r.Agents, nil },
+		})
+		defer worker.Close()
+		m := New(Options{
+			Context:      context.Background(),
+			Stats:        worker,
+			NoColor:      noColor,
+			HighContrast: highContrast,
+			Views: []project.SavedView{{
+				ID:         "user:Stats",
+				ViewConfig: project.ViewConfig{Name: "Stats", Query: "assignee:me is:open", Layout: "stats"},
+			}},
+			View: "Stats",
+		})
+		m.snapshot = &engine.Snapshot{Generation: 1}
+		m.requestStats()
+		p := tea.NewProgram(m)
+		if _, err := p.Run(); err != nil {
+			os.Exit(2)
+		}
+		return
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"no-color", []string{"NO_COLOR=1"}},
+		{"high-contrast", []string{"BL_HIGH_CONTRAST=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testkit.Isolate(t)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestStatsPTY80Columns$")
+			cmd.Env = append(os.Environ(), "BL_TUI_STATS_PTY_HELPER=1")
+			cmd.Env = append(cmd.Env, tc.env...)
+			session, err := ptytest.Start(cmd, 80, 24)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := session.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := session.WaitFor("Flow · assignee:me", 5*time.Second); err != nil {
+				t.Fatalf("missing Flow header: %v", err)
+			}
+			if err := session.WaitFor("stats · 4w", 5*time.Second); err != nil {
+				t.Fatalf("missing status bar window: %v", err)
+			}
+			if _, err := session.KeyToOutput("=", "stats · 12w", 5*time.Second); err != nil {
+				t.Fatalf("window cycle failed: %v", err)
+			}
+			// Scroll to bottom and verify Agents panel is visible.
+			if _, err := session.KeyToOutput("G", "Agents · this host (studio)", 5*time.Second); err != nil {
+				t.Fatalf("scroll to bottom failed: %v", err)
+			}
+			_ = session.Write("q")
+			_ = session.WaitExit(3 * time.Second)
+		})
+	}
+}

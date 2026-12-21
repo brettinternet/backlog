@@ -130,7 +130,7 @@ and `alt-x`. Text fields take shell-prompt editing keys, and menus also move
 with `ctrl-j`/`ctrl-k`.
 
 Built-in views are Next, Active, Mine, Open, and Board; Board hides drafts until
-`fb`. `T` and `B` switch the current view to a tree or board. The filter bar
+`fb`. `T`, `B`, and `I` switch the current view to a tree, board, or stats layout (`=` cycles the stats window). The filter bar
 uses the same [query language](query.md) as the CLI. Edits apply at once and
 show `●` until the source confirms; failures and conflicts stay visible. See
 [TUI](tui.md) for the full keymap.

@@ -60,7 +60,8 @@ func (m measuredModel) View() tea.View {
 		query = m.editor.text
 	}
 	content := !m.loading && m.data.items > 0 && m.applied == m.request && m.prepared == m.serial
-	lines[0] = fmt.Sprintf("measure %s query=%q cursor=%06d applied=%d soak=%t content=%t", state, query, m.selected, m.prepared, m.done, content)
+	statsReady := m.isStats() && m.statsReport != nil && m.statsApplied == m.statsRequest
+	lines[0] = fmt.Sprintf("measure %s query=%q cursor=%06d applied=%d soak=%t content=%t stats=%t scroll=%04d", state, query, m.selected, m.prepared, m.done, content, statsReady, m.statsScroll)
 	v.Content = strings.Join(lines, "\n")
 	return v
 }
@@ -107,13 +108,15 @@ func TestProductionPerformanceChild(t *testing.T) {
 	defer store.Close()
 	projector := engine.NewProjector(ctx, cfg)
 	defer projector.Close()
+	statsWorker := engine.NewStatsWorker(ctx, cfg)
+	defer statsWorker.Close()
 	snapshots, unsub := store.Subscribe()
 	defer unsub()
 	var sources []string
 	for _, c := range cfg.Sources {
 		sources = append(sources, c.ID)
 	}
-	m := New(Options{Workspace: &cfg, WorkspaceScope: cfg.Workspace != nil, Context: ctx, Store: store, Projector: projector, Sources: sources, Project: cfg.Project.ID, Statuses: cfg.Statuses, Read: func(ctx context.Context, ref model.Ref) (model.Item, error) { return engine.ReadItem(ctx, cfg, ref) }})
+	m := New(Options{Workspace: &cfg, WorkspaceScope: cfg.Workspace != nil, Context: ctx, Store: store, Projector: projector, Stats: statsWorker, Sources: sources, Project: cfg.Project.ID, Statuses: cfg.Statuses, Read: func(ctx context.Context, ref model.Ref) (model.Item, error) { return engine.ReadItem(ctx, cfg, ref) }})
 	m.Bind(snapshots)
 	ready := make(chan struct{})
 	program := tea.NewProgram(measuredModel{Model: m, ready: ready}, tea.WithFPS(120))
@@ -452,4 +455,89 @@ func TestProductionMeasurements(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Opt-in real-terminal stats layout measurements at 10k items (design.md §11).
+// Measures warm first frame (<= 100 ms budget) and held-j scrolling at 40 Hz.
+func TestStatsMeasurements(t *testing.T) {
+	if os.Getenv("BL_TUI_MEASURE") == "" {
+		return
+	}
+	testkit.Isolate(t)
+	root := filepath.Join(t.TempDir(), "project")
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := fixtures.Generate(root, 10000, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Warm the native SQLite cache once before measuring.
+	warm, _ := performanceChild(t, root, cache, "", "")
+	perfReady(t, warm)
+	_ = warm.Write("q")
+	_ = warm.WaitExit(5 * time.Second)
+
+	// Measure first frame with warm inputs (uncached stats aggregation on fresh child, n=20).
+	firstFrames := make([]time.Duration, 20)
+	for i := range firstFrames {
+		s, _ := performanceChild(t, root, cache, "", "")
+		perfReady(t, s)
+		s.Reset()
+		start := time.Now()
+		if err := s.Write("I"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.WaitFor("stats=true", 5*time.Second); err != nil {
+			t.Fatalf("sample %d stats first frame: %v", i, err)
+		}
+		firstFrames[i] = time.Since(start)
+		_ = s.Write("q")
+		_ = s.WaitExit(5 * time.Second)
+	}
+	t.Logf("10k stats layout first frame (warm inputs) n=20 p95=%s", percentile(firstFrames))
+
+	// Measure held-j (40 Hz x 5 s = 200 keys) in stats layout on 10k items.
+	// Use 120x14 PTY on 12w window so the stats pane overflows vertically and scrolls.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProductionPerformanceChild$", "-test.timeout=10m")
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "BL_TUI_PERF_ROOT="+root, "XDG_CACHE_HOME="+cache)
+	s, err := ptytest.Start(cmd, 120, 14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	perfReady(t, s)
+	if _, err := s.KeyToOutput("I", "stats=true", 5*time.Second); err != nil {
+		t.Fatalf("enter stats: %v", err)
+	}
+	// Cycle to 12w window for 12 bucket rows (> 14-row viewport).
+	if _, err := s.KeyToOutput("=", "stats · 12w", 5*time.Second); err != nil {
+		t.Fatalf("cycle 12w: %v", err)
+	}
+	if err := s.WaitFor("stats=true", 5*time.Second); err != nil {
+		t.Fatalf("12w ready: %v", err)
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	start := time.Now()
+	for range 200 {
+		<-ticker.C
+		if err := s.Write("j"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ticker.Stop()
+	release := time.Now()
+	// Confirm scrolling actually moved past 0 and an immediate gg after 200 held j's
+	// lands with no accumulated lag.
+	if err := s.WaitGone("scroll=0000", 5*time.Second); err != nil {
+		t.Fatalf("held j did not scroll stats pane: %v", err)
+	}
+	s.Reset()
+	postRelease := time.Now()
+	if err := s.Write("gg"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WaitFor("scroll=0000", 5*time.Second); err != nil {
+		t.Fatalf("post-held-j gg: %v", err)
+	}
+	t.Logf("10k stats held j 40Hz keys=200 duration=%s release-to-gg=%s", release.Sub(start), time.Since(postRelease))
+	_ = s.Write("q")
+	_ = s.WaitExit(5 * time.Second)
 }
