@@ -239,6 +239,20 @@ mise exec go -- go test ./internal/engine -run '^$' -bench '^BenchmarkStats(10|5
 | `BenchmarkStats10k` with timelines loaded (n=20 p95, budget ≤ 30 ms) | 2.90 ms |
 | `BenchmarkStats50k` with timelines loaded (n=20 p95, budget ≤ 80 ms) | 14.85 ms |
 
+### Git activity
+
+Default-branch activity reads (`git log --no-merges --numstat --use-mailmap`,
+cached by repository and head commit, incremental `OLD..NEW`, BL-233):
+
+```sh
+mise exec go -- go test ./internal/engine -run '^$' -bench '^BenchmarkActivityThisRepo$' -benchtime=5x -count=1
+```
+
+| Measurement | Result |
+| --- | ---: |
+| This repository, first read (cold cache, 12w window) | 332.4 ms |
+| This repository, incremental read (+1 commit, 12w window) | 21.3 ms |
+
 ## Remote sync
 
 A GitHub source refreshes with a change window between hourly reconciliations

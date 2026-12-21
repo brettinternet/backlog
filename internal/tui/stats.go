@@ -154,7 +154,9 @@ func (m *Model) receiveStats(msg statsResultMsg) {
 	if m.hasWorkspace() {
 		scope = m.scopeProject()
 	}
-	if report.Flow.Status != stats.StatusPartial || report.Flow.Reason != engine.StatsTimelineLoadingReason {
+	loadingFlow := report.Flow.Status == stats.StatusPartial && report.Flow.Reason == engine.StatsTimelineLoadingReason
+	loadingActivity := report.Activity.Status == stats.StatusPartial && report.Activity.Reason == engine.StatsActivityLoadingReason
+	if !loadingFlow && !loadingActivity {
 		m.statsCache[statsCacheKey{
 			generation: msg.Generation,
 			changes:    m.changes,
@@ -632,17 +634,19 @@ func renderActivityBuckets(w stats.Window, repo stats.RepoStats, t theme) []stri
 	}
 	maxCommits := maxInts(repo.Commits)
 	numW := max(2, len(formatInt(maxCommits)))
+	addW := max(7, len(formatInt(maxInts(repo.Added))))
+	remW := max(7, len(formatInt(maxInts(repo.Removed))))
 	const barWidth = 12
 	dateHeader := "Week to"
 	if w.Bucket == stats.BucketDay {
 		dateHeader = "Day"
 	}
 	out := make([]string, 0, len(w.Buckets)+1)
-	out = append(out, "   "+t.muted.render(cell(dateHeader, 10)+cell("Commits", barWidth+2+numW)+"  "+padLeft("Added", 7)+"  "+padLeft("Removed", 7)))
+	out = append(out, "   "+t.muted.render(cell(dateHeader, 10)+cell("Commits", barWidth+2+numW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
 	for i, b := range w.Buckets {
 		c := sliceAt(repo.Commits, i)
 		bar := padBar(renderBar(c, maxCommits, barWidth, t.accent), barWidth)
-		out = append(out, "   "+cell(formatBucketDate(b), 10)+bar+"  "+padLeft(formatInt(c), numW)+"  "+padLeft(formatInt(sliceAt(repo.Added, i)), 7)+"  "+padLeft(formatInt(sliceAt(repo.Removed, i)), 7))
+		out = append(out, "   "+cell(formatBucketDate(b), 10)+bar+"  "+padLeft(formatInt(c), numW)+"  "+padLeft(formatInt(sliceAt(repo.Added, i)), addW)+"  "+padLeft(formatInt(sliceAt(repo.Removed, i)), remW))
 	}
 	return out
 }
@@ -652,11 +656,17 @@ func renderActivityAuthors(authors []stats.CommitStats, t theme) []string {
 		return nil
 	}
 	const nameW = 14
+	commitsW, addW, remW := 7, 7, 7
+	for _, a := range authors {
+		commitsW = max(commitsW, len(formatInt(a.Commits)))
+		addW = max(addW, len(formatInt(a.Added)))
+		remW = max(remW, len(formatInt(a.Removed)))
+	}
 	out := make([]string, 0, len(authors)+1)
-	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Commits", 7)+"  "+padLeft("Added", 7)+"  "+padLeft("Removed", 7)))
+	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Commits", commitsW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
 	for _, a := range authors {
 		name := formatPersonLabel(a.Name, a.Me, false, nameW, t)
-		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Commits), 7)+"  "+padLeft(formatInt(a.Added), 7)+"  "+padLeft(formatInt(a.Removed), 7))
+		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Commits), commitsW)+"  "+padLeft(formatInt(a.Added), addW)+"  "+padLeft(formatInt(a.Removed), remW))
 	}
 	return out
 }

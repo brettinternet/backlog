@@ -157,6 +157,11 @@ func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, sin
 			return loadReviewsPanel(rctx, cfg, w, now), nil
 		}
 	}
+	if panels.Activity == nil {
+		panels.Activity = func(actx context.Context) (stats.ActivityPanel, error) {
+			return loadActivityPanel(actx, cfg, w, activityOptions{}), nil
+		}
+	}
 
 	if cfg.Workspace != nil {
 		return loadWorkspaceStats(ctx, cfg, applied, appliedText, w, now, panels)

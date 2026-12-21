@@ -364,3 +364,81 @@ func BenchmarkTimeline10k(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkActivityThisRepo measures first (cold cache) and incremental
+// (+1 commit) Git activity reads on this repository for docs/benchmarks.md.
+func BenchmarkActivityThisRepo(b *testing.B) {
+	wd, err := os.Getwd()
+	if err != nil {
+		b.Fatal(err)
+	}
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	if _, err := os.Stat(filepath.Join(repoRoot, "backlog.yaml")); err != nil {
+		b.Skip("not running inside backlog repository")
+	}
+
+	b.Run("first", func(b *testing.B) {
+		paths, err := project.UserPaths()
+		if err != nil {
+			b.Fatal(err)
+		}
+		cfg, err := project.Resolve(paths, repoRoot, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		now := time.Now()
+		w, err := stats.NewWindow(now, 12*7*24*time.Hour)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for b.Loop() {
+			cfg.Paths.CacheDir = b.TempDir()
+			panel := loadActivityPanel(context.Background(), cfg, w, activityOptions{})
+			if panel.Status != stats.StatusOK || len(panel.Repos) != 1 {
+				b.Fatalf("unexpected activity panel: %+v", panel)
+			}
+		}
+	})
+
+	b.Run("incremental", func(b *testing.B) {
+		clone := filepath.Join(b.TempDir(), "repo")
+		runGitBench(b, filepath.Dir(clone), time.Time{}, "clone", "--local", "--no-hardlinks", repoRoot, clone)
+		paths, err := project.UserPaths()
+		if err != nil {
+			b.Fatal(err)
+		}
+		cfg, err := project.Resolve(paths, clone, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		cfg.Paths.CacheDir = b.TempDir()
+		now := time.Now().UTC().Truncate(time.Second)
+		w, err := stats.NewWindow(now, 12*7*24*time.Hour)
+		if err != nil {
+			b.Fatal(err)
+		}
+		// Warm first read.
+		_ = loadActivityPanel(context.Background(), cfg, w, activityOptions{})
+
+		b.ResetTimer()
+		i := 0
+		for b.Loop() {
+			b.StopTimer()
+			i++
+			at := now.Add(time.Duration(i) * time.Minute)
+			p := filepath.Join(clone, "bench_activity.txt")
+			if err := os.WriteFile(p, []byte(fmt.Sprintf("line %d\n", i)), 0o600); err != nil {
+				b.Fatal(err)
+			}
+			runGitBench(b, clone, at, "add", "bench_activity.txt")
+			runGitBench(b, clone, at, "commit", "-m", fmt.Sprintf("bench activity %d", i))
+			wInc, _ := stats.NewWindow(at, 12*7*24*time.Hour)
+			b.StartTimer()
+
+			panel := loadActivityPanel(context.Background(), cfg, wInc, activityOptions{})
+			if panel.Status != stats.StatusOK || len(panel.Repos) != 1 {
+				b.Fatalf("unexpected incremental activity panel: %+v", panel)
+			}
+		}
+	})
+}

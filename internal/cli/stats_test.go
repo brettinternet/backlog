@@ -483,3 +483,114 @@ func TestStatsCLIFlowTimelineJSON(t *testing.T) {
 		t.Errorf("7d forecast = %+v, want nil (< 4 week buckets)", env7.Data.Flow.Forecast)
 	}
 }
+
+// Catches bl stats --json and text output regressing on Activity metrics over a
+// generated Git repository with .mailmap, binary files, user.email ("me"), and
+// commit-count author sorting (never sorting by lines).
+func TestStatsCLIActivityMailmapBinaryAndText(t *testing.T) {
+	testkit.Isolate(t)
+	root := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	day := 24 * time.Hour
+
+	gitCmd := func(at time.Time, authorName, authorEmail string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root, "-c", "commit.gpgSign=false"}, args...)...)
+		env := append(os.Environ(),
+			"GIT_AUTHOR_NAME="+authorName,
+			"GIT_AUTHOR_EMAIL="+authorEmail,
+			"GIT_COMMITTER_NAME="+authorName,
+			"GIT_COMMITTER_EMAIL="+authorEmail,
+		)
+		if !at.IsZero() {
+			ts := at.UTC().Format(time.RFC3339)
+			env = append(env, "GIT_AUTHOR_DATE="+ts, "GIT_COMMITTER_DATE="+ts)
+		}
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	gitCmd(time.Time{}, "Init", "init@example.com", "init", "-b", "main")
+	gitCmd(time.Time{}, "Init", "init@example.com", "config", "user.email", "bob@example.com")
+	gitCmd(time.Time{}, "Init", "init@example.com", "config", "user.name", "Bob")
+
+	if err := os.MkdirAll(filepath.Join(root, "items"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(root, "backlog.yaml"),
+		"version: 1\nproject: {id: actdemo}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\n"+
+			"statuses: [{key: todo, name: To Do, category: todo}, {key: done, name: Done, category: done}]\n")
+	put(t, filepath.Join(root, ".mailmap"), "Bob <bob@example.com> <bob-alias@example.com>\n")
+	put(t, filepath.Join(root, "code.txt"), "a\nb\nc\n")
+	if err := os.WriteFile(filepath.Join(root, "img.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(now.Add(-10*day), "Bob Alias", "bob-alias@example.com", "add", "backlog.yaml", ".mailmap", "code.txt", "img.bin")
+	gitCmd(now.Add(-10*day), "Bob Alias", "bob-alias@example.com", "commit", "-m", "c1: bob alias + binary")
+
+	put(t, filepath.Join(root, "code.txt"), "a\nb-mod\nc\nd\n")
+	gitCmd(now.Add(-2*day), "Bob", "bob@example.com", "add", "code.txt")
+	gitCmd(now.Add(-2*day), "Bob", "bob@example.com", "commit", "-m", "c2: bob edit")
+
+	// Alice has 1 commit with 30 lines (more lines than Bob, fewer commits -> must sort AFTER Bob).
+	var lines strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&lines, "line %d\n", i)
+	}
+	put(t, filepath.Join(root, "alice.txt"), lines.String())
+	gitCmd(now.Add(-1*day), "Alice", "alice@example.com", "add", "alice.txt")
+	gitCmd(now.Add(-1*day), "Alice", "alice@example.com", "commit", "-m", "c3: alice large commit")
+
+	code, out, stderr := run("-C", root, "stats", "--since", "4w", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("stats json failed: %d %s", code, stderr)
+	}
+	var env struct {
+		Data stats.Report `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	act := env.Data.Activity
+	if act.Status != stats.StatusOK || len(act.Repos) != 1 {
+		t.Fatalf("activity = %+v", act)
+	}
+	repo := act.Repos[0]
+	if repo.Branch != "main" {
+		t.Errorf("branch = %q, want main", repo.Branch)
+	}
+	// Total commits = 3; binary file added 0 lines; c1 added backlog.yaml(4)+.mailmap(1)+code.txt(3)=8,
+	// c2 added 2 removed 1, c3 added 30 removed 0 -> total added = 40, removed = 1.
+	totalCommits, totalAdded, totalRemoved := 0, 0, 0
+	for i := range repo.Commits {
+		totalCommits += repo.Commits[i]
+		totalAdded += repo.Added[i]
+		totalRemoved += repo.Removed[i]
+	}
+	if totalCommits != 3 || totalAdded != 40 || totalRemoved != 1 {
+		t.Errorf("bucket totals = commits:%d +%d -%d, want 3 +40 -1", totalCommits, totalAdded, totalRemoved)
+	}
+	if len(repo.Authors) != 2 {
+		t.Fatalf("authors = %+v, want 2 mailmap-resolved authors", repo.Authors)
+	}
+	// Bob (2 commits, +10 -1, me=true) MUST precede Alice (1 commit, +30 -0).
+	if repo.Authors[0].Name != "Bob" || !repo.Authors[0].Me || repo.Authors[0].Commits != 2 || repo.Authors[0].Added != 10 || repo.Authors[0].Removed != 1 {
+		t.Errorf("authors[0] = %+v, want Bob me commits=2 +10 -1", repo.Authors[0])
+	}
+	if repo.Authors[1].Name != "Alice" || repo.Authors[1].Me || repo.Authors[1].Commits != 1 || repo.Authors[1].Added != 30 || repo.Authors[1].Removed != 0 {
+		t.Errorf("authors[1] = %+v, want Alice commits=1 +30 -0", repo.Authors[1])
+	}
+
+	// Text output includes Activity header with branch, bucket table, and author table with "me".
+	codeT, outT, errT := run("-C", root, "stats", "--since", "4w")
+	if codeT != 0 || errT != "" {
+		t.Fatalf("stats text failed: %d %s", codeT, errT)
+	}
+	for _, want := range []string{"Activity · main", "3 commits", "COMMITS", "ADDED", "REMOVED", "Bob  me", "Alice"} {
+		if !strings.Contains(outT, want) {
+			t.Errorf("text output missing %q:\n%s", want, outT)
+		}
+	}
+}

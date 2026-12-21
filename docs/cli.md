@@ -112,6 +112,16 @@ spaces.
   `partial` during backfill and `stale` with cached rows after a failed refresh.
   On GitLab it reports list-derived numbers and `partial` for reviewers with a
   reason.
+- `activity` reads each repository's default branch with one bounded
+  `git log --no-merges --numstat` in the D43 Git environment (bounded to the
+  window and 20,000 commits), cached in the disposable XDG cache by repository
+  and head commit, incremental (`OLD..NEW`) when the head advances, and rebuilt
+  on a non-descendant head. It reports per-bucket `commits`, `added`, and
+  `removed` by author time (binary files add to neither line count), and
+  mailmap-resolved `authors` keyed by email, shown by name, sorted by commits
+  descending (never by lines), with the viewer's `user.email` flagged `me`.
+  Truncated reads report `partial`; projects without a Git repository or
+  default branch report `unavailable`.
 - `agents` reads this host's event log once per request (`hooks.Log.VisitSince`,
   starting no Worklease process) for matched items that transitioned into a
   `done` category in the window: `host`, `closed`, `unknown`, `sessions`
@@ -150,8 +160,18 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "pastP85": 3,
     "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9}
   },
-  "reviews": {"status": "unavailable", "reason": "not-implemented"},
-  "activity": {"status": "unavailable", "reason": "not-implemented"},
+  "reviews": {"status": "unavailable", "reason": "no forge configured"},
+  "activity": {
+    "status": "ok",
+    "repos": [{
+      "name": "acme/app",
+      "branch": "main",
+      "commits": [41, 33, 53, 59],
+      "added": [3210, 2087, 4932, 1831],
+      "removed": [1104, 640, 2415, 751],
+      "authors": [{"name": "bob", "me": true, "commits": 97, "added": 6480, "removed": 2950}]
+    }]
+  },
   "agents": {
     "status": "ok",
     "host": "studio",

@@ -555,24 +555,33 @@ func TestStatsWorkerTimelinePartialThenComplete(t *testing.T) {
 		t.Fatal("timed out waiting for immediate partial first frame")
 	}
 
-	// Unblock Git; second result arrives for the same request with ok + closed/lead/cycle.
+	// Unblock Git; wait for the completed timeline result for the same request
+	// (an independent Activity refresh may publish an intermediate update first).
 	close(gate)
-	select {
-	case second := <-worker.Results():
-		if second.Request != reqID || second.Error != nil {
-			t.Fatalf("second result = %+v", second)
+	deadline := time.After(5 * time.Second)
+	var second StatsResult
+	for {
+		select {
+		case second = <-worker.Results():
+			if second.Request != reqID || second.Error != nil {
+				t.Fatalf("result = %+v", second)
+			}
+			if second.Report.Flow.Reason == StatsTimelineLoadingReason {
+				continue
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for completed timeline stats result")
 		}
-		if second.Report.Flow.Status != stats.StatusOK {
-			t.Fatalf("second flow = status:%q reason:%q, want ok", second.Report.Flow.Status, second.Report.Flow.Reason)
-		}
-		if !slices.Equal(second.Report.Flow.Closed, []int{0, 0, 0, 1}) {
-			t.Errorf("second closed = %v, want [0 0 0 1]", second.Report.Flow.Closed)
-		}
-		if second.Report.Flow.Cycle == nil || second.Report.Flow.Cycle.N != 1 || *second.Report.Flow.Cycle.P50 != 2*86400 {
-			t.Errorf("second cycle = %+v, want n=1 p50=2d", second.Report.Flow.Cycle)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for completed timeline stats result")
+		break
+	}
+	if second.Report.Flow.Status != stats.StatusOK {
+		t.Fatalf("second flow = status:%q reason:%q, want ok", second.Report.Flow.Status, second.Report.Flow.Reason)
+	}
+	if !slices.Equal(second.Report.Flow.Closed, []int{0, 0, 0, 1}) {
+		t.Errorf("second closed = %v, want [0 0 0 1]", second.Report.Flow.Closed)
+	}
+	if second.Report.Flow.Cycle == nil || second.Report.Flow.Cycle.N != 1 || *second.Report.Flow.Cycle.P50 != 2*86400 {
+		t.Errorf("second cycle = %+v, want n=1 p50=2d", second.Report.Flow.Cycle)
 	}
 }
 
@@ -633,14 +642,24 @@ func TestStatsWorkerTimelineTimeoutNoSpin(t *testing.T) {
 		t.Fatal("timed out waiting for first partial result")
 	}
 
-	// Second result: partial with "read timed out", NOT spinning.
-	select {
-	case second := <-worker.Results():
-		if second.Request != reqID || second.Report.Flow.Status != stats.StatusPartial || !strings.Contains(second.Report.Flow.Reason, "timed out") {
-			t.Fatalf("second = status:%q reason:%q, want partial timed out", second.Report.Flow.Status, second.Report.Flow.Reason)
+	// Subsequent result: partial with "read timed out", NOT spinning.
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case second := <-worker.Results():
+			if second.Request != reqID {
+				t.Fatalf("second = %+v", second)
+			}
+			if second.Report.Flow.Reason == StatsTimelineLoadingReason {
+				continue
+			}
+			if second.Report.Flow.Status != stats.StatusPartial || !strings.Contains(second.Report.Flow.Reason, "timed out") {
+				t.Fatalf("second = status:%q reason:%q, want partial timed out", second.Report.Flow.Status, second.Report.Flow.Reason)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for timed-out partial result")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for timed-out partial result")
+		break
 	}
 
 	time.Sleep(100 * time.Millisecond)

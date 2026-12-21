@@ -357,3 +357,154 @@ func FirstSeen(reflog string) time.Time {
 	}
 	return time.Unix(seconds, 0).UTC()
 }
+
+// DefaultBranch resolves the repository's default branch from .git without
+// starting Git: origin's HEAD, else main, else master, preferring the local
+// branch ref over origin's remote-tracking ref.
+func DefaultBranch(commonDir string) (branch, ref, head string, err error) {
+	if commonDir == "" {
+		return "", "", "", nil
+	}
+	heads, err := Refs(commonDir, "refs/heads/")
+	if err != nil {
+		return "", "", "", err
+	}
+	remotes, err := Refs(commonDir, "refs/remotes/")
+	if err != nil {
+		return "", "", "", err
+	}
+	if target := SymbolicTarget(commonDir, "refs/remotes/origin/HEAD"); target != "" {
+		branch = strings.TrimPrefix(target, "refs/remotes/origin/")
+	} else {
+		for _, name := range []string{"main", "master"} {
+			if heads["refs/heads/"+name] != "" || remotes["refs/remotes/origin/"+name] != "" {
+				branch = name
+				break
+			}
+		}
+	}
+	if branch == "" {
+		return "", "", "", nil
+	}
+	ref = "refs/heads/" + branch
+	head = heads[ref]
+	if head == "" {
+		ref = "refs/remotes/origin/" + branch
+		head = remotes[ref]
+	}
+	if head == "" {
+		return "", "", "", nil
+	}
+	return branch, ref, head, nil
+}
+
+// UserEmail reads user.email for the repository without starting Git, checking
+// worktree config, repository config, XDG git config, and ~/.gitconfig in
+// precedence order. Includes are not followed.
+func UserEmail(d project.Discovery) string {
+	var candidates []string
+	if d.GitDir != "" {
+		candidates = append(candidates, filepath.Join(d.GitDir, "config.worktree"))
+	}
+	if d.CommonDir != "" {
+		candidates = append(candidates, filepath.Join(d.CommonDir, "config"))
+	}
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		candidates = append(candidates, filepath.Join(xdg, "git", "config"))
+	} else if home := os.Getenv("HOME"); home != "" {
+		candidates = append(candidates, filepath.Join(home, ".config", "git", "config"))
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		candidates = append(candidates, filepath.Join(home, ".gitconfig"))
+	}
+	for _, path := range candidates {
+		if v := readConfigKey(path, "user", "email"); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func readConfigKey(path, wantSection, wantKey string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 4096), 256<<10)
+	section := ""
+	subsection := ""
+	value := ""
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			end := strings.Index(line, "]")
+			if end < 0 {
+				continue
+			}
+			header := strings.TrimSpace(line[1:end])
+			sec, sub, _ := strings.Cut(header, " ")
+			section = strings.ToLower(strings.TrimSpace(sec))
+			subsection = strings.TrimSpace(sub)
+			if subsection == "" {
+				if s, sub2, ok := strings.Cut(section, "."); ok {
+					section, subsection = s, sub2
+				}
+			}
+			continue
+		}
+		if section != wantSection || subsection != "" {
+			continue
+		}
+		key, raw, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(key), wantKey) {
+			continue
+		}
+		if parsed := parseConfigValue(strings.TrimSpace(raw)); parsed != "" {
+			value = parsed
+		}
+	}
+	return value
+}
+
+func parseConfigValue(raw string) string {
+	var out strings.Builder
+	quoted, escaped := false, false
+	for _, r := range raw {
+		if escaped {
+			switch r {
+			case 'n':
+				out.WriteByte('\n')
+			case 't':
+				out.WriteByte('\t')
+			case 'b':
+				out.WriteByte('\b')
+			default:
+				out.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '"':
+			quoted = !quoted
+		case '#', ';':
+			if !quoted {
+				return strings.TrimSpace(out.String())
+			}
+			out.WriteRune(r)
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(out.String())
+}

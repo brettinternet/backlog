@@ -769,3 +769,39 @@ func TestStatsReviewDemandGatingAndFirstFrame(t *testing.T) {
 	}
 	close(forge.gate)
 }
+
+// Catches regressions in the TUI Activity panel mockup layout (branch in
+// header, side-by-side buckets and author table at >= 100 cols, "me" badge)
+// and header-only rendering when no Git repository is available.
+func TestStatsActivityPanelMockupAndUnavailable(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	lines := renderStatsReport(r, 120, newTheme(true, false, nil, nil))
+	out := strings.Join(lines, "\n")
+
+	for _, want := range []string{"Activity · main", "186 commits", "bob  me", "3,210", "6,480"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("Activity panel missing %q:\n%s", want, out)
+		}
+	}
+	foundSideBySide := false
+	for _, line := range lines {
+		if strings.Contains(line, "Week to") && strings.Contains(line, "Commits") && strings.Contains(line, "Author") {
+			foundSideBySide = true
+			break
+		}
+	}
+	if !foundSideBySide {
+		t.Fatalf("expected Activity bucket chart beside Author table at 120 cols:\n%s", out)
+	}
+
+	r.Activity = stats.UnavailableActivity("no git repository")
+	unavailLines := renderStatsReport(r, 120, newTheme(true, false, nil, nil))
+	unavailOut := strings.Join(unavailLines, "\n")
+	if !strings.Contains(unavailOut, "Activity") || !strings.Contains(unavailOut, "unavailable · no git repository") {
+		t.Fatalf("unavailable Activity missing header/reason:\n%s", unavailOut)
+	}
+	if strings.Contains(unavailOut, "186 commits") || strings.Contains(unavailOut, "6,480") {
+		t.Fatalf("unavailable Activity must render header alone:\n%s", unavailOut)
+	}
+}
