@@ -16,7 +16,7 @@ func Sanitize(value string) string {
 			return -1
 		}
 		return r
-	}, ansi.Strip(value))
+	}, ansi.Strip(SanitizeStyled(value)))
 }
 
 // SanitizeStyled keeps only SGR color and attribute sequences, as produced by
@@ -29,7 +29,63 @@ func SanitizeStyled(value string) string {
 		c := value[i]
 		if c != 0x1b {
 			r, size := utf8.DecodeRuneInString(value[i:])
-			if r == utf8.RuneError && size == 1 || unicode.IsControl(r) && r != '\n' && r != '\t' {
+			if r == utf8.RuneError && size == 1 {
+				i += size
+				continue
+			}
+			c1 := r
+			switch r {
+			case '\u009b': // 8-bit CSI
+				j := i + size
+				params := true
+				for j < len(value) {
+					r, next := utf8.DecodeRuneInString(value[j:])
+					if r >= 0x30 && r <= 0x3f {
+						params = params && (r >= '0' && r <= '9' || r == ';' || r == ':')
+						j += next
+						continue
+					}
+					break
+				}
+				intermediate := j
+				for j < len(value) {
+					r, next := utf8.DecodeRuneInString(value[j:])
+					if r < 0x20 || r > 0x2f {
+						break
+					}
+					j += next
+				}
+				if j < len(value) {
+					r, next := utf8.DecodeRuneInString(value[j:])
+					if r >= 0x40 && r <= 0x7e {
+						if r == 'm' && params && intermediate == j {
+							b.WriteByte(0x1b)
+							b.WriteByte('[')
+							b.WriteString(value[i+size : j+next])
+						}
+						j += next
+					}
+				}
+				i = j
+				continue
+			case '\u0090', '\u0098', '\u009d', '\u009e', '\u009f': // 8-bit string controls
+				j := i + size
+				for j < len(value) {
+					r, next := utf8.DecodeRuneInString(value[j:])
+					if r == '\u009c' || c1 == '\u009d' && r == '\x07' {
+						j += next
+						break
+					}
+					if r == 0x1b && j+1 < len(value) && value[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j += next
+				}
+				i = j
+				continue
+			}
+			if unicode.IsControl(r) && r != '\n' && r != '\t' {
 				i += size
 				continue
 			}
