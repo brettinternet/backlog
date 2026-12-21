@@ -344,7 +344,7 @@ func eventItemData(item model.Item) map[string]any {
 	typ := v.Type()
 	for n := 0; n < v.NumField(); n++ {
 		name := typ.Field(n).Name
-		if name == "Edges" || name == "Sprint" && item.Sprint == "" {
+		if name == "Edges" || name == "Started" || name == "Closed" || name == "Sprint" && item.Sprint == "" {
 			continue
 		}
 		name = eventFieldName(name)
@@ -369,7 +369,7 @@ func itemChanges(before, after model.Item) map[string]hooks.Change {
 	typ := a.Type()
 	for n := 0; n < a.NumField(); n++ {
 		name := typ.Field(n).Name
-		if name == "Version" || name == "Ref" || name == "Edges" || name == "Children" || name == "Blocks" {
+		if name == "Version" || name == "Ref" || name == "Edges" || name == "Children" || name == "Blocks" || name == "Started" || name == "Closed" {
 			continue
 		}
 		if !reflect.DeepEqual(a.Field(n).Interface(), b.Field(n).Interface()) {

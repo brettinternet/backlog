@@ -117,6 +117,15 @@ sprint starting is seen without an issue update. If the Agile API fails, the
 `jira-agile-unavailable` warning is reported and sprint states come from issues.
 Sprint keys are `SITE/sprint/ID`.
 
+### Flow stats
+
+Search and single-issue reads carry `resolutiondate` in the existing field list
+at no extra request. [Flow](stats.md#flow) uses it for closed per bucket and
+lead time; Jira issues expose no start time on the issue fields, so cycle time
+is `unknown`, and time in status is unavailable, making Flow `partial` naming
+the source when Jira items are in the population. `resolutiondate` stays out of
+item versions and the frozen `--json` item shape.
+
 ## Activity
 
 History (`bl history`, the TUI History tab) adds the issue changelog,

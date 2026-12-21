@@ -429,8 +429,8 @@ func TestComputeFlowWithTimelinesMetricsAndUnknowns(t *testing.T) {
 		t.Fatal(err)
 	}
 	flow := BuildFlow(samples)
-	if flow.Status != StatusOK {
-		t.Fatalf("status = %q reason=%q, want ok", flow.Status, flow.Reason)
+	if flow.Status != StatusPartial || flow.Reason != "no time in status for remote" {
+		t.Fatalf("status = %q reason=%q, want partial (no time in status for remote)", flow.Status, flow.Reason)
 	}
 	// Week 3: BL-1 (1 closed). Week 4: BL-2, BL-3, BL-6 (3 closed, 1 canceled).
 	if !slices.Equal(flow.Closed, []int{0, 0, 1, 3}) {
@@ -544,5 +544,111 @@ func TestComputeFlowForecastRules(t *testing.T) {
 	})
 	if fZeroMedian.Forecast != nil {
 		t.Errorf("zero-median forecast = %+v, want nil", fZeroMedian.Forecast)
+	}
+}
+
+func TestComputeFlowRemoteThreePointTimelines(t *testing.T) {
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	w, err := NewWindow(now, 28*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := []project.StatusConfig{
+		{Key: "todo", Name: "Todo", Category: "todo"},
+		{Key: "active", Name: "In Progress", Category: "active"},
+		{Key: "done", Name: "Done", Category: "done"},
+		{Key: "canceled", Name: "Canceled", Category: "canceled"},
+	}
+
+	snap := query.Snapshot{
+		Now:      now,
+		Settings: project.Settings{Statuses: statuses},
+		States: map[model.Ref]query.State{
+			{Source: "linear", ID: "ENG-2"}: {Archived: true},
+		},
+		Items: []model.Item{
+			// Native item with full timeline: lead 4d, cycle 1d, closed week 3.
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "done", Category: model.Done, Created: now.Add(-14 * day), Updated: now.Add(-10 * day)},
+			// Linear done item: lead 3d, cycle 1d, closed week 4.
+			{Ref: model.Ref{Source: "linear", ID: "ENG-1"}, Status: "done", Category: model.Done, Created: now.Add(-4 * day), Started: now.Add(-2 * day), Closed: now.Add(-1 * day), Updated: now.Add(-1 * day)},
+			// Linear archived canceled item (Category forced to Backlog by adapter, stateType=canceled): lead 5d, cycle 2d, closed week 4.
+			{Ref: model.Ref{Source: "linear", ID: "ENG-2"}, Status: "canceled", Category: model.Backlog, Created: now.Add(-7 * day), Started: now.Add(-4 * day), Closed: now.Add(-2 * day), Updated: now.Add(-2 * day), Fields: map[string]any{"stateType": "canceled"}},
+			// Linear active item started 5d ago (> cycle p85 of 2d -> counts in pastP85).
+			{Ref: model.Ref{Source: "linear", ID: "ENG-3"}, Status: "active", Category: model.Active, Created: now.Add(-6 * day), Started: now.Add(-5 * day), Updated: now.Add(-5 * day)},
+			// GitHub closed issue: lead 6d, no start -> cycle unknown, closed week 4.
+			{Ref: model.Ref{Source: "gh", ID: "12"}, Status: "done", Category: model.Done, Created: now.Add(-8 * day), Closed: now.Add(-2 * day), Updated: now.Add(-2 * day)},
+			// Jira closed issue with missing resolutiondate: MUST be unknown, never timed by Updated.
+			{Ref: model.Ref{Source: "jira", ID: "1001"}, Status: "done", Category: model.Done, Created: now.Add(-5 * day), Updated: now.Add(-1 * day)},
+			// Reopened GitHub issue (open, zero Closed): must not count as closed.
+			{Ref: model.Ref{Source: "gh", ID: "13"}, Status: "todo", Category: model.Todo, Created: now.Add(-9 * day), Updated: now.Add(-1 * day)},
+		},
+	}
+
+	timelines := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"BL-1": {
+					{Time: now.Add(-14 * day), Status: "todo"},
+					{Time: now.Add(-11 * day), Status: "active"},
+					{Time: now.Add(-10 * day), Status: "done"},
+				},
+			},
+		},
+		"linear": {Full: false},
+		"gh":     {Full: false},
+		"jira":   {Full: false},
+	}
+
+	// Mixed population: native + remote merge; Flow is partial naming each remote source.
+	samples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, timelines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+	if flow.Status != StatusPartial {
+		t.Fatalf("mixed status = %q, want partial", flow.Status)
+	}
+	wantReason := "no time in status for gh; no time in status for jira; no time in status for linear"
+	if flow.Reason != wantReason {
+		t.Errorf("mixed reason = %q, want %q", flow.Reason, wantReason)
+	}
+	// Week 3: BL-1 (1). Week 4: ENG-1, ENG-2, gh:12 (3 closed, 1 canceled). jira:1001 has no close time -> not in closed.
+	if !slices.Equal(flow.Closed, []int{0, 0, 1, 3}) {
+		t.Errorf("closed = %v, want [0 0 1 3]", flow.Closed)
+	}
+	if !slices.Equal(flow.Canceled, []int{0, 0, 0, 1}) {
+		t.Errorf("canceled = %v, want [0 0 0 1]", flow.Canceled)
+	}
+	// Lead samples: [3d, 4d, 5d, 6d] -> n=4, unknown=1 (jira:1001), p50=4d, p85=6d.
+	if flow.Lead == nil || flow.Lead.N != 4 || flow.Lead.Unknown != 1 || *flow.Lead.P50 != 4*86400 || *flow.Lead.P85 != 6*86400 {
+		t.Errorf("lead = %+v, want n=4 unknown=1 p50=4d p85=6d", flow.Lead)
+	}
+	// Cycle samples: [1d, 1d, 2d] -> n=3, unknown=2 (gh:12 no start + jira:1001 no close), p50=1d, p85=2d.
+	if flow.Cycle == nil || flow.Cycle.N != 3 || flow.Cycle.Unknown != 2 || *flow.Cycle.P50 != 86400 || *flow.Cycle.P85 != 2*86400 {
+		t.Errorf("cycle = %+v, want n=3 unknown=2 p50=1d p85=2d", flow.Cycle)
+	}
+	// Past p85: ENG-3 (active 5d > 2d) -> 1.
+	if flow.PastP85 == nil || *flow.PastP85 != 1 {
+		t.Errorf("pastP85 = %v, want 1", flow.PastP85)
+	}
+	// Time in status comes only from native tasks (BL-1: todo 3d, active 1d).
+	if len(flow.InStatus) != 2 || flow.InStatus[0].Status != "todo" || flow.InStatus[0].N != 1 || flow.InStatus[1].Status != "active" || flow.InStatus[1].N != 1 {
+		t.Errorf("inStatus = %+v, want todo(1) and active(1)", flow.InStatus)
+	}
+
+	// Native-only query excludes remote sources from the population -> status ok, no partial reason.
+	nativeOnly, err := query.Parse("source:tasks", query.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeSamples, err := ComputeFlowWithTimelines(context.Background(), snap, nativeOnly, w, now, timelines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeFlow := BuildFlow(nativeSamples)
+	if nativeFlow.Status != StatusOK || nativeFlow.Reason != "" {
+		t.Errorf("native-only status = %q reason = %q, want ok with empty reason", nativeFlow.Status, nativeFlow.Reason)
 	}
 }

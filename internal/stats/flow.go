@@ -131,6 +131,7 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 
 	var undeclared map[string]StatusCount
 	var undeclaredInStatus map[string]*StatusDistSamples
+	var noFullTimelineSources map[string]bool
 	created := make([]int, len(w.Bounds))
 	var closed, canceled []int
 	var leadSamples, cycleSamples, activeAges []int64
@@ -207,9 +208,46 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 		}
 		srcTL, hasSrc := timelines[item.Ref.Source]
 		if !hasSrc || !srcTL.Full {
-			if item.Category == model.Done || item.Category == model.Canceled {
+			if !srcTL.Partial && item.Ref.Source != "" {
+				if noFullTimelineSources == nil {
+					noFullTimelineSources = map[string]bool{}
+				}
+				noFullTimelineSources[item.Ref.Source] = true
+			}
+			closedAt := item.Closed
+			if !closedAt.IsZero() && (archived || !isOpenCategory(item.Category)) {
+				if bucket := w.BucketIndex(closedAt); bucket >= 0 {
+					closed[bucket]++
+					canceledItem := item.Category == model.Canceled
+					if !canceledItem && archived {
+						if st, ok := item.Fields["stateType"].(string); ok && st == "canceled" {
+							canceledItem = true
+						}
+					}
+					if canceledItem {
+						canceled[bucket]++
+					}
+					if item.Created.IsZero() || closedAt.Before(item.Created) {
+						leadUnknown++
+					} else {
+						leadSamples = append(leadSamples, int64(closedAt.Sub(item.Created)/time.Second))
+					}
+					if item.Started.IsZero() || closedAt.Before(item.Started) {
+						cycleUnknown++
+					} else {
+						cycleSamples = append(cycleSamples, int64(closedAt.Sub(item.Started)/time.Second))
+					}
+				}
+			} else if item.Category == model.Done || item.Category == model.Canceled {
 				leadUnknown++
 				cycleUnknown++
+			}
+			if !archived && item.Category == model.Active && !item.Started.IsZero() {
+				age := int64(now.Sub(item.Started) / time.Second)
+				if age < 0 {
+					age = 0
+				}
+				activeAges = append(activeAges, age)
 			}
 			continue
 		}
@@ -319,6 +357,22 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 	}
 	if ctx.Err() != nil {
 		return FlowSamples{}, ctx.Err()
+	}
+
+	if len(noFullTimelineSources) > 0 {
+		partial = true
+		srcs := make([]string, 0, len(noFullTimelineSources))
+		for s := range noFullTimelineSources {
+			srcs = append(srcs, s)
+		}
+		slices.Sort(srcs)
+		for _, s := range srcs {
+			reason := "no time in status for " + s
+			if !slices.Contains(reasons, reason) {
+				reasons = append(reasons, reason)
+			}
+		}
+		slices.Sort(reasons)
 	}
 
 	if len(undeclared) > 0 {

@@ -136,6 +136,8 @@ type issue struct {
 	Labels          []string     `json:"labels"`
 	Created         time.Time    `json:"created_at"`
 	Updated         time.Time    `json:"updated_at"`
+	Started         time.Time    `json:"started_at"`
+	Closed          time.Time    `json:"closed_at"`
 	Dependencies    []dependency `json:"dependencies"`
 	DependencyCount int          `json:"dependency_count"`
 }
@@ -168,7 +170,7 @@ func (s *Source) Load(ctx context.Context, _ source.Cursor) (source.Delta, error
 	return delta, nil
 }
 func (s *Source) item(row issue, raw []byte) (model.Item, error) {
-	item := model.Item{Ref: model.Ref{Source: s.options.ID, ID: row.ID}, Title: row.Title, Type: row.Type, Status: row.Status, Description: row.Description, Notes: row.Notes, Labels: row.Labels, Created: row.Created, Updated: row.Updated}
+	item := model.Item{Ref: model.Ref{Source: s.options.ID, ID: row.ID}, Title: row.Title, Type: row.Type, Status: row.Status, Description: row.Description, Notes: row.Notes, Labels: row.Labels, Created: row.Created, Updated: row.Updated, Started: row.Started, Closed: row.Closed}
 	item.Category = s.options.Statuses[row.Status]
 	if item.Category == "" {
 		switch row.Status {

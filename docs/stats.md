@@ -1,7 +1,5 @@
 # Stats
 
-**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats`, MCP `stats`, and the TUI `stats` layout ship with the Flow panel and Git-derived status timelines for native and Backlog.md sources (`BL-228`, `BL-229`, `BL-231`), the Reviews panel (`BL-230`), the Activity panel (`BL-233`), and the Agents panel (`BL-234`); remote Flow times (`BL-232`) are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last task lands.
-
 Stats answer two questions about a backlog: what to expect from it, and where work waits. They are read-only and computed from sources each time. They are not engineering reporting: there is no score, no stored history, and no export beyond `--json`.
 
 ## Surfaces
@@ -107,7 +105,7 @@ Nothing is written to item files, every cache is disposable (D22), and no input 
 | --- | --- | --- | --- |
 | Items | The snapshot, archive included | None | Snapshot revision |
 | Status timeline, native and Backlog.md | `git log` of commits changing a `status:` line under the source directory, then one `git cat-file --batch` of those item files, parsed as items | One year, 20,000 commits | Source and head commit; a new head reads only `OLD..NEW`; a non-descendant head rebuilds |
-| Status times, remote | Fields on the existing list queries: Linear `startedAt`, `completedAt`, `canceledAt`; GitHub `closedAt`; Jira `resolutiondate` | None; no extra request | The source's remote cache |
+| Status times, remote and Beads | Fields on the existing list queries: Linear `startedAt`, `completedAt`, `canceledAt` (closed, lead, cycle); GitHub `closedAt` (closed, lead; cycle `unknown`); Jira `resolutiondate` (closed, lead; cycle `unknown`); Beads `started_at`, `closed_at` (closed, lead, cycle). No time in status; Flow reports `partial` naming each such source in the population | None; no extra request | The source's remote cache (none for Beads) |
 | Pull requests | The forge list (D43): up to 1,000 newest-updated, open, merged, and closed | `changes.MaxPulls` | `.pulls.json`, unchanged |
 | Review stats | One paged forge query over pull requests updated in the window: reviews, conversation comments, review requests, last ready-for-review time | The window and `changes.MaxPulls` | Beside `.pulls.json`, by pull request number and update time |
 | Activity | `git log --no-merges --numstat` of the default branch | The window, 20,000 commits | Repository and head commit |

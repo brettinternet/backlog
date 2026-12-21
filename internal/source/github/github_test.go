@@ -56,6 +56,7 @@ type fixture struct {
 	// override the fixed timestamps of issues and of issue 1's project item.
 	issueCount  int
 	updated     map[int]time.Time
+	closedAt    map[int]time.Time
 	itemUpdated time.Time
 	requests    int
 	// mutations records GraphQL follow-up and delete mutations by name with
@@ -208,7 +209,11 @@ func (f *fixture) row(n int) map[string]any {
 		item["project"] = map[string]string{"id": "PVT_test"}
 		projectItems = append(projectItems, item)
 	}
-	return map[string]any{"id": fmt.Sprint("I_", n), "number": n, "title": f.title, "body": f.body, "state": f.state, "stateReason": f.stateReason, "updatedAt": f.issueUpdated(n), "projectItems": nodes(projectItems), "repository": map[string]string{"nameWithOwner": "owner/repo"}, "labels": nodes(labels), "assignees": nodes(assignees), "blockedBy": nodes([]any{map[string]any{"id": "I_2", "number": 2, "repository": map[string]string{"nameWithOwner": "owner/repo"}}}), "subIssues": nodes([]any{}), "parent": map[string]any{"id": "I_2", "number": 2, "repository": map[string]string{"nameWithOwner": "owner/repo"}}}
+	row := map[string]any{"id": fmt.Sprint("I_", n), "number": n, "title": f.title, "body": f.body, "state": f.state, "stateReason": f.stateReason, "updatedAt": f.issueUpdated(n), "projectItems": nodes(projectItems), "repository": map[string]string{"nameWithOwner": "owner/repo"}, "labels": nodes(labels), "assignees": nodes(assignees), "blockedBy": nodes([]any{map[string]any{"id": "I_2", "number": 2, "repository": map[string]string{"nameWithOwner": "owner/repo"}}}), "subIssues": nodes([]any{}), "parent": map[string]any{"id": "I_2", "number": 2, "repository": map[string]string{"nameWithOwner": "owner/repo"}}}
+	if t, ok := f.closedAt[n]; ok {
+		row["closedAt"] = t
+	}
+	return row
 }
 func (f *fixture) issueUpdated(n int) time.Time {
 	if t, ok := f.updated[n]; ok {
@@ -1901,5 +1906,57 @@ func TestForgeCheck(t *testing.T) {
 	}
 	if f.checkReads != reads+3 {
 		t.Fatalf("running job kept: %d reads", f.checkReads-reads)
+	}
+}
+
+// Catches GitHub closedAt missing from list, incremental, or single-item reads,
+// adding extra requests, or changing item versions on upgrade.
+func TestFlowClosedAtExcludedFromVersion(t *testing.T) {
+	s, f := newFixture(t)
+	ctx := context.Background()
+	f.state = "CLOSED"
+	f.stateReason = "COMPLETED"
+	f.issueCount = 1
+
+	plain, err := s.Load(ctx, source.Cursor{})
+	if err != nil || len(plain.Items) != 1 {
+		t.Fatalf("plain load: %+v %v", plain, err)
+	}
+	baseVersion := plain.Items[0].Version
+	baseRequests := f.requests
+
+	closedAt := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	f.closedAt = map[int]time.Time{1: closedAt}
+	f.requests = 0
+
+	// Full list load carries closedAt with no added request and same version.
+	full, err := s.Load(ctx, source.Cursor{})
+	if err != nil || len(full.Items) != 1 {
+		t.Fatalf("full load: %+v %v", full, err)
+	}
+	if f.requests > baseRequests {
+		t.Fatalf("full load requests = %d, want <= %d (no added request)", f.requests, baseRequests)
+	}
+	got := full.Items[0]
+	if !got.Closed.Equal(closedAt) || !got.Started.IsZero() {
+		t.Fatalf("full load times: started=%v closed=%v, want zero and %v", got.Started, got.Closed, closedAt)
+	}
+	if got.Version != baseVersion {
+		t.Fatalf("version changed when closedAt added: got %s want %s", got.Version, baseVersion)
+	}
+
+	// Single-item read carries closedAt and same version.
+	item, err := s.Read(ctx, "1")
+	if err != nil || !item.Closed.Equal(closedAt) || item.Version != baseVersion {
+		t.Fatalf("single read: closed=%v version=%s err=%v", item.Closed, item.Version, err)
+	}
+
+	// Incremental change-window load carries updated closedAt.
+	reclosedAt := time.Now().UTC().Truncate(time.Second)
+	f.closedAt[1] = reclosedAt
+	f.updated = map[int]time.Time{1: reclosedAt.Add(time.Minute)}
+	inc, err := s.Load(ctx, full.Cursor)
+	if err != nil || len(inc.Items) != 1 || !inc.Items[0].Closed.Equal(reclosedAt) {
+		t.Fatalf("incremental load: %+v %v", inc, err)
 	}
 }
