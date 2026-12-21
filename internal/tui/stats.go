@@ -154,13 +154,15 @@ func (m *Model) receiveStats(msg statsResultMsg) {
 	if m.hasWorkspace() {
 		scope = m.scopeProject()
 	}
-	m.statsCache[statsCacheKey{
-		generation: msg.Generation,
-		changes:    m.changes,
-		project:    scope,
-		query:      msg.Query,
-		since:      msg.Since,
-	}] = report
+	if report.Flow.Status != stats.StatusPartial || report.Flow.Reason != engine.StatsTimelineLoadingReason {
+		m.statsCache[statsCacheKey{
+			generation: msg.Generation,
+			changes:    m.changes,
+			project:    scope,
+			query:      msg.Query,
+			since:      msg.Since,
+		}] = report
+	}
 	m.statsLines = renderStatsReport(report, m.width, m.theme)
 	m.clampStatsScroll()
 }

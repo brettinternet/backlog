@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -353,5 +355,131 @@ func TestStatsReviewsTextAndListDemandOnly(t *testing.T) {
 	_, _, _ = run("-C", root, "stats", "--json")
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("bl stats did not resolve the configured forge (test would be vacuous): %v", err)
+	}
+}
+
+// Catches bl stats --json missing or miscomputing timeline-backed Flow fields
+// (closed, canceled, lead, cycle with unknown-never-zero, inStatus, pastP85,
+// and forecast omission / slow-rate-zero rules).
+func TestStatsCLIFlowTimelineJSON(t *testing.T) {
+	testkit.Isolate(t)
+	root := t.TempDir()
+	gitCmd := func(at time.Time, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		env := append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if !at.IsZero() {
+			ts := at.UTC().Format(time.RFC3339)
+			env = append(env, "GIT_AUTHOR_DATE="+ts, "GIT_COMMITTER_DATE="+ts)
+		}
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	gitCmd(time.Time{}, "init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(root, "items"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(root, "backlog.yaml"),
+		"version: 1\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\n"+
+			"statuses:\n"+
+			"  - {key: todo, name: To Do, category: todo}\n"+
+			"  - {key: active, name: In Progress, category: active}\n"+
+			"  - {key: done, name: Done, category: done}\n"+
+			"  - {key: canceled, name: Canceled, category: canceled}\n")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	day := 24 * time.Hour
+	writeItem := func(id, status string, created, updated time.Time) {
+		put(t, filepath.Join(root, "items", id+".md"),
+			fmt.Sprintf("---\nid: %s\ntitle: %s\nstatus: %s\ncreated: %s\nupdated: %s\n---\n",
+				id, id, status, created.Format(time.RFC3339), updated.Format(time.RFC3339)))
+	}
+
+	// Build 4-week history with closed counts [0, 1, 1, 2] -> median=1, slow(p15)=0!
+	tStart := now.Add(-25 * day)
+	writeItem("BL-1", "todo", now.Add(-20*day), now.Add(-20*day))
+	writeItem("BL-2", "todo", now.Add(-14*day), now.Add(-14*day))
+	writeItem("BL-3", "todo", now.Add(-5*day), now.Add(-5*day))
+	writeItem("BL-4", "todo", now.Add(-4*day), now.Add(-4*day))
+	writeItem("BL-5", "todo", now.Add(-6*day), now.Add(-6*day))
+	writeItem("BL-6", "todo", now.Add(-3*day), now.Add(-3*day))
+	gitCmd(tStart, "add", "-A")
+	gitCmd(tStart, "commit", "-m", "c1: initial")
+
+	writeItem("BL-1", "active", now.Add(-20*day), now.Add(-18*day))
+	writeItem("BL-2", "active", now.Add(-14*day), now.Add(-12*day))
+	writeItem("BL-4", "active", now.Add(-4*day), now.Add(-3*day))
+	writeItem("BL-5", "active", now.Add(-6*day), now.Add(-5*day))
+	gitCmd(now.Add(-18*day), "add", "-A")
+	gitCmd(now.Add(-18*day), "commit", "-m", "c2: active")
+
+	writeItem("BL-1", "done", now.Add(-20*day), now.Add(-17*day))
+	writeItem("BL-2", "canceled", now.Add(-14*day), now.Add(-10*day))
+	writeItem("BL-3", "done", now.Add(-5*day), now.Add(-2*day))
+	writeItem("BL-4", "done", now.Add(-4*day), now.Add(-2*day))
+	gitCmd(now.Add(-2*day), "add", "-A")
+	gitCmd(now.Add(-2*day), "commit", "-m", "c3: close")
+
+	// 4w window: full Flow metrics + forecast median-only (slow rate == 0).
+	code, out, stderr := run("-C", root, "stats", "--since", "4w", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("stats 4w failed: %d %s", code, stderr)
+	}
+	var env struct {
+		Data stats.Report `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	f := env.Data.Flow
+	if f.Status != stats.StatusOK {
+		t.Fatalf("flow status = %q reason=%q, want ok", f.Status, f.Reason)
+	}
+	if !slices.Equal(f.Closed, []int{0, 1, 1, 2}) {
+		t.Errorf("closed = %v, want [0 1 1 2]", f.Closed)
+	}
+	if !slices.Equal(f.Canceled, []int{0, 0, 1, 0}) {
+		t.Errorf("canceled = %v, want [0 0 1 0]", f.Canceled)
+	}
+	if f.Lead == nil || f.Lead.N != 4 || f.Lead.Unknown != 0 || f.Lead.P50 == nil || f.Lead.P85 == nil {
+		t.Errorf("lead = %+v, want n=4 unknown=0", f.Lead)
+	}
+	if f.Cycle == nil || f.Cycle.N != 3 || f.Cycle.Unknown != 1 || *f.Cycle.P50 != 86400 || *f.Cycle.P85 != 2*86400 {
+		t.Errorf("cycle = %+v, want n=3 unknown=1 p50=1d p85=2d", f.Cycle)
+	}
+	if len(f.InStatus) == 0 {
+		t.Errorf("inStatus empty, want todo and active")
+	}
+	if f.PastP85 == nil || *f.PastP85 != 1 {
+		t.Errorf("pastP85 = %v, want 1 (BL-5)", f.PastP85)
+	}
+	// 2 open items, weekly closed [0, 1, 1, 2] -> median rate=1 (2w), slow rate=0 (omitted).
+	if f.Forecast == nil || f.Forecast.Open != 2 || f.Forecast.Rate != 1 || f.Forecast.Weeks != 2 || f.Forecast.RateSlow != 0 || f.Forecast.WeeksSlow != 0 {
+		t.Errorf("forecast = %+v, want open=2 rate=1 weeks=2 slow omitted", f.Forecast)
+	}
+	if strings.Contains(out, `"weeksSlow"`) || strings.Contains(out, `"rateSlow"`) {
+		t.Errorf("slow forecast fields should be omitted when slow rate is 0:\n%s", out)
+	}
+
+	// 7d window (< 4 week buckets): forecast must be omitted.
+	code7, out7, err7 := run("-C", root, "stats", "--since", "7d", "--json")
+	if code7 != 0 || err7 != "" {
+		t.Fatalf("stats 7d failed: %d %s", code7, err7)
+	}
+	var env7 struct {
+		Data stats.Report `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out7), &env7); err != nil {
+		t.Fatal(err)
+	}
+	if env7.Data.Flow.Forecast != nil {
+		t.Errorf("7d forecast = %+v, want nil (< 4 week buckets)", env7.Data.Flow.Forecast)
 	}
 }

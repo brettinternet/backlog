@@ -258,6 +258,20 @@ type FlowForecast struct {
 	RateSlow  int `json:"rateSlow,omitempty"`
 }
 
+// StatusTransition records one observed entry into a status at Time.
+type StatusTransition struct {
+	Time   time.Time
+	Status string
+}
+
+// SourceTimeline holds committed status timelines for one source.
+type SourceTimeline struct {
+	Transitions map[string][]StatusTransition
+	Full        bool
+	Partial     bool
+	Reason      string
+}
+
 type ReviewsPanel struct {
 	Status string       `json:"status"`
 	Reason string       `json:"reason,omitempty"`

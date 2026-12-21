@@ -536,8 +536,29 @@ func writeStats(out io.Writer, r stats.Report) error {
 		summary := ""
 		if r.Flow.Open != nil {
 			summary = fmt.Sprintf("%d open", r.Flow.Open.Count)
+			if len(r.Flow.Closed) > 0 {
+				closedTotal := 0
+				for _, c := range r.Flow.Closed {
+					closedTotal += c
+				}
+				summary += fmt.Sprintf(" · %d closed", closedTotal)
+			}
 		}
 		panelHeader(flowTitle, summary)
+	}
+	writeDist := func(label string, d stats.Dist, includeMax bool) {
+		if d.N > 0 {
+			line := fmt.Sprintf("  %-12s  p50 %s  p85 %s", label, stats.FormatDuration(*d.P50), stats.FormatDuration(*d.P85))
+			if includeMax && d.Max != nil {
+				line += "  oldest " + stats.FormatDuration(*d.Max)
+			}
+			if d.Unknown > 0 {
+				line += fmt.Sprintf("  %d unknown", d.Unknown)
+			}
+			b.WriteString(line + "\n")
+		} else if d.Unknown > 0 {
+			fmt.Fprintf(&b, "  %-12s  %d unknown\n", label, d.Unknown)
+		}
 	}
 	if r.Flow.Open != nil {
 		if len(r.Flow.Open.ByStatus) > 0 {
@@ -551,18 +572,45 @@ func writeStats(out io.Writer, r stats.Report) error {
 				fmt.Fprintf(&b, "  %s  %d\n", pad(p.category(model.StatusCategory(st.Category), label), label, nameWidth), st.Count)
 			}
 		}
-		age := r.Flow.Open.Age
-		if age.N > 0 {
-			line := fmt.Sprintf("  Age of open  p50 %s  p85 %s", stats.FormatDuration(*age.P50), stats.FormatDuration(*age.P85))
-			if age.Max != nil {
-				line += "  oldest " + stats.FormatDuration(*age.Max)
+		writeDist("Age of open", r.Flow.Open.Age, true)
+	}
+	if r.Flow.Lead != nil {
+		writeDist("Lead time", *r.Flow.Lead, false)
+	}
+	if r.Flow.Cycle != nil {
+		writeDist("Cycle time", *r.Flow.Cycle, false)
+	}
+	if r.Flow.PastP85 != nil {
+		fmt.Fprintf(&b, "  %-12s  %d active\n", "Past p85", *r.Flow.PastP85)
+	}
+	if r.Flow.Forecast != nil {
+		fc := r.Flow.Forecast
+		if fc.WeeksSlow > 0 && fc.WeeksSlow != fc.Weeks {
+			fmt.Fprintf(&b, "  %-12s  %d to %d weeks at %d to %d closed a week\n", "Clears in", fc.Weeks, fc.WeeksSlow, fc.Rate, fc.RateSlow)
+		} else {
+			unit := "weeks"
+			if fc.Weeks == 1 {
+				unit = "week"
 			}
-			if age.Unknown > 0 {
-				line += fmt.Sprintf("  %d unknown", age.Unknown)
+			fmt.Fprintf(&b, "  %-12s  %d %s at %d closed a week\n", "Clears in", fc.Weeks, unit, fc.Rate)
+		}
+	}
+	if len(r.Flow.InStatus) > 0 {
+		nameWidth := len("TIME IN STATUS")
+		for _, st := range r.Flow.InStatus {
+			nameWidth = max(nameWidth, ansi.StringWidth(textutil.Line(cmp.Or(st.Name, st.Status))))
+		}
+		fmt.Fprintf(&b, "  %-*s  %5s  %5s\n", nameWidth, "TIME IN STATUS", "P50", "P85")
+		for _, st := range r.Flow.InStatus {
+			p50, p85 := "—", "—"
+			if st.P50 != nil {
+				p50 = stats.FormatDuration(*st.P50)
 			}
-			b.WriteString(line + "\n")
-		} else if age.Unknown > 0 {
-			fmt.Fprintf(&b, "  Age of open  %d unknown\n", age.Unknown)
+			if st.P85 != nil {
+				p85 = stats.FormatDuration(*st.P85)
+			}
+			label := textutil.Line(cmp.Or(st.Name, st.Status))
+			fmt.Fprintf(&b, "  %s  %5s  %5s\n", pad(label, label, nameWidth), p50, p85)
 		}
 	}
 	if len(r.Flow.Created) > 0 && len(r.Window.Buckets) == len(r.Flow.Created) {
@@ -570,9 +618,31 @@ func writeStats(out io.Writer, r stats.Report) error {
 		if r.Window.Bucket == stats.BucketWeek {
 			col = "WEEK TO"
 		}
-		fmt.Fprintf(&b, "  %-10s  %s\n", col, "CREATED")
-		for i, label := range r.Window.Buckets {
-			fmt.Fprintf(&b, "  %-10s  %d\n", label, r.Flow.Created[i])
+		hasClosed := len(r.Flow.Closed) == len(r.Window.Buckets)
+		hasCanceled := false
+		if len(r.Flow.Canceled) == len(r.Window.Buckets) {
+			for _, c := range r.Flow.Canceled {
+				if c > 0 {
+					hasCanceled = true
+					break
+				}
+			}
+		}
+		if hasClosed && hasCanceled {
+			fmt.Fprintf(&b, "  %-10s  %7s  %6s  %8s\n", col, "CREATED", "CLOSED", "CANCELED")
+			for i, label := range r.Window.Buckets {
+				fmt.Fprintf(&b, "  %-10s  %7d  %6d  %8d\n", label, r.Flow.Created[i], r.Flow.Closed[i], r.Flow.Canceled[i])
+			}
+		} else if hasClosed {
+			fmt.Fprintf(&b, "  %-10s  %7s  %6s\n", col, "CREATED", "CLOSED")
+			for i, label := range r.Window.Buckets {
+				fmt.Fprintf(&b, "  %-10s  %7d  %6d\n", label, r.Flow.Created[i], r.Flow.Closed[i])
+			}
+		} else {
+			fmt.Fprintf(&b, "  %-10s  %s\n", col, "CREATED")
+			for i, label := range r.Window.Buckets {
+				fmt.Fprintf(&b, "  %-10s  %d\n", label, r.Flow.Created[i])
+			}
 		}
 	}
 

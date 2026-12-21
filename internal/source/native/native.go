@@ -691,3 +691,31 @@ func (s *Source) commitWrite(ctx context.Context, m model.Mutation, item model.I
 	}
 	return autocommit.Write(ctx, s.options.ControlRoot, paths, string(m.Op), item.Ref.ID, item.Title, write)
 }
+
+// ItemIDFromRelPath extracts the item ID from a slash-separated path relative
+// to a native source directory (<ID>.md or archive/<ID>.md).
+func ItemIDFromRelPath(rel string) (string, bool) {
+	base := strings.TrimPrefix(rel, "archive/")
+	if strings.Contains(base, "/") || !strings.HasSuffix(base, ".md") {
+		return "", false
+	}
+	id := strings.TrimSuffix(base, ".md")
+	if !idPattern.MatchString(id) {
+		return "", false
+	}
+	return id, true
+}
+
+// ParseTimelineBlob parses a native item blob with the native frontmatter
+// parser and returns its status and updated timestamp.
+func ParseTimelineBlob(data []byte) (status string, updated time.Time, ok bool) {
+	doc, err := format.Parse(data)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	item := doc.Item()
+	if item.Status == "" {
+		return "", time.Time{}, false
+	}
+	return item.Status, item.Updated, true
+}
