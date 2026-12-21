@@ -22,6 +22,15 @@ Examples:
   bl ls status:todo label:bug
   bl ls is:closed sort:-updated -n 10`
 
+const statsHelp = `QUERY uses the query language (bl instructions query). Current workflow-state
+terms (status:, category:, is:open/closed/ready/blocked/waiting/unknown/claimed/
+pending, claimed:) are ignored for Flow; all other terms apply as written.
+
+Examples:
+  bl stats
+  bl stats 'assignee:me' --since 12w
+  bl stats 'label:bug' --since 7d --json`
+
 const newHelp = `Tokens in TITLE set fields: !high priority, @me assignee, #bug label,
 ^BL-1 parent, <BL-2 blocker, ~m-1 milestone, :feature type, and +tasks source.
 

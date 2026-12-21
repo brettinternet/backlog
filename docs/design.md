@@ -139,6 +139,7 @@ Non-goals:
 | `internal/project` | Project discovery, control root, identity, layered config, trust |
 | `internal/source` | Source interface and registry; one subpackage per backend (`native`, `backlogmd`, `beads`, `github`, `linear`, `jira`, `external`) |
 | `internal/query` | Query language: parse, evaluate, sort, group, and the quick-add token parser |
+| `internal/stats` | Read-only stats windows, nearest-rank distributions, and panel aggregation (D48) |
 | `internal/engine` | Snapshot store, projections, readiness/next, mutation pipeline, undo, events |
 | `internal/cache` | SQLite cache and FTS |
 | `internal/hooks` | Hook and action execution, the event log |

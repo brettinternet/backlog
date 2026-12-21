@@ -42,6 +42,7 @@ by the configured source IDs and types for `source:` filters.
 | --- | --- | --- |
 | `next` | `limit` (0 or omitted: all), `claim`, `start`, `session`, `run`, `agent`, `agentSession` | `bl next`, `bl next --claim --start` |
 | `query` | `query`, `limit` (0 or omitted: all) | `bl ls`, `bl ls -n` |
+| `stats` | `query`, `since` (default `4w`), `workspace` | `bl stats`, `bl stats --since`, `bl stats --workspace` |
 | `show` | `id`, `section` (`description`\|`criteria`\|`dod`\|`plan`\|`notes`\|`summary`\|`comments`) | `bl show`, `bl show --section` (adds `resource` with coordination) |
 | `create` | `title`, and optional `status`, `type`, `priority`, `description`, `criteria`, `assignees`, `labels`, `milestone`, `due`, `parent`, `blocked_by`, `refs`, `source`, `sprint` | `bl new` |
 | `update` | `id`, `version`, and `fields`, `operation: archive\|unarchive`, `operation: replace_section` with `section` and `text`, or `operation: move` with `before` or `after`; `session`, `run`, `agent`, `agentSession` | `bl set`, `bl archive`, `bl edit --section`, `bl move` |
@@ -102,6 +103,10 @@ and write tools return `item`, each an item summary:
 ```json
 {"item":{"source":"tasks","id":"BL-2","title":"Add sign-in page","status":"in-progress","category":"active","priority":"high","version":"VERSION"}}
 ```
+
+`stats` returns `window`, `flow`, `reviews`, `activity`, `agents`, and, with
+`workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)). `since`
+defaults to `4w`; malformed or non-positive durations return `usage`.
 
 `events` returns `events` like `bl events --json`, plus `cursor` and `more`.
 `since` accepts an exclusive event ID cursor, a positive relative duration (`s`,

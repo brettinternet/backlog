@@ -65,6 +65,7 @@ Using `bl`:
 - [TUI and keymap](docs/tui.md)
 - [Query language](docs/query.md)
 - [Readiness and ranking](docs/readiness.md)
+- [Stats](docs/stats.md)
 - [MCP](docs/mcp.md)
 - [Hooks, actions, and agent handoff](docs/automation.md)
 - [Events](docs/events.md)

@@ -336,7 +336,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 		Reader: in, Writer: out, ErrWriter: errOut,
 		ExitErrHandler: func(context.Context, *urfave.Command, error) {},
 		Flags: []urfave.Flag{
-			&urfave.StringFlag{Name: "workspace", Usage: "Read the configured workspace `NAME` (ls, next, and the TUI)"},
+			&urfave.StringFlag{Name: "workspace", Usage: "Read the configured workspace `NAME` (ls, next, stats, and the TUI)"},
 			&urfave.StringFlag{Name: "session", Usage: "Coordinate as session `ID` (default: $BL_SESSION, then $WORKLEASE_SESSION_ID)"},
 			&urfave.StringFlag{Name: "C", Value: ".", HideDefault: true, Usage: "Run as if bl started in `DIR`"},
 			&urfave.BoolFlag{Name: "json", Aliases: []string{"j"}, Usage: "Print a versioned JSON envelope"},
@@ -520,7 +520,7 @@ func terminal(stream any) bool {
 // acceptsArguments takes the full command path, since names like check repeat.
 func acceptsArguments(command string) bool {
 	switch command {
-	case "help", "claim", "release", "transfer", "heartbeat", "events", "action", "resume", "instructions", "tui", "ls", "show", "history", "changes", "tour", "next", "new", "set", "move", "start", "done", "note", "comment", "handoff", "ac", "edit", "archive", "unarchive", "renumber",
+	case "help", "claim", "release", "transfer", "heartbeat", "events", "action", "resume", "instructions", "tui", "ls", "stats", "show", "history", "changes", "tour", "next", "new", "set", "move", "start", "done", "note", "comment", "handoff", "ac", "edit", "archive", "unarchive", "renumber",
 		"adapter check", "hooks rerun", "hooks run", "hooks action", "import backlog-md", "auth status", "auth login", "auth logout":
 		return true
 	}

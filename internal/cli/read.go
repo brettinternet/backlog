@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/x/term"
 	urfave "github.com/urfave/cli/v3"
@@ -19,6 +20,7 @@ import (
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
 	"github.com/brettinternet/backlog/internal/source"
+	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/textutil"
 )
 
@@ -185,6 +187,32 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 				}
 			}
 			return nil
+		}},
+		{Name: "stats", Usage: "Show read-only backlog stats", ArgsUsage: "[QUERY]", Description: statsHelp, Flags: []urfave.Flag{
+			&urfave.StringFlag{Name: "since", Value: stats.DefaultSince, Usage: "Time window duration (e.g. 7d, 4w, 12w)"},
+		}, Action: func(ctx context.Context, cmd *urfave.Command) error {
+			cfg, err := loadBrowseConfig(cmd, *directory, false)
+			if err != nil {
+				return err
+			}
+			text := strings.Join(cmd.Args().Slice(), " ")
+			report, warnings, err := engine.LoadStats(ctx, cfg, text, cmd.String("since"), time.Now())
+			if err != nil {
+				if auth := oauthCLIError(err); auth != nil {
+					return auth
+				}
+				return &Error{Reason: engine.ErrorReason(err), Message: engine.ErrorMessage(err)}
+			}
+			for _, warning := range append(cfg.Discovery.Warnings, warnings...) {
+				fmt.Fprintf(errOut, "bl: warning: %s\n", textutil.Line(warning))
+			}
+			for _, detected := range cfg.Discovery.Detected {
+				fmt.Fprintf(errOut, "bl: detected %s (read-only); use bl import or an explicit source\n", textutil.Line(detected.Type))
+			}
+			if cmd.Bool("json") {
+				return success(out, "stats", report)
+			}
+			return writeStats(out, report)
 		}},
 		{Name: "show", Usage: "Show an item", ArgsUsage: "ID", Flags: []urfave.Flag{&urfave.StringFlag{Name: "section", Aliases: []string{"s"}, Usage: "Print only section `NAME`: description, criteria, dod, plan, notes, summary, or comments"}}, Action: func(ctx context.Context, cmd *urfave.Command) error {
 			if cmd.Args().Len() != 1 {

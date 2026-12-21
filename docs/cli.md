@@ -80,6 +80,58 @@ An ungrouped result is one group with `value: ""`, even when empty. An empty
 grouped result is `groups: []`. Every item has all eight fields; unset priority
 is `""`. `status` is the raw provider status. IDs keep their padding.
 
+### `bl stats [QUERY] [--since DURATION] [--workspace NAME]`
+
+Computes read-only backlog stats over a time window ([stats.md](stats.md)).
+QUERY uses the [query language](query.md); multiple arguments are joined with
+spaces.
+
+- `--since` takes a positive duration (`7d`, `4w`, `12w`; default `4w`). Windows
+  of 14 days or less use calendar-day buckets; longer windows use seven-day
+  buckets ending today, extending back to the start of the oldest whole bucket
+  (`--since 30d` reports five weeks).
+- Flow ignores top-level workflow-state terms (`status:`, `category:`,
+  `is:open`, `is:closed`, `is:ready`, `is:blocked`, `is:waiting`, `is:unknown`,
+  `is:claimed`, `is:pending`, `claimed:`, negated or not) and applies all other
+  terms as written. `data.flow.query` names the applied query.
+- Archived items are loaded with the snapshot and count only in closed-side
+  metrics, never in `open`, `age`, or `created`.
+- `--workspace NAME` computes each project in its own context, sums counts,
+  merges distributions from the underlying samples, and adds top-level
+  `projects` (`[{id, root?}]`).
+- Every panel (`flow`, `reviews`, `activity`, `agents`) reports its own `status`
+  (`ok`, `partial`, `stale`, or `unavailable`) and `reason` when not `ok`. A
+  failing or cancelled panel never fails the command. An `unavailable` panel
+  carries only `status` and `reason`.
+
+Frozen JSON `data` shape (durations in integer seconds; arrays under a panel
+align with `window.buckets`; distribution percentiles use the nearest-rank
+method and omit `p50`/`p85`/`max` when `n` is 0):
+
+```json
+{
+  "window": {
+    "since": "2026-11-24T00:00:00-07:00",
+    "until": "2026-12-22T00:00:00-07:00",
+    "bucket": "week",
+    "buckets": ["2026-11-30", "2026-12-07", "2026-12-14", "2026-12-21"]
+  },
+  "flow": {
+    "status": "ok",
+    "query": "assignee:me",
+    "open": {
+      "count": 31,
+      "byStatus": [{"status": "todo", "name": "To Do", "category": "todo", "count": 14}],
+      "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0}
+    },
+    "created": [12, 8, 15, 7]
+  },
+  "reviews": {"status": "unavailable", "reason": "not-implemented"},
+  "activity": {"status": "unavailable", "reason": "not-implemented"},
+  "agents": {"status": "unavailable", "reason": "not-implemented"}
+}
+```
+
 ### `bl show ID [--section S]`
 
 Reads only the matched file and computes no readiness. Text output prints the

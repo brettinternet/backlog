@@ -3,10 +3,11 @@
 Read `bl instructions workflow` before changing items. Use the installed binary's
 guidance, not commands from a newer design or another tracker.
 
-Inspect work with `bl ls --json`, `bl show ID --json`, and
-`bl next --explain --json`. Use numeric ID shorthand only when unambiguous;
-use source-qualified IDs otherwise. Read the full item before starting.
-Pass the last returned item version to writes that depend on that read.
+Inspect work with `bl ls --json`, `bl show ID --json`,
+`bl next --explain --json`, and `bl stats --json`. Use numeric ID shorthand
+only when unambiguous; use source-qualified IDs otherwise. Read the full item
+before starting. Pass the last returned item version to writes that depend on
+that read.
 
 Items come from native files, Backlog.md, Beads, GitHub, Linear, or external
 adapters, and may be open GitHub pull requests no other item links (read-only;
