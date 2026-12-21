@@ -45,6 +45,7 @@ statuses and the dependency graph.
 | `assignee` | Zero or one assignee |
 | `labels`, `description`, `notes` | Same |
 | `created_at`, `updated_at` | Created, updated |
+| `started_at`, `closed_at` | Started and closed times for [Flow stats](stats.md#flow) (verified on `bd` 1.3.0; gives closed per bucket, lead time, and cycle time, with no time in status, so Flow reports `partial` naming the source) |
 | Every JSON field | Raw `fields` |
 | Full issue JSON, canonicalized | SHA-256 version (covers dependencies and comment count) |
 

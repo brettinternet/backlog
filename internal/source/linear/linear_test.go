@@ -50,6 +50,8 @@ type fixture struct {
 	blocker, trashed                                                               bool   // TEST-1 blocks TEST-2; TEST-1 trashed
 	archived                                                                       bool   // TEST-1 archived
 	archivedAt                                                                     string // TEST-1's archivedAt when trashed, without bumping updatedAt (BL-99/BL-102)
+	startedAt, completedAt, canceledAt                                             string
+	stateType                                                                      string
 	cycleActive, wantCycle, noCycle                                                bool
 	cycleQueries                                                                   int
 	created                                                                        map[string]any
@@ -96,6 +98,18 @@ func (f *fixture) row(n int) map[string]any {
 	r["state"] = map[string]string{"id": f.state, "name": "Todo", "type": "unstarted"}
 	if f.state == activeID {
 		r["state"] = map[string]string{"id": activeID, "name": "Started", "type": "started"}
+	}
+	if f.stateType != "" && n == 1 {
+		r["state"] = map[string]string{"id": f.state, "name": f.stateType, "type": f.stateType}
+	}
+	if f.startedAt != "" && n == 1 {
+		r["startedAt"] = f.startedAt
+	}
+	if f.completedAt != "" && n == 1 {
+		r["completedAt"] = f.completedAt
+	}
+	if f.canceledAt != "" && n == 1 {
+		r["canceledAt"] = f.canceledAt
 	}
 	if f.badState && n == 1 {
 		r["state"] = map[string]string{"id": f.state, "name": "Review", "type": "experimental"}
@@ -1025,5 +1039,62 @@ func TestCycleCatalogRefreshesWithoutIssueUpdate(t *testing.T) {
 	s.sprints.Store(false) // a fresh process reading one item, as bl show does
 	if item, err = wrapped.Read(ctx, "TEST-1"); err != nil || item.Sprint != cycleID {
 		t.Fatalf("single read lost the cycle: %q %v", item.Sprint, err)
+	}
+}
+
+// Catches Linear flow timestamps missing from list, incremental, or single-item
+// reads, adding extra requests, or changing item versions on upgrade.
+func TestFlowTimestampsExcludedFromVersion(t *testing.T) {
+	s, f := fixtureSource(t)
+	ctx := context.Background()
+	f.size = 1
+	f.stateType = "completed"
+	plain, err := s.Load(ctx, source.Cursor{})
+	if err != nil || len(plain.Items) != 1 {
+		t.Fatalf("plain load: %+v %v", plain, err)
+	}
+	baseVersion := plain.Items[0].Version
+	baseRequests := f.requests
+
+	started := time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC)
+	completed := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	canceled := time.Date(2026, 10, 22, 15, 0, 0, 0, time.UTC)
+	f.startedAt = started.Format(time.RFC3339)
+	f.completedAt = completed.Format(time.RFC3339)
+
+	// Full list load carries startedAt and completedAt with no added request.
+	f.requests = 0
+	full, err := s.Load(ctx, source.Cursor{})
+	if err != nil || len(full.Items) != 1 {
+		t.Fatalf("full load: %+v %v", full, err)
+	}
+	if f.requests > baseRequests {
+		t.Fatalf("full load requests = %d, want <= %d (no added request)", f.requests, baseRequests)
+	}
+	got := full.Items[0]
+	if !got.Started.Equal(started) || !got.Closed.Equal(completed) {
+		t.Fatalf("full load times: started=%v closed=%v, want %v %v", got.Started, got.Closed, started, completed)
+	}
+	if got.Version != baseVersion {
+		t.Fatalf("version changed when flow times added: got %s want %s", got.Version, baseVersion)
+	}
+
+	// Single-item read carries the same timestamps and version.
+	item, err := s.Read(ctx, "TEST-1")
+	if err != nil || !item.Started.Equal(started) || !item.Closed.Equal(completed) || item.Version != baseVersion {
+		t.Fatalf("single read: started=%v closed=%v version=%s err=%v", item.Started, item.Closed, item.Version, err)
+	}
+
+	// Incremental load carries canceledAt for canceled issues.
+	f.stateType = "canceled"
+	f.completedAt = ""
+	f.canceledAt = canceled.Format(time.RFC3339)
+	f.changed = true
+	inc, err := s.Load(ctx, full.Cursor)
+	if err != nil || len(inc.Items) != 1 {
+		t.Fatalf("incremental load: %+v %v", inc, err)
+	}
+	if !inc.Items[0].Started.Equal(started) || !inc.Items[0].Closed.Equal(canceled) {
+		t.Fatalf("incremental canceled times: started=%v closed=%v, want %v %v", inc.Items[0].Started, inc.Items[0].Closed, started, canceled)
 	}
 }

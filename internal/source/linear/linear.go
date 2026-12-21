@@ -186,6 +186,7 @@ type relation struct {
 type issue struct {
 	ID, Identifier, Title, Description, URL string
 	CreatedAt, UpdatedAt                    time.Time
+	StartedAt, CompletedAt, CanceledAt      *time.Time
 	ArchivedAt                              *time.Time
 	Trashed                                 bool
 	Priority                                int
@@ -199,7 +200,7 @@ type issue struct {
 	Relations, InverseRelations             *connection[relation]
 }
 
-const issueFields = `id identifier title description url createdAt updatedAt archivedAt trashed priority team{id} project{id} state{id name type} assignee{id name} labels(first:250){nodes{id name} pageInfo{hasNextPage endCursor}} parent{id identifier team{id} project{id}}`
+const issueFields = `id identifier title description url createdAt updatedAt startedAt completedAt canceledAt archivedAt trashed priority team{id} project{id} state{id name type} assignee{id name} labels(first:250){nodes{id name} pageInfo{hasNextPage endCursor}} parent{id identifier team{id} project{id}}`
 
 // Keep list pages lightweight: nesting a 250-label connection under 250
 // issues multiplies GraphQL complexity. Read detail only after deduplication.
@@ -731,11 +732,22 @@ func (s *Source) item(ctx context.Context, c remote.Credential, row issue) (mode
 		a, b := item.Edges[i], item.Edges[j]
 		return string(a.Kind)+a.Target.Source+":"+a.Target.ID < string(b.Kind)+b.Target.Source+":"+b.Target.ID
 	})
-	// The cycle is read-only and fetched only on demand, so it stays out of the
-	// fingerprint: reads with and without cycles must agree for --if-version.
+	// The cycle and flow timestamps stay out of the fingerprint: reads with and
+	// without cycles must agree for --if-version, and upgrading over an existing
+	// cache must emit no item.updated events (design.md D31, D48).
 	raw, _ := json.Marshal(item)
 	hash := sha256.Sum256(raw)
 	item.Version = hex.EncodeToString(hash[:])
+	if row.StartedAt != nil {
+		item.Started = *row.StartedAt
+	}
+	if category == model.Canceled && row.CanceledAt != nil {
+		item.Closed = *row.CanceledAt
+	} else if row.CompletedAt != nil {
+		item.Closed = *row.CompletedAt
+	} else if row.CanceledAt != nil {
+		item.Closed = *row.CanceledAt
+	}
 	if row.Cycle != nil {
 		item.Sprint = row.Cycle.ID
 		item.Names[row.Cycle.ID] = row.Cycle.name()

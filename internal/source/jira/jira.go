@@ -153,6 +153,7 @@ type issue struct {
 	ID, Key string
 	Fields  struct {
 		Summary, Created, Updated string
+		ResolutionDate            string `json:"resolutiondate"`
 		Description               json.RawMessage
 		Status                    *status
 		Resolution                *named
@@ -346,7 +347,7 @@ func (s *Source) catalog(ctx context.Context, c remote.Credential, rows map[stri
 	return out, findings
 }
 
-const fields = "summary,description,status,resolution,assignee,labels,created,updated,issuelinks"
+const fields = "summary,description,status,resolution,resolutiondate,assignee,labels,created,updated,issuelinks"
 
 func (s *Source) Load(ctx context.Context, cursor source.Cursor) (source.Delta, error) {
 	s.mu.Lock()
@@ -583,6 +584,12 @@ func (s *Source) item(ctx context.Context, c remote.Credential, row issue) (mode
 			return model.Item{}, source.Refuse("unavailable", "invalid Jira timestamp")
 		}
 	}
+	var closedAt time.Time
+	if f.ResolutionDate != "" {
+		if err := timestamp(&closedAt, f.ResolutionDate); err != nil {
+			return model.Item{}, source.Refuse("unavailable", "invalid Jira timestamp")
+		}
+	}
 	sort.Strings(item.Labels)
 	sort.Slice(f.IssueLinks, func(i, j int) bool { return f.IssueLinks[i].ID < f.IssueLinks[j].ID })
 	item.Fields["links"] = f.IssueLinks
@@ -648,11 +655,13 @@ func (s *Source) item(ctx context.Context, c remote.Credential, row issue) (mode
 		return model.Item{}, err
 	}
 	item.Fields["jiraTransitions"] = choices
-	// The sprint is read-only and fetched only on demand, so it stays out of
-	// the fingerprint: reads with and without it must agree for --if-version.
+	// The sprint and flow timestamps stay out of the fingerprint: reads with and
+	// without sprints must agree for --if-version, and upgrading over an existing
+	// cache must emit no item.updated events (design.md D31, D48).
 	raw, _ := json.Marshal(item)
 	sum := sha256.Sum256(raw)
 	item.Version = hex.EncodeToString(sum[:])
+	item.Closed = closedAt
 	if x, ok := currentSprint(row.Sprints); ok && x.ID > 0 {
 		item.Sprint = s.sprintKey(x.ID)
 		if item.Names == nil {

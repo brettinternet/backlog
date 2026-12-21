@@ -12,6 +12,12 @@ import (
 	"github.com/brettinternet/backlog/internal/source"
 )
 
+// remoteRowVersion bumps the remote row cache build key when adapters populate
+// new item fields so existing caches refetch once through normal sync.
+const remoteRowVersion = "v2"
+
+func remoteBuildKey() string { return build + ":" + remoteRowVersion }
+
 // RemoteInitial reads at most two batches without taking the refresh lock. WAL
 // readers can paint while another process waits on the network. The caller must
 // mark these cached rows stale until the provider revalidates them. Rows another
@@ -117,7 +123,7 @@ CREATE TABLE IF NOT EXISTS remote_rows(batch INTEGER PRIMARY KEY, data BLOB NOT 
 	if err = gob.NewEncoder(&data).Encode(metadata); err != nil {
 		return source.Delta{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO remote_state(id,build,data) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET build=excluded.build,data=excluded.data`, build, data.Bytes()); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO remote_state(id,build,data) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET build=excluded.build,data=excluded.data`, remoteBuildKey(), data.Bytes()); err != nil {
 		return source.Delta{}, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -153,7 +159,7 @@ func (s Store) RemoteObserve(ctx context.Context, ref model.Ref, item *model.Ite
 	defer tx.Rollback()
 	var written string
 	err = tx.QueryRowContext(ctx, `SELECT build FROM remote_state WHERE id=1`).Scan(&written)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && written != build {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && written != remoteBuildKey() {
 		return false, nil
 	}
 	if err != nil {
@@ -221,7 +227,7 @@ func readRemote(ctx context.Context, db *sql.DB, limit int, anyBuild bool) (sour
 	var data []byte
 	var written string
 	err = tx.QueryRowContext(ctx, `SELECT build,data FROM remote_state WHERE id=1`).Scan(&written, &data)
-	other := err == nil && written != build
+	other := err == nil && written != remoteBuildKey()
 	if errors.Is(err, sql.ErrNoRows) || other && !anyBuild {
 		return source.Delta{Coverage: source.Unknown}, nil
 	}

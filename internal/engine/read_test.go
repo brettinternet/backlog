@@ -3,8 +3,10 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -760,5 +762,61 @@ func TestReadEventsSince(t *testing.T) {
 	}
 	if len(emptyFuture.Events) != 0 || emptyFuture.Cursor != "" {
 		t.Fatalf("emptyFuture = %+v, want [] cursor=\"\"", emptyFuture)
+	}
+}
+
+// Catches an upgrade that populates Started/Closed over an existing cache
+// emitting spurious item.updated events for unchanged remote items.
+func TestUpgradeFlowTimesEmitsNoUpdatedEvent(t *testing.T) {
+	ctx := context.Background()
+	base := model.Item{
+		Ref:      model.Ref{Source: "lin", ID: "ENG-1"},
+		Title:    "Unchanged closed issue",
+		Status:   "done",
+		Category: model.Done,
+		Created:  time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC),
+		Updated:  time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC),
+	}
+	// Fingerprint excludes Started/Closed (json:",omitzero" stays absent while zero).
+	beforeJSON, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preUpgrade := base
+	preUpgrade.Version = fmt.Sprintf("%x", sha256.Sum256(beforeJSON))
+
+	lin := &spySource{id: "lin", kind: "linear", revision: "r1", items: []model.Item{preUpgrade}}
+	withSpySources(t, map[string]*spySource{"lin": lin}, nil)
+	cfg := eventTestConfig(t, project.SourceConfig{ID: "lin", Type: "linear"})
+
+	if _, err := LoadReads(ctx, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate post-upgrade refetch returning the same unchanged item with
+	// Started and Closed populated; version stays identical.
+	postUpgrade := preUpgrade
+	postUpgrade.Started = time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	postUpgrade.Closed = time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+	lin.mu.Lock()
+	lin.items = []model.Item{postUpgrade}
+	lin.revision = "r2"
+	lin.mu.Unlock()
+
+	snap, err := LoadReads(ctx, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Query.Items) != 1 || !snap.Query.Items[0].Started.Equal(postUpgrade.Started) || !snap.Query.Items[0].Closed.Equal(postUpgrade.Closed) {
+		t.Fatalf("post-upgrade item missing flow times: %+v", snap.Query.Items)
+	}
+	events, err := hooks.New(cfg.Paths.StateDir, cfg.Project.ID).Read(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if ev.Type == "item.updated" {
+			t.Fatalf("upgrade emitted spurious item.updated event: %+v", ev)
+		}
 	}
 }

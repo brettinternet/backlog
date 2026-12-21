@@ -606,6 +606,15 @@ at this repository's size.
 A project created through the API starts with its built-in workflows off, so
 enable "Item closed" under the board's Workflows to move closed cards to Done.
 
+## Flow stats
+
+Issue reads carry `closedAt` in the existing list, incremental, and single-item
+queries at no extra request. [Flow](stats.md#flow) uses it for closed per bucket
+and lead time; GitHub issues expose no start time, so cycle time is `unknown`,
+and time in status is unavailable, making Flow `partial` naming the source when
+GitHub items are in the population. `closedAt` stays out of item versions and
+the frozen `--json` item shape.
+
 ## Tests
 
 ```sh

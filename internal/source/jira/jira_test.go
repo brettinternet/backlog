@@ -29,12 +29,12 @@ type transportFunc func(*http.Request) (*http.Response, error)
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type fixture struct {
-	t                                                     *testing.T
-	key, status, category, resolution, assignee           string
-	comments                                              []any
-	tokens                                                []string
-	denied, empty, limited, badToken, required, failWrite bool
-	limitWrite                                            bool
+	t                                                           *testing.T
+	key, status, category, resolution, resolutionDate, assignee string
+	comments                                                    []any
+	tokens                                                      []string
+	denied, empty, limited, badToken, required, failWrite       bool
+	limitWrite                                                  bool
 	// changelog is the issue's changelog length; changelogStarts records
 	// each page's startAt.
 	changelog              int
@@ -67,6 +67,9 @@ func (f *fixture) row(id string) map[string]any {
 		links = append(links, map[string]any{"id": "9", "type": map[string]string{"id": "1", "name": "Blocks"}, "inwardIssue": map[string]string{"id": "10002", "key": "OTHER-2"}})
 	}
 	fields := map[string]any{"summary": "Synthetic", "description": doc("café & body"), "status": map[string]any{"id": "1", "name": f.status, "statusCategory": map[string]string{"key": f.category}}, "resolution": resolution, "assignee": assignee, "labels": []string{"synthetic"}, "created": "2026-10-22T09:39:39.500-0600", "updated": "2026-10-23T00:00:00.000+0000", "issuelinks": links}
+	if f.resolutionDate != "" {
+		fields["resolutiondate"] = f.resolutionDate
+	}
 	if id == "10001" && f.sprints != nil {
 		fields["customfield_10020"] = f.sprints
 	}
@@ -512,5 +515,48 @@ func TestSprintSelectionAndCatalog(t *testing.T) {
 	}
 	if d, err = wrapped.Load(ctx, source.Cursor{}); err != nil || len(d.Sprints) == 0 {
 		t.Fatalf("sprint demand not sticky: %+v %v", d.Sprints, err)
+	}
+}
+
+// Catches Jira resolutiondate missing from search or single-item reads, adding
+// extra requests, or changing item versions on upgrade.
+func TestFlowResolutionDateExcludedFromVersion(t *testing.T) {
+	s, f, _ := setup(t)
+	ctx := context.Background()
+	f.status = "Done"
+	f.category = "done"
+	f.resolution = "Done"
+
+	plain, err := s.Load(ctx, source.Cursor{})
+	if err != nil || len(plain.Items) == 0 {
+		t.Fatalf("plain load: %+v %v", plain, err)
+	}
+	baseVersion := plain.Items[0].Version
+	baseSearches := f.searches
+
+	f.resolutionDate = "2026-10-23T11:30:00.000+0000"
+	wantClosed := time.Date(2026, 10, 23, 11, 30, 0, 0, time.UTC)
+	f.searches = 0
+
+	// Search load carries resolutiondate with no added search request.
+	full, err := s.Load(ctx, source.Cursor{})
+	if err != nil || len(full.Items) != len(plain.Items) {
+		t.Fatalf("full load: %+v %v", full, err)
+	}
+	if f.searches != baseSearches {
+		t.Fatalf("searches = %d, want %d (no added request)", f.searches, baseSearches)
+	}
+	got := full.Items[0]
+	if !got.Closed.Equal(wantClosed) || !got.Started.IsZero() {
+		t.Fatalf("search times: started=%v closed=%v, want zero and %v", got.Started, got.Closed, wantClosed)
+	}
+	if got.Version != baseVersion {
+		t.Fatalf("version changed when resolutiondate added: got %s want %s", got.Version, baseVersion)
+	}
+
+	// Single-item read carries resolutiondate and same version.
+	item, err := s.Read(ctx, "10001")
+	if err != nil || !item.Closed.Equal(wantClosed) || item.Version != baseVersion {
+		t.Fatalf("single read: closed=%v version=%s err=%v", item.Closed, item.Version, err)
 	}
 }

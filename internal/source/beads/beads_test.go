@@ -274,3 +274,22 @@ func FuzzBulkJSON(f *testing.F) {
 		_, _ = s.item(row, raw)
 	})
 }
+
+func TestFlowTimestampsFromBDJSON(t *testing.T) {
+	raw := []byte(`{"id":"bd-9","title":"Closed issue","status":"closed","issue_type":"task","priority":2,"created_at":"2026-12-10T09:00:00Z","updated_at":"2026-12-12T15:00:00Z","started_at":"2026-12-11T10:00:00Z","closed_at":"2026-12-12T15:00:00Z"}`)
+	var row issue
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	s := &Source{options: Options{ID: "issues"}}
+	item, err := s.item(row, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := item.Started.UTC().Format("2006-01-02T15:04:05Z"), "2026-12-11T10:00:00Z"; got != want {
+		t.Errorf("Started = %s, want %s", got, want)
+	}
+	if got, want := item.Closed.UTC().Format("2006-01-02T15:04:05Z"), "2026-12-12T15:00:00Z"; got != want {
+		t.Errorf("Closed = %s, want %s", got, want)
+	}
+}

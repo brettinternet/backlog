@@ -125,8 +125,11 @@ type Item struct {
 	Plan, Notes, Summary                 string
 	Comments                             []Comment
 	Created, Updated                     time.Time
-	URL, Version                         string
-	Fields                               map[string]any
+	// Started and Closed are optional provider timestamps read by stats only.
+	// Zero when unknown; excluded from item versions and the frozen JSON shape.
+	Started, Closed time.Time `json:",omitzero"`
+	URL, Version    string
+	Fields          map[string]any
 	// Names maps opaque Status, Assignees and Sprint values to provider display
 	// names. Display only: queries, @me, claims and writes use the values.
 	Names map[string]string

@@ -338,6 +338,7 @@ type issue struct {
 	Number                               int
 	Title, Body, State, StateReason, URL string
 	CreatedAt, UpdatedAt                 time.Time
+	ClosedAt                             *time.Time
 	Repository                           struct{ ID, NameWithOwner string }
 	Assignees                            struct {
 		Nodes    []struct{ Login string }
@@ -356,7 +357,7 @@ type issue struct {
 	}
 }
 
-const issueFields = `id number title body state stateReason url createdAt updatedAt repository{id nameWithOwner} assignees(first:100){nodes{login} pageInfo{hasNextPage endCursor}} labels(first:100){nodes{name} pageInfo{hasNextPage endCursor}} blockedBy(first:100){nodes{id number repository{nameWithOwner}} pageInfo{hasNextPage endCursor}} subIssues(first:100){nodes{id number repository{nameWithOwner}} pageInfo{hasNextPage endCursor}} parent{id number repository{nameWithOwner}}`
+const issueFields = `id number title body state stateReason url createdAt updatedAt closedAt repository{id nameWithOwner} assignees(first:100){nodes{login} pageInfo{hasNextPage endCursor}} labels(first:100){nodes{name} pageInfo{hasNextPage endCursor}} blockedBy(first:100){nodes{id number repository{nameWithOwner}} pageInfo{hasNextPage endCursor}} subIssues(first:100){nodes{id number repository{nameWithOwner}} pageInfo{hasNextPage endCursor}} parent{id number repository{nameWithOwner}}`
 const listQuery = `query($owner:String!,$repo:String!,$after:String){repository(owner:$owner,name:$repo){id nameWithOwner issues(first:100,after:$after,states:[OPEN,CLOSED],orderBy:{field:CREATED_AT,direction:ASC}){nodes{` + issueFields + `} pageInfo{hasNextPage endCursor}}}}`
 const detailQuery = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){id nameWithOwner issue(number:$number){` + issueFields + `}}}`
 
@@ -837,11 +838,15 @@ func (s *Source) item(ctx context.Context, c remote.Credential, row issue, p pro
 			}
 		}
 	}
-	// The sprint is read-only and fetched only on demand, so it stays out of
-	// the fingerprint: reads with and without it must agree for --if-version.
+	// The sprint and flow timestamps stay out of the fingerprint: reads with and
+	// without sprints must agree for --if-version, and upgrading over an existing
+	// cache must emit no item.updated events (design.md D31, D48).
 	raw, _ := json.Marshal(item)
 	hash := sha256.Sum256(raw)
 	item.Version = hex.EncodeToString(hash[:])
+	if row.ClosedAt != nil {
+		item.Closed = *row.ClosedAt
+	}
 	if s.o.Project != nil && p.Sprint.IterationID != "" {
 		item.Sprint = p.Sprint.IterationID
 		if name := sprintNames[item.Sprint]; name != "" {

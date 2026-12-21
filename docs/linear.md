@@ -252,6 +252,15 @@ Claims use Worklease's `linear` key from the organization UUID and issue UUID,
 so they survive renames, team moves, and status changes. Use the `resource` from
 `bl show --json`.
 
+## Flow stats
+
+Issue reads carry `startedAt`, `completedAt`, and `canceledAt` in the existing
+list, incremental, and single-item queries at no extra request. [Flow](stats.md#flow)
+uses them for closed per bucket, lead time, and cycle time; time in status is
+unavailable, so Flow reports `partial` naming the source when Linear items are
+in the population. These timestamps stay out of item versions and the frozen
+`--json` item shape.
+
 ## Activity
 
 History (`bl history`, the TUI History tab) adds the issue's history: state,
