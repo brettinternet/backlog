@@ -245,7 +245,13 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 	if errs := applied.Validate(base); len(errs) > 0 {
 		return stats.Report{}, errs[0]
 	}
-	return ComputeStats(ctx, base, applied, win, now, w.panels)
+	panels := w.panels
+	if panels.Agents == nil {
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadAgentsPanel(pctx, cfg, base, applied, win)
+		}
+	}
+	return ComputeStats(ctx, base, applied, win, now, panels)
 }
 
 func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, archived []model.Item, applied query.Query, appliedText string, win stats.Window, now time.Time) (stats.Report, error) {
@@ -341,7 +347,17 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, arch
 			report.Flow = panel
 		}
 	}
-	populateSecondaryPanels(ctx, &report, w.panels)
+	panels := w.panels
+	if panels.Agents == nil {
+		snaps := make(map[string]query.Snapshot, len(byProject))
+		for pid, ps := range byProject {
+			snaps[pid] = *ps
+		}
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadWorkspaceAgentsPanel(pctx, w.cfg, snaps, applied, win)
+		}
+	}
+	populateSecondaryPanels(ctx, &report, panels)
 	return report, nil
 }
 

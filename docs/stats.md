@@ -1,6 +1,6 @@
 # Stats
 
-**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats`, MCP `stats`, and the TUI `stats` layout ship with snapshot Flow counts (`BL-228`, `BL-229`); the remaining panels are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
+**Status:** In progress. [design.md D48](design.md#3-decision-register) is the decision; this file is the spec the implementing tasks (`BL-227` and its children) build to. `bl stats`, MCP `stats`, and the TUI `stats` layout ship with snapshot Flow counts (`BL-228`, `BL-229`) and the Agents panel (`BL-234`); the remaining panels are planned. Each task updates this file, [cli.md](cli.md), and [tui.md](tui.md) in the commit that changes behavior, and removes this status line when the last panel lands.
 
 Stats answer two questions about a backlog: what to expect from it, and where work waits. They are read-only and computed from sources each time. They are not engineering reporting: there is no score, no stored history, and no export beyond `--json`.
 
@@ -93,11 +93,11 @@ From this host's event log ([events.md](events.md)), for matched items closed in
 | Metric | Definition |
 | --- | --- |
 | Sessions per item | Distinct `session.id` values on the item's events: `p50`, `p85`, and the share of items with exactly one. |
-| Claim to done | The item's first `claim.acquired` to its transition into a done category, per agent kind of the session that finished it. Sessions named `tui:` (D39) group as `person`. |
+| Claim to done | The item's first `claim.acquired` to its transition into a done category, per agent kind of the session that finished it. Sessions named `tui:` (D39) group as `person`, and sessions with no agent kind group as `other`. An item claimed before the window (no `claim.acquired` in the window, or a `claim.released`/`claim.transferred` before its first `claim.acquired`) has `unknown` claim time. |
 | Handed over | Items a session acquired and a different session finished, with no `claim.transferred` between them: the count and its share of items with events. |
-| Closed per kind | Items closed per agent kind. |
+| Closed per kind | Items closed per agent kind, sorted by closed count descending. |
 
-An item closed in the window with no local events is `unknown`. Without coordination, claim metrics are `unavailable` and sessions per item still report.
+"Closed in the window" comes from the event that moved the item into a `done` category. Items the population says closed in the window with no local events count as `unknown` when a timeline is available, and are otherwise invisible to this panel. Without coordination, the panel reports `partial` (`claim metrics unavailable`), omits `handedOver` and `claimToDone`, and still reports sessions per item and closed per kind. With no event log at all, the panel is `unavailable`. One pass over the event log (`hooks.Log.VisitSince`) runs per request on a worker and starts no Worklease process.
 
 ## Inputs
 

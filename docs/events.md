@@ -159,6 +159,20 @@ and `outcome:` enabled. Item terms match the event's item, not the current file.
 `changes.readiness.to` and are unknown for other event types. `is:archived`
 needs an archive transition.
 
+## Stats consumers
+
+The Agents stats panel ([stats.md](stats.md#agents)) makes one pass over the
+window with `VisitSince` and reads only:
+
+- `type` (`claim.acquired`, `claim.released`, `claim.transferred`, and item
+  mutation types)
+- `time` (window bounds and claim-to-done duration)
+- `source` and `ref` (matched item identity)
+- `session.id` and `session.agent` (distinct sessions per item, handover
+  detection, and agent kind with `tui:` grouped as `person` and empty as `other`)
+- `changes.category` (falling back to `changes.status` and `item.category`) to
+  detect transitions into a `done` category
+
 ## Verification
 
 ```sh

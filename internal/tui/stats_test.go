@@ -595,3 +595,50 @@ func TestStatsPTY80Columns(t *testing.T) {
 		})
 	}
 }
+
+// Catches Agents panel diverging from the docs/stats.md mockup or rendering
+// empty Claim to done columns when coordination is unavailable.
+func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
+	t.Parallel()
+	th := newTheme(true, false, nil, nil)
+	r := fullMockupReport()
+	full := ansi.Strip(strings.Join(renderAgentsPanel(r.Agents, 100, th), "\n"))
+	for _, want := range []string{
+		"Agents · this host (studio)",
+		"58 closed · 9 unknown",
+		"Sessions per item   p50 1   p85 3   one session 71%",
+		"Handed over         6 of 49",
+		"Agent       Closed   Claim to done",
+		"claude          27   p50 38m   p85  2h",
+		"person           6   p50  3h   p85  1d",
+	} {
+		if !strings.Contains(full, want) {
+			t.Errorf("Agents mockup missing %q:\n%s", want, full)
+		}
+	}
+
+	p50, p85 := int64(1), int64(2)
+	partial := stats.AgentsPanel{
+		Status:   stats.StatusPartial,
+		Reason:   "claim metrics unavailable",
+		Host:     "studio",
+		Closed:   4,
+		Sessions: &stats.SessionStats{P50: &p50, P85: &p85, Single: 0.75},
+		Kinds:    []stats.AgentKind{{Agent: "claude", Closed: 3}, {Agent: "person", Closed: 1}},
+	}
+	partialOut := ansi.Strip(strings.Join(renderAgentsPanel(partial, 100, th), "\n"))
+	for _, want := range []string{
+		"Agents · this host (studio)",
+		"partial · claim metrics unavailable",
+		"Sessions per item   p50 1   p85 2   one session 75%",
+		"Agent       Closed",
+		"claude           3",
+	} {
+		if !strings.Contains(partialOut, want) {
+			t.Errorf("partial Agents panel missing %q:\n%s", want, partialOut)
+		}
+	}
+	if strings.Contains(partialOut, "Claim to done") || strings.Contains(partialOut, "Handed over") {
+		t.Errorf("partial Agents panel without coordination must omit claim metrics:\n%s", partialOut)
+	}
+}

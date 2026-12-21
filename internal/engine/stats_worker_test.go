@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/hooks"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/stats"
@@ -193,5 +194,78 @@ func TestStatsWorkerLoadsArchiveWithoutMutatingStore(t *testing.T) {
 	// Store snapshot is still untouched.
 	if _, ok := store.Current().records[model.Ref{Source: "tasks", ID: "BL-3"}]; ok {
 		t.Fatal("archived item mutated live Store snapshot")
+	}
+}
+
+// Catches StatsWorker reading the event log more than once per request or
+// starting a Worklease process when computing the Agents panel on the worker.
+func TestStatsWorkerAgentsReadsEventLogOnceOnWorkerNoWorklease(t *testing.T) {
+	testkit.Isolate(t)
+	sentinel := installFailingWorklease(t)
+
+	root := t.TempDir()
+	for _, dir := range []string{".git", "items"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("[core]\n bare = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "version: 1\nproject: {id: worker-agents}\ncoordination: {worklease: {}}\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\nstatuses:\n  - {key: active, name: In Progress, category: active}\n  - {key: done, name: Done, category: done}\n"
+	if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, err := project.UserPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := project.Resolve(paths, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	writeSyntheticEventLog(t, cfg.Paths.StateDir, cfg.Project.ID, []hooks.Event{
+		{Type: "claim.acquired", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "pi"}},
+		{Type: "item.updated", Time: now.Add(-1 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "pi"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
+	})
+
+	snap := &Snapshot{
+		Generation: 1,
+		records: map[model.Ref]*record{
+			{Source: "tasks", ID: "BL-1"}: {item: &model.Item{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "done", Category: model.Done, Created: now.Add(-24 * time.Hour)}},
+		},
+	}
+
+	var visits atomic.Int32
+	agentsVisitHook = func() { visits.Add(1) }
+	t.Cleanup(func() { agentsVisitHook = nil })
+
+	worker := NewStatsWorkerWithClock(context.Background(), cfg, func() time.Time { return now })
+	defer worker.Close()
+
+	reqID := worker.Request(snap, StatsQuery{Query: "", Since: "4w"})
+	select {
+	case res := <-worker.Results():
+		if res.Request != reqID || res.Error != nil {
+			t.Fatalf("unexpected stats result: %+v", res)
+		}
+		if res.Report.Agents.Status != stats.StatusOK || res.Report.Agents.Closed != 1 || res.Report.Agents.Host == "" {
+			t.Fatalf("unexpected Agents panel: %+v", res.Report.Agents)
+		}
+		if len(res.Report.Agents.Kinds) != 1 || res.Report.Agents.Kinds[0].Agent != "pi" || *res.Report.Agents.Kinds[0].ClaimToDone.P50 != 3600 {
+			t.Fatalf("unexpected Agents kinds: %+v", res.Report.Agents.Kinds)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stats worker")
+	}
+
+	if got := visits.Load(); got != 1 {
+		t.Fatalf("event log visited %d times, want 1", got)
+	}
+	if _, err := os.Stat(sentinel); err == nil {
+		t.Fatal("fake worklease was executed by StatsWorker")
 	}
 }
