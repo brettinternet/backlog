@@ -373,6 +373,13 @@ func (m *Model) queryMenu(prefix, key string) (bool, tea.Cmd) {
 			}
 			m.query = setQueryField(m.query, "sort", value)
 		case "z":
+			if m.isStats() {
+				switch binding.value {
+				case "fold", "fold-open", "fold-close", "fold-all", "unfold-all":
+					m.foldStats(binding.value)
+				}
+				return true, nil
+			}
 			switch binding.value {
 			case "fold", "fold-open", "fold-close":
 				return true, m.fold(binding.value)

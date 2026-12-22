@@ -81,6 +81,34 @@ func TestStatsPTY80Columns(t *testing.T) {
 			if _, err := session.KeyToOutput("=", "stats · 12w", 5*time.Second); err != nil {
 				t.Fatalf("window cycle failed: %v", err)
 			}
+			// Jump to Reviews panel header and fold all panels with zM.
+			if _, err := session.KeyToOutput("]", "▌Reviews · github acme/app", 5*time.Second); err != nil {
+				// Panel header has 1 leading space replaced by ▌.
+				t.Fatalf("] jump to Reviews failed: %v", err)
+			}
+			if _, err := session.KeyToOutput("zM", "▸ Flow · assignee:me", 5*time.Second); err != nil {
+				t.Fatalf("zM fold-all failed: %v", err)
+			}
+			if err := session.WaitFor("partial · read 120 of 340", 5*time.Second); err != nil {
+				t.Fatalf("zM hid Reviews status: %v", err)
+			}
+			// Expand all panels with zR and jump back to Flow with [.
+			if _, err := session.KeyToOutput("zR", "Age of open", 5*time.Second); err != nil {
+				t.Fatalf("zR expand-all failed: %v", err)
+			}
+			if _, err := session.KeyToOutput("[", "▌Flow · assignee:me", 5*time.Second); err != nil {
+				t.Fatalf("[ jump to Flow failed: %v", err)
+			}
+			// Move to To Do row (4j) and drill down with enter, then return with backspace.
+			if _, err := session.KeyToOutput("4j", "▌  To Do", 5*time.Second); err != nil {
+				t.Fatalf("4j to To Do failed: %v", err)
+			}
+			if _, err := session.KeyToOutput("\r", "assignee:me status:todo is:open", 5*time.Second); err != nil {
+				t.Fatalf("enter drill-down failed: %v", err)
+			}
+			if _, err := session.KeyToOutput("\x7f", "stats · 12w", 5*time.Second); err != nil {
+				t.Fatalf("backspace return to stats failed: %v", err)
+			}
 			// Scroll to bottom and verify Agents panel is visible.
 			if _, err := session.KeyToOutput("G", "Agents · this host (studio)", 5*time.Second); err != nil {
 				t.Fatalf("scroll to bottom failed: %v", err)

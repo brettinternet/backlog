@@ -479,11 +479,11 @@ func (m Model) disabledReason(a action) string {
 		return "switch to stats layout first"
 	}
 	if m.isStats() {
-		if slices.Contains([]string{"detail", "next-detail-tab", "previous-detail-tab", "left", "right", "next-item", "previous-item", "mark", "visual", "mark-all", "actions", "claim"}, a.id) {
+		if slices.Contains([]string{"next-detail-tab", "previous-detail-tab", "left", "right", "next-item", "previous-item", "mark", "visual", "mark-all", "actions", "claim"}, a.id) {
 			return "select an item"
 		}
-		if slices.Contains([]string{"screen-top", "screen-middle", "screen-bottom", "previous-group", "next-group"}, a.id) ||
-			zCommand(a.id) || strings.HasPrefix(a.id, "sort-") || strings.HasPrefix(a.id, "group-") {
+		if slices.Contains([]string{"screen-top", "screen-middle", "screen-bottom"}, a.id) ||
+			strings.HasPrefix(a.id, "scroll-") || strings.HasPrefix(a.id, "sort-") || strings.HasPrefix(a.id, "group-") {
 			return "unavailable in stats layout"
 		}
 	}
@@ -513,7 +513,7 @@ func (m Model) disabledReason(a action) string {
 	if (a.id == "undo" || a.id == "redo") && m.opts.Store == nil {
 		return "session history is unavailable"
 	}
-	if a.id == "back" && !m.detailFocus {
+	if a.id == "back" && !m.detailFocus && m.statsReturn == nil {
 		return "open an item first"
 	}
 	if a.id == "open-diagram" {

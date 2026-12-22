@@ -453,6 +453,14 @@ func TestComputeFlowWithTimelinesMetricsAndUnknowns(t *testing.T) {
 	if flow.PastP85 == nil || *flow.PastP85 != 1 {
 		t.Errorf("pastP85 = %v, want 1", flow.PastP85)
 	}
+	if !slices.Equal(flow.PastP85Refs, []string{"tasks:BL-4"}) {
+		t.Errorf("pastP85Refs = %v, want [tasks:BL-4]", flow.PastP85Refs)
+	}
+	if raw, err := json.Marshal(flow); err != nil {
+		t.Fatalf("marshal flow: %v", err)
+	} else if strings.Contains(string(raw), "PastP85Refs") || strings.Contains(string(raw), "pastP85Refs") {
+		t.Errorf("PastP85Refs must be excluded from JSON: %s", raw)
+	}
 	// Time in status: todo (6 departures) and active (3 departures) in workflow order.
 	if len(flow.InStatus) != 2 || flow.InStatus[0].Status != "todo" || flow.InStatus[0].N != 6 || flow.InStatus[1].Status != "active" || flow.InStatus[1].N != 3 {
 		t.Errorf("inStatus = %+v", flow.InStatus)

@@ -296,6 +296,7 @@ type FlowPanel struct {
 	Cycle         *Dist          `json:"cycle,omitempty"`
 	InStatus      []StatusDist   `json:"inStatus,omitempty"`
 	PastP85       *int           `json:"pastP85,omitempty"`
+	PastP85Refs   []string       `json:"-"`
 	Forecast      *FlowForecast  `json:"forecast,omitempty"`
 	Proof         *FlowProof     `json:"proof,omitempty"`
 	Assignees     []FlowAssignee `json:"assignees,omitempty"`
