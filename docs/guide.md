@@ -285,6 +285,23 @@ bl tour BL-5 tour.json
 also refuses done without it. See [Linked changes](changes.md) and
 [GitHub](github.md#linked-changes).
 
+## Proof
+
+Record observed evidence by letting `bl` run the verifying command (`bl ac ID
+check N -- COMMAND`), which stamps the clean commit on exit 0. Read the
+rendered proof and its state against linked changes with `bl proof`:
+
+```sh
+bl proof BL-1
+bl proof BL-1 --json
+bl proof BL-2 -- bl check
+```
+
+`bl proof` writes nothing; deliver it once where the reviewer reads (a
+`<!-- bl-proof:ID -->` comment on a pull request, `bl proof ID -- COMMAND | bl
+comment ID -` for sources without criteria, or nothing when a native item ships
+without a pull request). See [Proof](proof.md) and [Automation](automation.md#proof-delivery).
+
 ## Hooks and actions
 
 Hooks run when events happen. Actions run on request from the CLI, MCP, or the

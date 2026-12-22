@@ -11,7 +11,7 @@ var topics embed.FS
 
 // Names returns topics in reading order.
 func Names() []string {
-	return []string{"overview", "workflow", "query", "format", "json", "changes", "tours"}
+	return []string{"overview", "workflow", "query", "format", "json", "changes", "tours", "proof"}
 }
 
 // Read returns a known topic; caller input never becomes a filesystem path.

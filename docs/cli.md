@@ -1140,7 +1140,8 @@ uses reason `adapter-check`. It doesn't trust configured sources. See the
 
 Prints Markdown guidance matching the installed version. Topics: `overview`
 (default), `workflow`, `query`, `format`, `json`, `changes` (forge setup,
-token permissions, provider states, and `bl changes` JSON), `tours`. Unknown
+token permissions, provider states, and `bl changes` JSON), `tours`, `proof`
+(watching proof arrive). Unknown
 topics exit 2. JSON `data` has `topic`, `topics`, and `markdown`.
 
 Guidance never needs a project. In one whose config sets

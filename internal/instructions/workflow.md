@@ -94,6 +94,19 @@ bl ac ID check 1 --dod --if-version VERSION --json -- task ci
 
 Run `bl proof ID` (or `--json`) to read back the recorded evidence and its state against linked changes.
 
+Deliver proof once, where that delivery's reviewer already reads:
+
+- Pull or merge request: upsert one `<!-- bl-proof:ID -->` marked comment on the
+  request via `gh api` (a dedicated bot account may edit its last comment in
+  place), or run the project's proof action.
+- Branch merged locally, or commits on the default branch, for an item with
+  criteria: post nothing. The item is the record and the commit links back.
+- Source without criteria (GitHub Issues, Linear, Jira) and no pull request:
+  post one comment per delivery with `bl proof ID -- COMMAND | bl comment ID -`.
+  If the item has a pull request, use the pull request's comment only.
+- No change at all (decision, spike, operation, `Human:` step): keep commitless
+  evidence under the item's entry and link artifacts through `refs`.
+
 Write plan or summary sections without an editor, and reword an entry in place:
 
 ```sh
