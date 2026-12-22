@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -2150,5 +2152,247 @@ func TestDetailDiagrams(t *testing.T) {
 	}
 	if _, err := renderDiagram(strings.Repeat("A --> B\n", 600), 200, "no-color"); err == nil || !strings.Contains(err.Error(), "over the 4 KiB limit") {
 		t.Fatalf("cap: %v", err)
+	}
+}
+
+// Catches criteria or DoD entries losing text kind/state markers under NO_COLOR,
+// repeating stamp prefixes, or leaking commit/reason on current evidence.
+func TestDetailEvidenceMarkers(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	gitRun := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	gitRun("init", "-q", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte("version: 1\nproject: {id: p}\nsources: [{id: tasks, type: native, path: backlog}]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.txt"), []byte("v0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "backlog.yaml", "app.txt")
+	gitRun("commit", "-q", "-m", "initial")
+
+	gitRun("checkout", "-q", "-b", "bl-1-evidence-markers")
+	if err := os.WriteFile(filepath.Join(root, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "app.txt")
+	gitRun("commit", "-q", "-m", "feat: step 1")
+	staleHead := gitRun("rev-parse", "HEAD")[:12]
+
+	if err := os.WriteFile(filepath.Join(root, "app.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "app.txt")
+	gitRun("commit", "-q", "-m", "feat: step 2")
+	currentHead := gitRun("rev-parse", "HEAD")[:12]
+
+	unknownCommit := "deadbeefcafe"
+	item := model.Item{
+		Ref:      model.Ref{Source: "tasks", ID: "BL-1"},
+		Version:  "v1",
+		Title:    "Evidence markers",
+		Status:   "doing",
+		Category: model.Active,
+		Criteria: []model.Criterion{
+			{Text: "Observed current", Checked: true, Evidence: "ran " + currentHead + ": go test ./internal/tui # p95 9.8 ms"},
+			{Text: "Claimed current", Checked: true, Evidence: "claimed " + currentHead + ": tour step 4"},
+			{Text: "Unknown no commit", Checked: true, Evidence: "manual check"},
+		},
+		DoD: []model.Criterion{
+			{Text: "Stale gate", Checked: true, Evidence: "ran " + staleHead + ": task ci"},
+			{Text: "Unknown commit", Checked: true, Evidence: "ran " + unknownCommit + ": go test ./..."},
+		},
+	}
+
+	disc, err := project.Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := project.Config{Project: project.ProjectConfig{ID: "p"}, Discovery: disc, Changes: project.ChangesConfig{Git: true}}
+	localData := changes.LoadLocal(context.Background(), changes.Options{Discovery: disc, Git: true}, changes.Data{})
+	linked := engine.LinkChanges(cfg, []model.Item{item}, &changes.State{Projects: map[string]changes.Data{"p": localData}})[item.Ref]
+	if len(linked) == 0 {
+		t.Fatal("expected linked branch change for BL-1")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	m := New(Options{
+		Context: ctx, NoColor: true, Project: "fixture", Workspace: &cfg,
+		Read: func(_ context.Context, _ model.Ref) (model.Item, error) { return item, nil },
+	})
+	m.width, m.height = 140, 36
+	row := engine.Row{Ref: item.Ref, Version: item.Version, Title: item.Title, Status: item.Status, Category: item.Category, Changes: linked}
+	m.data = prepareGroupedRows([]engine.RowGroup{{Value: "doing", Rows: []engine.Row{row}}}, nil, false, "", nil)
+	m.data.widths = measure(m.data.rows, nil)
+	m, _ = detailKey(m, tea.KeyEnter, 0)
+	m = settleDetail(t, m)
+	m, _ = detailKey(m, tea.KeyTab, 0)
+	m = settleDetail(t, m)
+
+	view := ansi.Strip(m.View().Content)
+	for _, want := range []string{
+		"↳ ran · current · go test ./internal/tui # p95 9.8 ms",
+		"↳ claimed · current · tour step 4",
+		"↳ claimed · unknown (no-commit) · manual check",
+		"↳ ran · stale (" + staleHead + ") · task ci",
+		"↳ ran · unknown (" + unknownCommit + ", not-in-change) · go test ./...",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in Criteria view:\n%s", want, view)
+		}
+	}
+	for _, unwanted := range []string{
+		currentHead,
+		"ran " + currentHead + ":",
+		"claimed " + currentHead + ":",
+		"ran " + staleHead + ":",
+		"ran " + unknownCommit + ":",
+	} {
+		if strings.Contains(view, unwanted) {
+			t.Fatalf("unexpected %q in Criteria view:\n%s", unwanted, view)
+		}
+	}
+}
+
+// Catches evidence state derivation running on the update loop, rendering
+// state before changes arrive, or failing to invalidate cached Criteria renders
+// when changes arrive or move.
+func TestDetailEvidenceWorkerAndUpdateLoop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	head1 := "111111111111"
+	head2 := "222222222222"
+	item := model.Item{
+		Ref:      model.Ref{Source: "tasks", ID: "BL-1"},
+		Version:  "v1",
+		Title:    "Async evidence",
+		Status:   "doing",
+		Category: model.Active,
+		Criteria: []model.Criterion{
+			{Text: "Run test", Checked: true, Evidence: "ran " + head1 + ": go test ./internal/tui"},
+			{Text: "Tour", Checked: true, Evidence: "claimed " + head1 + ": tour step 1"},
+		},
+	}
+
+	var reads, derivations atomic.Int32
+	m := New(Options{
+		Context: ctx, NoColor: true, Project: "fixture",
+		Read: func(_ context.Context, _ model.Ref) (model.Item, error) {
+			reads.Add(1)
+			return item, nil
+		},
+	})
+	m.detailWorker.evidence = func(_ context.Context, it model.Item, linked []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof) {
+		derivations.Add(1)
+		criteria := make([]*model.EvidenceProof, len(it.Criteria))
+		for i, c := range it.Criteria {
+			p, ok := model.ParseEvidence(c.Evidence)
+			if !ok {
+				continue
+			}
+			if len(linked) > 0 {
+				if linked[0].Head == p.Commit {
+					p.State = model.EvidenceCurrent
+				} else {
+					p.State = model.EvidenceStale
+				}
+			}
+			criteria[i] = &p
+		}
+		return criteria, nil
+	}
+	m.width, m.height = 140, 30
+
+	rowNoChanges := engine.Row{Ref: item.Ref, Version: item.Version, Title: item.Title, Status: item.Status, Category: item.Category}
+	m.data = prepareGroupedRows([]engine.RowGroup{{Value: "doing", Rows: []engine.Row{rowNoChanges}}}, nil, false, "", nil)
+	m.data.widths = measure(m.data.rows, nil)
+
+	// Open detail and switch to Criteria without settling: Update and View must
+	// not read files or derive evidence state synchronously.
+	m, _ = detailKey(m, tea.KeyEnter, 0)
+	m = settleDetail(t, m)
+	reads.Store(0)
+	derivations.Store(0)
+
+	// Switch to Criteria via Tab (submits to worker goroutine, not update loop).
+	// Hold worker until after we render View() to verify Update/View do no work.
+	gate := make(chan struct{})
+	origEvidence := m.detailWorker.evidence
+	m.detailWorker.evidence = func(ctx context.Context, it model.Item, linked []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof) {
+		<-gate
+		return origEvidence(ctx, it, linked)
+	}
+	m, _ = detailKey(m, tea.KeyTab, 0)
+	_ = m.View()
+	if reads.Load() != 0 || derivations.Load() != 0 {
+		t.Fatalf("update/view performed worker work: reads=%d derivations=%d", reads.Load(), derivations.Load())
+	}
+	close(gate)
+	m = settleDetail(t, m)
+
+	// Before changes arrive, Criteria renders kind alone (no state, no commit).
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "↳ ran · go test ./internal/tui") || !strings.Contains(view, "↳ claimed · tour step 1") {
+		t.Fatalf("expected kind-only markers before changes arrive:\n%s", view)
+	}
+	for _, stateWord := range []string{"current", "stale", "unknown", head1} {
+		if strings.Contains(view, stateWord) {
+			t.Fatalf("unexpected %q before changes arrive:\n%s", stateWord, view)
+		}
+	}
+
+	// Changes arrive via foldedMsg: Update schedules detail without doing I/O,
+	// and Criteria cache invalidates so derived state appears.
+	m.detailWorker.evidence = origEvidence
+	reads.Store(0)
+	derivations.Store(0)
+	rowWithHead1 := rowNoChanges
+	rowWithHead1.Changes = []changes.Change{{ID: "branch:bl-1", Stage: changes.StageBranch, State: changes.StateOpen, Head: head1}}
+	dataHead1 := prepareGroupedRows([]engine.RowGroup{{Value: "doing", Rows: []engine.Row{rowWithHead1}}}, nil, false, "", nil)
+	dataHead1.widths = measure(dataHead1.rows, nil)
+	next, cmd := m.Update(foldedMsg{serial: m.serial, data: dataHead1, selected: 1})
+	m = next.(Model)
+	_ = m.View()
+	if cmd == nil {
+		t.Fatal("expected foldedMsg with new changes to schedule detail refresh")
+	}
+	if reads.Load() != 0 || derivations.Load() != 0 {
+		t.Fatalf("foldedMsg Update/View performed worker work: reads=%d derivations=%d", reads.Load(), derivations.Load())
+	}
+	m = settleDetail(t, m)
+	if derivations.Load() != 1 {
+		t.Fatalf("expected 1 worker derivation after changes arrived, got %d", derivations.Load())
+	}
+	view = ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "↳ ran · current · go test ./internal/tui") || !strings.Contains(view, "↳ claimed · current · tour step 1") {
+		t.Fatalf("expected current state after changes arrived:\n%s", view)
+	}
+
+	// Linked change head moves: Criteria cache invalidates again and turns stale.
+	rowWithHead2 := rowNoChanges
+	rowWithHead2.Changes = []changes.Change{{ID: "branch:bl-1", Stage: changes.StageBranch, State: changes.StateOpen, Head: head2}}
+	dataHead2 := prepareGroupedRows([]engine.RowGroup{{Value: "doing", Rows: []engine.Row{rowWithHead2}}}, nil, false, "", nil)
+	dataHead2.widths = measure(dataHead2.rows, nil)
+	next, _ = m.Update(foldedMsg{serial: m.serial, data: dataHead2, selected: 1})
+	m = next.(Model)
+	m = settleDetail(t, m)
+	view = ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "↳ ran · stale ("+head1+") · go test ./internal/tui") || !strings.Contains(view, "↳ claimed · stale ("+head1+") · tour step 1") {
+		t.Fatalf("expected stale state with commit after head moved:\n%s", view)
 	}
 }

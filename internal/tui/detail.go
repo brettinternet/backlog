@@ -322,6 +322,7 @@ type detailWorker struct {
 	render   func(body string, width int, theme string) (string, error)
 	history  func(context.Context, model.Item, []changes.Change, func(context.Context, changes.Change) (changes.Review, error)) history.Result
 	position func(model.Ref) string // the event log's position, so new events redraw History
+	evidence func(context.Context, model.Item, []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof)
 	recent   historyCache
 	// changeDetail reads a change's files and commits, with their patches when
 	// asked; recentChange keeps the last that a worktree's edits can't change.
@@ -582,7 +583,17 @@ func (worker *detailWorker) prepare(ctx context.Context, request detailRequest) 
 	if request.tab == tabHistory {
 		page = historyLines(worker.loadHistory(ctx, item, request.row.Changes, key, request.fresh), request, max(1, request.width))
 	} else {
-		page, err = detailPage(ctx, item, request, worker.render)
+		var criteriaProof, dodProof []*model.EvidenceProof
+		if request.tab == tabCriteria {
+			derive := worker.evidence
+			if derive == nil {
+				derive = func(ctx context.Context, item model.Item, linked []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof) {
+					return engine.DeriveCriteriaProof(ctx, nil, item, linked)
+				}
+			}
+			criteriaProof, dodProof = derive(ctx, item, request.row.Changes)
+		}
+		page, err = detailPage(ctx, item, request, worker.render, criteriaProof, dodProof)
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -852,6 +863,8 @@ func detailDependency(row engine.Row, tab detailTab) string {
 	switch tab {
 	case tabOverview:
 		return row.ReadinessVersion
+	case tabCriteria:
+		return changesVersion(row.Changes)
 	case tabRelations:
 		return row.RelationVersion
 	case tabHistory:
@@ -892,7 +905,7 @@ func (body *cappedBody) write(value string) {
 
 // detailPage builds one tab. Fields and graphs are laid out directly; prose is
 // rendered as Markdown in a single renderer call, capped before rendering.
-func detailPage(ctx context.Context, item model.Item, request detailRequest, render func(string, int, string) (string, error)) (rendered, error) {
+func detailPage(ctx context.Context, item model.Item, request detailRequest, render func(string, int, string) (string, error), criteriaProof, dodProof []*model.EvidenceProof) (rendered, error) {
 	t, width := request.theme, max(1, request.width)
 	limit := bodyLimit
 	if request.expanded {
@@ -908,7 +921,7 @@ func detailPage(ctx context.Context, item model.Item, request detailRequest, ren
 		}
 		body.write(item.Description)
 	case tabCriteria:
-		page.lines, page.entries = criteriaLines(item, t, width)
+		page.lines, page.entries = criteriaLines(item, criteriaProof, dodProof, t, width)
 	case tabNotes:
 		for _, section := range []struct{ name, text string }{{"Plan", item.Plan}, {"Notes", item.Notes}, {"Summary", item.Summary}} {
 			if section.text == "" {
@@ -1057,10 +1070,10 @@ func progress(t theme, done, total, width int) string {
 	return bar
 }
 
-func criteriaLines(item model.Item, t theme, width int) ([]string, []int) {
+func criteriaLines(item model.Item, criteriaProof, dodProof []*model.EvidenceProof, t theme, width int) ([]string, []int) {
 	var lines []string
 	var criteria []int
-	section := func(name string, list []model.Criterion) {
+	section := func(name string, list []model.Criterion, proofs []*model.EvidenceProof) {
 		done := 0
 		for _, c := range list {
 			if c.Checked {
@@ -1079,7 +1092,7 @@ func criteriaLines(item model.Item, t theme, width int) ([]string, []int) {
 			lines = append(lines, t.muted.render("  None"))
 			return
 		}
-		for _, c := range list {
+		for idx, c := range list {
 			box, style := "☐", paint{}
 			if c.Checked {
 				box, style = t.green.render("✓"), t.muted
@@ -1093,21 +1106,110 @@ func criteriaLines(item model.Item, t theme, width int) ([]string, []int) {
 					lines = append(lines, "    "+style.render(part))
 				}
 			}
-			if c.Evidence != "" {
-				evidence := ansi.Wrap(textutil.Line(c.Evidence), max(1, width-6), "")
-				for i, part := range strings.Split(evidence, "\n") {
-					prefix := "    ↳ "
-					if i > 0 {
-						prefix = "      "
-					}
-					lines = append(lines, t.muted.render(prefix+part))
-				}
+			var proof model.EvidenceProof
+			var ok bool
+			if idx < len(proofs) && proofs[idx] != nil {
+				proof, ok = *proofs[idx], true
+			} else {
+				proof, ok = model.ParseEvidence(c.Evidence)
+			}
+			if ok {
+				lines = append(lines, evidenceLines(proof, t, width)...)
 			}
 		}
 	}
-	section("Acceptance criteria", item.Criteria)
-	section("Definition of done", item.DoD)
+	section("Acceptance criteria", item.Criteria, criteriaProof)
+	section("Definition of done", item.DoD, dodProof)
 	return lines, criteria
+}
+
+func deriveEvidence(cfg *project.Config) func(context.Context, model.Item, []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof) {
+	return func(ctx context.Context, item model.Item, linked []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof) {
+		return engine.DeriveCriteriaProof(ctx, cfg, item, linked)
+	}
+}
+
+func evidenceLines(proof model.EvidenceProof, t theme, width int) []string {
+	marker, markerWidth := formatEvidenceMarker(proof, t)
+	body := textutil.Line(evidenceBody(proof))
+	room := max(1, width-6)
+	if body == "" {
+		return []string{t.muted.render("    ↳ ") + marker}
+	}
+	sep := " · "
+	firstRoom := room - markerWidth - ansi.StringWidth(sep)
+	if firstRoom >= 12 {
+		if ansi.StringWidth(body) <= firstRoom {
+			return []string{t.muted.render("    ↳ ") + marker + t.muted.render(sep+body)}
+		}
+		wrappedFirst := ansi.Wrap(body, firstRoom, "")
+		first, _, _ := strings.Cut(wrappedFirst, "\n")
+		var rest string
+		if len(first) < len(body) {
+			rest = strings.TrimLeft(body[len(first):], " ")
+		}
+		lines := []string{t.muted.render("    ↳ ") + marker + t.muted.render(sep+first)}
+		if rest != "" {
+			for part := range strings.SplitSeq(ansi.Wrap(rest, room, ""), "\n") {
+				lines = append(lines, t.muted.render("      "+part))
+			}
+		}
+		return lines
+	}
+	lines := []string{t.muted.render("    ↳ ") + marker}
+	for part := range strings.SplitSeq(ansi.Wrap(body, room, ""), "\n") {
+		lines = append(lines, t.muted.render("      "+part))
+	}
+	return lines
+}
+
+func formatEvidenceMarker(proof model.EvidenceProof, t theme) (string, int) {
+	kind := string(proof.Kind)
+	kindStyle := t.muted
+	if proof.Kind == model.EvidenceRan {
+		kindStyle = t.cyan
+	}
+	styled := kindStyle.render(kind)
+	plain := kind
+	if proof.State == "" {
+		return styled, ansi.StringWidth(plain)
+	}
+	stateText := string(proof.State)
+	stateStyle := t.yellow
+	if proof.State == model.EvidenceCurrent {
+		stateStyle = t.green
+	}
+	styled += t.muted.render(" · ") + stateStyle.render(stateText)
+	plain += " · " + stateText
+	if proof.State == model.EvidenceStale || proof.State == model.EvidenceUnknown {
+		var details []string
+		if proof.Commit != "" {
+			commit := model.ShortCommit(proof.Commit)
+			if commit == "" {
+				commit = proof.Commit
+			}
+			details = append(details, textutil.Line(commit))
+		}
+		if proof.Reason != "" {
+			details = append(details, textutil.Line(proof.Reason))
+		}
+		if len(details) > 0 {
+			suffix := " (" + strings.Join(details, ", ") + ")"
+			styled += t.muted.render(suffix)
+			plain += suffix
+		}
+	}
+	return styled, ansi.StringWidth(plain)
+}
+
+func evidenceBody(proof model.EvidenceProof) string {
+	if proof.Kind == model.EvidenceRan {
+		if proof.Note != "" {
+			return proof.Command + " # " + proof.Note
+		}
+		return proof.Command
+	}
+	return proof.Note
 }
 
 // relationLines draws the dependency flow (blockers → item → blocked) and the

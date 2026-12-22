@@ -204,6 +204,61 @@ func applyStateToCriteria(ctx context.Context, deriver *evidenceStateDeriver, en
 	}
 }
 
+// DeriveCriteriaProof parses each criterion and definition-of-done entry's
+// evidence and, when linked is non-empty, derives its state and reason against
+// linked changes. It runs Git only when needed to compare commits against
+// linked changes and is intended for background workers (design.md D14).
+func DeriveCriteriaProof(ctx context.Context, cfg *project.Config, item model.Item, linked []changes.Change) ([]*model.EvidenceProof, []*model.EvidenceProof) {
+	criteria := parseCriteriaProof(item.Criteria)
+	dod := parseCriteriaProof(item.DoD)
+	if len(linked) == 0 || (!hasAnyProof(criteria) && !hasAnyProof(dod)) {
+		return criteria, dod
+	}
+	var itemDirs []string
+	if cfg != nil {
+		key := item.Project
+		if key == "" {
+			key = cfg.Project.ID
+		}
+		itemDirs = ProjectItemDirs(projectConfigFor(*cfg, key))
+	}
+	deriver := newEvidenceStateDeriver(linked, nil, itemDirs, git.Run)
+	deriveProofSlice(ctx, deriver, criteria)
+	deriveProofSlice(ctx, deriver, dod)
+	return criteria, dod
+}
+
+func parseCriteriaProof(entries []model.Criterion) []*model.EvidenceProof {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]*model.EvidenceProof, len(entries))
+	for i, c := range entries {
+		if proof, ok := model.ParseEvidence(c.Evidence); ok {
+			out[i] = &proof
+		}
+	}
+	return out
+}
+
+func hasAnyProof(entries []*model.EvidenceProof) bool {
+	for _, p := range entries {
+		if p != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveProofSlice(ctx context.Context, deriver *evidenceStateDeriver, entries []*model.EvidenceProof) {
+	for _, p := range entries {
+		if p == nil {
+			continue
+		}
+		p.State, p.Reason = deriver.derive(ctx, p.Commit)
+	}
+}
+
 // ItemProof loads an item's linked changes, derives evidence state and
 // independent verifier marks, and returns the ProofResult for bl proof and MCP
 // proof. It writes nothing and runs no commands.
