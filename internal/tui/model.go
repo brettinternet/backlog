@@ -165,8 +165,11 @@ type Model struct {
 	statsApplied             uint64
 	statsReport              *stats.Report
 	statsError               string
-	statsLines               []string
+	statsLines               []statsLine
+	statsCursor              int
 	statsScroll              int
+	statsFolded              map[string]bool
+	statsReturn              *statsReturnFrame
 	statsCache               map[statsCacheKey]stats.Report
 	statsCacheGen            uint64
 	detailOpen               bool

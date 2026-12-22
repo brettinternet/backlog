@@ -62,6 +62,7 @@ type FlowSamples struct {
 	CycleUnknown       int
 	InStatus           []StatusDistSamples
 	ActiveAges         []int64
+	ActiveRefs         []string
 	HasCriteriaSources bool
 	ProofRan           []int
 	ProofClaimed       []int
@@ -241,6 +242,7 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 	created := make([]int, len(w.Bounds))
 	var closed, canceled, openSeries, activeSeries []int
 	var leadSamples, cycleSamples, activeAges []int64
+	var activeRefs []string
 	var leadByBucket, cycleByBucket [][]int64
 	var proofRan, proofClaimed, proofMissing []int
 	var proofCurrent, proofOf, proofUnknown []int
@@ -563,6 +565,7 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 					age = 0
 				}
 				activeAges = append(activeAges, age)
+				activeRefs = append(activeRefs, formatFlowRef(item.Ref))
 			}
 			continue
 		}
@@ -729,6 +732,7 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 				age = 0
 			}
 			activeAges = append(activeAges, age)
+			activeRefs = append(activeRefs, formatFlowRef(item.Ref))
 		}
 	}
 	if ctx.Err() != nil {
@@ -806,6 +810,7 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		CycleUnknown:       cycleUnknown,
 		InStatus:           inStatus,
 		ActiveAges:         activeAges,
+		ActiveRefs:         activeRefs,
 		HasCriteriaSources: hasCriteriaSources,
 		ProofRan:           proofRan,
 		ProofClaimed:       proofClaimed,
@@ -1025,15 +1030,24 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 		}
 	}
 
+	const maxPastP85Refs = 50
 	if cycle.P85 != nil {
 		past := 0
 		threshold := *cycle.P85
-		for _, age := range samples.ActiveAges {
+		var pastRefs []string
+		hasRefs := len(samples.ActiveRefs) == len(samples.ActiveAges)
+		for i, age := range samples.ActiveAges {
 			if age > threshold {
 				past++
+				if hasRefs && len(pastRefs) < maxPastP85Refs && samples.ActiveRefs[i] != "" {
+					pastRefs = append(pastRefs, samples.ActiveRefs[i])
+				}
 			}
 		}
 		panel.PastP85 = &past
+		if len(pastRefs) > 0 {
+			panel.PastP85Refs = pastRefs
+		}
 	}
 
 	if (samples.BucketKind == BucketWeek || samples.BucketKind == BucketFourWeek) && len(closed) >= 4 {
@@ -1212,6 +1226,7 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		merged.CycleSamples = make([]int64, 0, totalCycle)
 		merged.CycleByBucket = make([][]int64, bucketCount)
 		merged.ActiveAges = make([]int64, 0, totalActive)
+		merged.ActiveRefs = make([]string, 0, totalActive)
 		if merged.HasCriteriaSources {
 			merged.ProofRan = make([]int, bucketCount)
 			merged.ProofClaimed = make([]int, bucketCount)
@@ -1290,6 +1305,11 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 				merged.CycleByBucket[i] = append(merged.CycleByBucket[i], p.CycleByBucket[i]...)
 			}
 			merged.ActiveAges = append(merged.ActiveAges, p.ActiveAges...)
+			if len(p.ActiveRefs) == len(p.ActiveAges) {
+				merged.ActiveRefs = append(merged.ActiveRefs, p.ActiveRefs...)
+			} else if len(p.ActiveAges) > 0 {
+				merged.ActiveRefs = append(merged.ActiveRefs, make([]string, len(p.ActiveAges))...)
+			}
 			merged.ReopenedCount += p.ReopenedCount
 			merged.ReopenedOf += p.ReopenedOf
 			for typ, count := range p.ClosedByType {
@@ -1432,4 +1452,14 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 
 func isOpenCategory(c model.StatusCategory) bool {
 	return c == model.Backlog || c == model.Todo || c == model.Active
+}
+
+func formatFlowRef(ref model.Ref) string {
+	if ref.ID == "" {
+		return ""
+	}
+	if ref.Source != "" {
+		return ref.Source + ":" + ref.ID
+	}
+	return ref.ID
 }

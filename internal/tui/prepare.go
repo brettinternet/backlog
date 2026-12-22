@@ -217,7 +217,9 @@ func (m *Model) switchView(n int) {
 	m.foldAll = m.views[n].foldAll
 	m.selected = 0
 	m.top = 0
+	m.statsCursor = 0
 	m.statsScroll = 0
+	m.statsReturn = nil
 	m.board = boardState{}
 	m.loading = true
 	m.folded = m.views[n].folded
@@ -241,8 +243,10 @@ func (m *Model) toggleLayout(layout string) tea.Cmd {
 		v.Layout = layout
 	}
 	m.board = boardState{}
+	m.statsReturn = nil
 	if v.Layout == "stats" {
 		m.closeDetail()
+		m.statsCursor = 0
 		m.statsScroll = 0
 		m.requestStats()
 		return nil

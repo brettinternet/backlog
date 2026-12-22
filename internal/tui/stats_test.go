@@ -13,6 +13,7 @@ import (
 	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/engine"
 	"github.com/brettinternet/backlog/internal/project"
+	"github.com/brettinternet/backlog/internal/query"
 	"github.com/brettinternet/backlog/internal/stats"
 	"github.com/brettinternet/backlog/internal/testkit"
 	"github.com/charmbracelet/x/ansi"
@@ -472,23 +473,23 @@ func TestStatsAsyncUpdateCancelCacheAndKeys(t *testing.T) {
 		t.Fatal("cache hit did not immediately populate stats report")
 	}
 
-	// Scroll keys work (j, k, ctrl+d, ctrl+u, G, g g).
+	// Cursor and scroll keys work (j, k, ctrl+d, ctrl+u, G, g g).
 	m = send(m, "j")
-	if m.statsScroll != 1 {
-		t.Fatalf("after j scroll = %d, want 1", m.statsScroll)
+	if m.statsCursor != 1 {
+		t.Fatalf("after j cursor = %d, want 1", m.statsCursor)
 	}
 	m = send(m, "G")
-	if m.statsScroll == 0 {
-		t.Fatal("G did not scroll to bottom")
+	if m.statsCursor != len(m.statsLines)-1 || m.statsScroll == 0 {
+		t.Fatalf("G cursor=%d scroll=%d, want bottom", m.statsCursor, m.statsScroll)
 	}
 	m = send(m, "g")
 	m = send(m, "g")
-	if m.statsScroll != 0 {
-		t.Fatalf("gg scroll = %d, want 0", m.statsScroll)
+	if m.statsCursor != 0 || m.statsScroll != 0 {
+		t.Fatalf("gg cursor=%d scroll=%d, want 0, 0", m.statsCursor, m.statsScroll)
 	}
 
-	// Keys that need a selected item are disabled with the standard hint.
-	for _, key := range []string{"s", "D", "C", "enter", "space"} {
+	// Keys that need a selected item remain disabled with the standard hint.
+	for _, key := range []string{"s", "p", "e", "D", "C", "space"} {
 		m.notice = ""
 		m = send(m, key)
 		if !strings.HasPrefix(m.notice, "Disabled: ") {
@@ -508,7 +509,7 @@ func TestStatsPanelStatuses(t *testing.T) {
 	r.Activity.Reason = "git log timed out"
 	r.Agents = stats.UnavailableAgents("no local event log")
 
-	lines := renderStatsReport(r, 120, newTheme(true, false, nil, nil))
+	lines := statsLineTexts(renderStatsReport(r, 120, newTheme(true, false, nil, nil), nil))
 	out := strings.Join(lines, "\n")
 
 	if !strings.Contains(out, "Flow · assignee:me") || !strings.Contains(out, "31 open · 58 closed") {
@@ -535,7 +536,7 @@ func TestStatsLayoutResponsiveAndAccessible(t *testing.T) {
 	r := fullMockupReport()
 
 	// Wide (120 cols): Open and Week to sit on the same line; Age of open and Time in status sit on the same line.
-	wideLines := renderStatsReport(r, 120, newTheme(false, false, nil, nil))
+	wideLines := statsLineTexts(renderStatsReport(r, 120, newTheme(false, false, nil, nil), nil))
 	foundSideBySideBuckets := false
 	foundSideBySideMetrics := false
 	for _, line := range wideLines {
@@ -564,7 +565,7 @@ func TestStatsLayoutResponsiveAndAccessible(t *testing.T) {
 		{"80col-high-contrast", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lines := renderStatsReport(r, 80, newTheme(tc.noColor, tc.highContrast, nil, nil))
+			lines := statsLineTexts(renderStatsReport(r, 80, newTheme(tc.noColor, tc.highContrast, nil, nil), nil))
 			for i, line := range lines {
 				if tc.noColor && ansi.Strip(line) != line {
 					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
@@ -596,7 +597,7 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 	t.Parallel()
 	th := newTheme(true, false, nil, nil)
 	r := fullMockupReport()
-	full := ansi.Strip(strings.Join(renderAgentsPanel(r.Agents, 100, true, th), "\n"))
+	full := ansi.Strip(strings.Join(statsLineTexts(renderAgentsPanel(r.Agents, 100, true, th, nil)), "\n"))
 	for _, want := range []string{
 		"Agents · this host (studio)",
 		"58 closed · 9 unknown",
@@ -623,7 +624,7 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 		Sessions: &stats.SessionStats{P50: &p50, P85: &p85, Single: 0.75},
 		Kinds:    []stats.AgentKind{{Agent: "claude", Closed: 3}, {Agent: "person", Closed: 1}},
 	}
-	partialOut := ansi.Strip(strings.Join(renderAgentsPanel(partial, 100, true, th), "\n"))
+	partialOut := ansi.Strip(strings.Join(statsLineTexts(renderAgentsPanel(partial, 100, true, th, nil)), "\n"))
 	for _, want := range []string{
 		"Agents · this host (studio)",
 		"partial · claim metrics unavailable",
@@ -772,7 +773,7 @@ func TestStatsReviewDemandGatingAndFirstFrame(t *testing.T) {
 func TestStatsActivityPanelMockupAndUnavailable(t *testing.T) {
 	t.Parallel()
 	r := fullMockupReport()
-	lines := renderStatsReport(r, 120, newTheme(true, false, nil, nil))
+	lines := statsLineTexts(renderStatsReport(r, 120, newTheme(true, false, nil, nil), nil))
 	out := strings.Join(lines, "\n")
 
 	for _, want := range []string{"Activity · main", "186 commits", "bob  me", "3,210", "6,480"} {
@@ -792,7 +793,7 @@ func TestStatsActivityPanelMockupAndUnavailable(t *testing.T) {
 	}
 
 	r.Activity = stats.UnavailableActivity("no git repository")
-	unavailLines := renderStatsReport(r, 120, newTheme(true, false, nil, nil))
+	unavailLines := statsLineTexts(renderStatsReport(r, 120, newTheme(true, false, nil, nil), nil))
 	unavailOut := strings.Join(unavailLines, "\n")
 	if !strings.Contains(unavailOut, "Activity") || !strings.Contains(unavailOut, "unavailable · no git repository") {
 		t.Fatalf("unavailable Activity missing header/reason:\n%s", unavailOut)
@@ -820,7 +821,7 @@ func TestStatsReviewsGolden(t *testing.T) {
 		{"stats-reviews-80", 80},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lines := renderReviewsPanel(r.Window, r.Reviews, tc.width, tc.width >= statsWideThreshold, th)
+			lines := statsLineTexts(renderReviewsPanel(r.Window, r.Reviews, tc.width, tc.width >= statsWideThreshold, th, nil))
 			for i, line := range lines {
 				if ansi.Strip(line) != line {
 					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
@@ -850,7 +851,7 @@ func TestStatsActivityGolden(t *testing.T) {
 		{"stats-activity-80", 80, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lines := renderActivityPanel(r.Window, r.Activity, tc.width, tc.wide, th)
+			lines := statsLineTexts(renderActivityPanel(r.Window, r.Activity, tc.width, tc.wide, th, nil))
 			for i, line := range lines {
 				if ansi.Strip(line) != line {
 					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
@@ -885,7 +886,7 @@ func TestStatsAgentsGolden(t *testing.T) {
 		{"stats-agents-80", 80, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lines := renderAgentsPanel(r.Agents, tc.width, tc.wide, th)
+			lines := statsLineTexts(renderAgentsPanel(r.Agents, tc.width, tc.wide, th, nil))
 			for i, line := range lines {
 				if ansi.Strip(line) != line {
 					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
@@ -916,10 +917,10 @@ func TestStatsGolden(t *testing.T) {
 	t.Parallel()
 	r := fullMockupReport()
 
-	wide := strings.Join(renderStatsReport(r, 120, newTheme(true, false, nil, nil)), "\n") + "\n"
+	wide := strings.Join(statsLineTexts(renderStatsReport(r, 120, newTheme(true, false, nil, nil), nil)), "\n") + "\n"
 	golden(t, "stats-120", wide)
 
-	narrow := strings.Join(renderStatsReport(r, 80, newTheme(true, false, nil, nil)), "\n") + "\n"
+	narrow := strings.Join(statsLineTexts(renderStatsReport(r, 80, newTheme(true, false, nil, nil), nil)), "\n") + "\n"
 	if ansi.Strip(narrow) != narrow {
 		t.Fatal("NO_COLOR stats golden contains ANSI escapes")
 	}
@@ -968,7 +969,7 @@ func TestStatsVisualsGolden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			th := newTheme(true, false, nil, nil)
-			lines := renderStatsReport(r, tc.width, th)
+			lines := statsLineTexts(renderStatsReport(r, tc.width, th, nil))
 			for i, line := range lines {
 				if ansi.Strip(line) != line {
 					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
@@ -994,7 +995,7 @@ func TestStatsVisualsGolden(t *testing.T) {
 				}
 			}
 			// High-contrast rendering must produce the exact same plain text and stay within width.
-			hcLines := renderStatsReport(r, tc.width, newTheme(false, true, nil, nil))
+			hcLines := statsLineTexts(renderStatsReport(r, tc.width, newTheme(false, true, nil, nil), nil))
 			for i, line := range hcLines {
 				if w := ansi.StringWidth(line); w > tc.width {
 					t.Fatalf("high-contrast line %d exceeds %d cols (%d): %q", i, tc.width, w, ansi.Strip(line))
@@ -1033,7 +1034,7 @@ func TestStatsFlowGolden(t *testing.T) {
 		{"stats-flow-80", 80, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lines := renderFlowPanel(r.Window, r.Flow, tc.width, tc.wide, th)
+			lines := statsLineTexts(renderFlowPanel(r.Window, r.Flow, tc.width, tc.wide, th, nil))
 			for i, line := range lines {
 				if ansi.Strip(line) != line {
 					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
@@ -1067,7 +1068,7 @@ func TestStatsFlowGolden(t *testing.T) {
 	// Single-assignee query (e.g. Mine tab) hides the Assignees table.
 	rSingle := fullMockupReport()
 	rSingle.Flow.Query = "assignee:me"
-	singleOut := strings.Join(renderFlowPanel(rSingle.Window, rSingle.Flow, 120, true, th), "\n")
+	singleOut := strings.Join(statsLineTexts(renderFlowPanel(rSingle.Window, rSingle.Flow, 120, true, th, nil)), "\n")
 	if strings.Contains(singleOut, "Assignee") {
 		t.Fatalf("single-assignee Flow query must hide Assignees table:\n%s", singleOut)
 	}
@@ -1076,7 +1077,7 @@ func TestStatsFlowGolden(t *testing.T) {
 	rUnassigned := fullMockupReport()
 	rUnassigned.Flow.Query = ""
 	rUnassigned.Flow.Assignees = []stats.FlowAssignee{{Assignee: "", Name: "unassigned", Unassigned: true, Open: 5}}
-	unassignedOut := strings.Join(renderFlowPanel(rUnassigned.Window, rUnassigned.Flow, 120, true, th), "\n")
+	unassignedOut := strings.Join(statsLineTexts(renderFlowPanel(rUnassigned.Window, rUnassigned.Flow, 120, true, th, nil)), "\n")
 	if strings.Contains(unassignedOut, "Assignee") {
 		t.Fatalf("all-unassigned Flow panel must hide Assignees table:\n%s", unassignedOut)
 	}
@@ -1097,7 +1098,7 @@ func TestStatsDeltasTrendAndHeatmapGolden(t *testing.T) {
 	r.Flow.Previous = &stats.FlowPrevious{Closed: 51, LeadP50: &prevLead, CycleP50: &prevCycle}
 	r.Flow.OpenSeries = []int{18, 22, 27, 31}
 	r.Flow.ActiveSeries = []int{4, 5, 5, 6}
-	flowOut := strings.Join(renderFlowPanel(r.Window, r.Flow, 120, true, th), "\n")
+	flowOut := strings.Join(statsLineTexts(renderFlowPanel(r.Window, r.Flow, 120, true, th, nil)), "\n")
 	for _, want := range []string{
 		"58 closed (+14%)",
 		"(-25%)",
@@ -1114,7 +1115,7 @@ func TestStatsDeltasTrendAndHeatmapGolden(t *testing.T) {
 
 	// Zero previous value must omit delta.
 	r.Flow.Previous = &stats.FlowPrevious{Closed: 0}
-	zeroOut := strings.Join(renderFlowPanel(r.Window, r.Flow, 120, true, th), "\n")
+	zeroOut := strings.Join(statsLineTexts(renderFlowPanel(r.Window, r.Flow, 120, true, th, nil)), "\n")
 	if strings.Contains(zeroOut, "closed (") || strings.Contains(zeroOut, "(+") || strings.Contains(zeroOut, "(-") {
 		t.Fatalf("zero previous value should omit delta:\n%s", zeroOut)
 	}
@@ -1140,12 +1141,12 @@ func TestStatsDeltasTrendAndHeatmapGolden(t *testing.T) {
 			Previous: &stats.ActivityPrevious{Commits: 165},
 		}},
 	}
-	lines12Narrow := renderActivityPanel(w12, act12, 60, false, th)
+	lines12Narrow := statsLineTexts(renderActivityPanel(w12, act12, 60, false, th, nil))
 	out12Narrow := strings.Join(lines12Narrow, "\n")
 	if strings.Contains(out12Narrow, "Less  · ░ ▒ ▓ █  More") {
 		t.Fatalf("12w heatmap must drop at 60 cols:\n%s", out12Narrow)
 	}
-	lines12 := renderActivityPanel(w12, act12, 80, false, th)
+	lines12 := statsLineTexts(renderActivityPanel(w12, act12, 80, false, th, nil))
 	for i, line := range lines12 {
 		if ansi.Strip(line) != line {
 			t.Fatalf("NO_COLOR 12w line %d contains ANSI: %q", i, line)
@@ -1182,12 +1183,12 @@ func TestStatsDeltasTrendAndHeatmapGolden(t *testing.T) {
 			Daily:   daily1y,
 		}},
 	}
-	lines1yNarrow := renderActivityPanel(w1y, act1y, 80, false, th)
+	lines1yNarrow := statsLineTexts(renderActivityPanel(w1y, act1y, 80, false, th, nil))
 	out1yNarrow := strings.Join(lines1yNarrow, "\n")
 	if strings.Contains(out1yNarrow, "Less  · ░ ▒ ▓ █  More") {
 		t.Fatalf("1y heatmap must drop at 80 cols:\n%s", out1yNarrow)
 	}
-	lines1y := renderActivityPanel(w1y, act1y, 120, true, th)
+	lines1y := statsLineTexts(renderActivityPanel(w1y, act1y, 120, true, th, nil))
 	for i, line := range lines1y {
 		if ansi.Strip(line) != line {
 			t.Fatalf("NO_COLOR 1y line %d contains ANSI: %q", i, line)
@@ -1203,4 +1204,362 @@ func TestStatsDeltasTrendAndHeatmapGolden(t *testing.T) {
 		}
 	}
 	golden(t, "stats-heatmap-1y-120", out1y)
+}
+
+func sendStatsKey(m Model, keys ...string) Model {
+	for _, s := range keys {
+		switch s {
+		case "enter":
+			next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			m = next.(Model)
+		case "backspace":
+			next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+			m = next.(Model)
+		case "space":
+			next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+			m = next.(Model)
+		default:
+			m = send(m, s)
+		}
+	}
+	return m
+}
+
+func newStatsTestModel(t *testing.T, r stats.Report, queryText string, width, height int, noColor, highContrast bool) Model {
+	t.Helper()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	worker := engine.NewStatsWorkerWithPanels(context.Background(), project.Config{}, func() time.Time { return now }, engine.StatsPanels{
+		Flow:     func(context.Context) (stats.FlowPanel, error) { return r.Flow, nil },
+		Reviews:  func(context.Context) (stats.ReviewsPanel, error) { return r.Reviews, nil },
+		Activity: func(context.Context) (stats.ActivityPanel, error) { return r.Activity, nil },
+		Agents:   func(context.Context) (stats.AgentsPanel, error) { return r.Agents, nil },
+	})
+	t.Cleanup(worker.Close)
+	m := New(Options{
+		Context:      context.Background(),
+		Stats:        worker,
+		NoColor:      noColor,
+		HighContrast: highContrast,
+		Views: []project.SavedView{{
+			ID:         "user:Stats",
+			ViewConfig: project.ViewConfig{Name: "Stats", Query: queryText, Layout: "stats", Since: "4w"},
+		}},
+		View: "Stats",
+	})
+	m.width, m.height = width, height
+	m.snapshot = &engine.Snapshot{Generation: 1}
+	m.requestStats()
+	return waitStatsResult(t, m, worker)
+}
+
+// Catches panel-header jump (]/[), fold/unfold (za/zM/zR/enter on header),
+// vim count cursor moves, and cursor indicator rendering in stats layout.
+func TestStatsNavigationAndFolding(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	m := newStatsTestModel(t, r, "assignee:me is:open", 120, 24, true, false)
+
+	// Collect expected panel header labels in order.
+	var headers []string
+	for _, l := range m.statsLines {
+		if l.header {
+			headers = append(headers, ansi.Strip(l.text))
+		}
+	}
+	if len(headers) != 4 {
+		t.Fatalf("panel header count = %d, want 4", len(headers))
+	}
+
+	// ] steps through Flow -> Reviews -> Activity -> Agents.
+	if m.statsCursor != 0 || !strings.Contains(m.statsLines[m.statsCursor].text, "Flow") {
+		t.Fatalf("initial cursor=%d line=%q, want Flow header", m.statsCursor, m.statsLines[m.statsCursor].text)
+	}
+	for _, want := range []string{"Reviews", "Activity", "Agents", "Agents"} {
+		m = send(m, "]")
+		got := ansi.Strip(m.statsLines[m.statsCursor].text)
+		if !m.statsLines[m.statsCursor].header || !strings.Contains(got, want) {
+			t.Fatalf("after ] cursor=%d header=%v line=%q, want %s", m.statsCursor, m.statsLines[m.statsCursor].header, got, want)
+		}
+	}
+	// [ steps back Agents -> Activity -> Reviews -> Flow.
+	for _, want := range []string{"Activity", "Reviews", "Flow", "Flow"} {
+		m = send(m, "[")
+		got := ansi.Strip(m.statsLines[m.statsCursor].text)
+		if !m.statsLines[m.statsCursor].header || !strings.Contains(got, want) {
+			t.Fatalf("after [ cursor=%d header=%v line=%q, want %s", m.statsCursor, m.statsLines[m.statsCursor].header, got, want)
+		}
+	}
+
+	// Vim count motion: 3j moves down 3 rows, 2k moves up 2 rows, and focused row carries ▌.
+	m = send(m, "3")
+	m = send(m, "j")
+	if m.statsCursor != 3 {
+		t.Fatalf("after 3j cursor = %d, want 3", m.statsCursor)
+	}
+	view := m.View().Content
+	if !strings.Contains(view, "▌") {
+		t.Fatalf("stats view missing ▌ cursor indicator:\n%s", view)
+	}
+	m = send(m, "2")
+	m = send(m, "k")
+	if m.statsCursor != 1 {
+		t.Fatalf("after 2k cursor = %d, want 1", m.statsCursor)
+	}
+
+	// za on a Flow body row folds Flow, moves cursor to Flow header, keeps summary visible.
+	fullLen := len(m.statsLines)
+	m = send(m, "z")
+	m = send(m, "a")
+	if len(m.statsLines) >= fullLen {
+		t.Fatalf("za did not fold Flow panel (lines %d -> %d)", fullLen, len(m.statsLines))
+	}
+	if m.statsCursor != 0 || !m.statsLines[0].header {
+		t.Fatalf("za did not move cursor to Flow header: cursor=%d", m.statsCursor)
+	}
+	flowHead := ansi.Strip(m.statsLines[0].text)
+	if !strings.Contains(flowHead, "▸") || !strings.Contains(flowHead, "31 open · 58 closed") {
+		t.Fatalf("folded Flow header missing ▸ or summary: %q", flowHead)
+	}
+	// enter on folded header unfolds it.
+	m = sendStatsKey(m, "enter")
+	if len(m.statsLines) != fullLen {
+		t.Fatalf("enter on folded header did not restore lines (%d != %d)", len(m.statsLines), fullLen)
+	}
+
+	// zM folds all panels to their header lines while keeping summaries and statuses visible.
+	m = send(m, "z")
+	m = send(m, "M")
+	bodyView := strings.Join(m.statsPane(120, 20), "\n")
+	for _, want := range []string{
+		"▸ Flow · assignee:me",
+		"31 open · 58 closed",
+		"▸ Reviews · github acme/app",
+		"partial · read 120 of 340",
+		"▸ Activity · main",
+		"186 commits",
+		"▸ Agents · this host (studio)",
+		"58 closed · 9 unknown",
+	} {
+		if !strings.Contains(bodyView, want) {
+			t.Fatalf("zM view missing %q:\n%s", want, bodyView)
+		}
+	}
+	if strings.Contains(bodyView, "Age of open") || strings.Contains(bodyView, "Sessions per item") {
+		t.Fatalf("zM left panel bodies visible:\n%s", bodyView)
+	}
+
+	// zR expands all panels.
+	m = send(m, "z")
+	m = send(m, "R")
+	if len(m.statsLines) != fullLen {
+		t.Fatalf("zR lines = %d, want %d", len(m.statsLines), fullLen)
+	}
+}
+
+// Catches drill-down query construction, non-drillable row safety, edit-key
+// blocking, and exact backspace restoration of stats state.
+func TestStatsDrillDownAndReturn(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	r.Flow.Query = "" // Unfiltered so Assignees table renders too.
+	r.Flow.PastP85Refs = []string{"tasks:BL-4", "tasks:BL-9"}
+	m := newStatsTestModel(t, r, "is:open", 120, 24, true, false)
+
+	// Every drillQuery emitted across the entire report must parse validly.
+	for i, line := range m.statsLines {
+		if line.drillQuery == "" {
+			continue
+		}
+		if _, err := query.Parse(line.drillQuery, query.Options{}); err != nil {
+			t.Fatalf("line %d (%q) emitted invalid drillQuery %q: %v", i, ansi.Strip(line.text), line.drillQuery, err)
+		}
+	}
+
+	// Cycle window to 12w and fold Agents so backspace restoration is verified for both.
+	m = send(m, "=")
+	if m.statsSince() != "12w" {
+		t.Fatalf("since = %q, want 12w", m.statsSince())
+	}
+	// Apply the cached/new report directly for deterministic testing of 12w state.
+	m.statsReport = &r
+	m.statsFolded = map[string]bool{"agents": true}
+	m.rerenderStats()
+
+	findRow := func(substr string) int {
+		t.Helper()
+		for i, line := range m.statsLines {
+			if strings.Contains(ansi.Strip(line.text), substr) {
+				return i
+			}
+		}
+		t.Fatalf("row containing %q not found", substr)
+		return -1
+	}
+
+	cases := []struct {
+		rowSubstr string
+		wantQuery string
+	}{
+		{"To Do", "status:todo is:open"},
+		{"Past p85", `id:"tasks:BL-4","tasks:BL-9"`},
+		{"Readiness", "is:open is:blocked"},
+		{"alice", "assignee:alice"},
+		{"bob  me", "assignee:me"},
+		{"unassigned", "assignee:none"},
+		{"Unreviewed", "change:open has:pr review:requested"},
+		{"Open PRs", "change:open has:pr checks:failing"},
+	}
+
+	for _, tc := range cases {
+		idx := findRow(tc.rowSubstr)
+		m.statsCursor = idx
+		m.keepStatsCursorVisible()
+		wantCursor, wantScroll := m.statsCursor, m.statsScroll
+
+		m = sendStatsKey(m, "enter")
+		if m.isStats() {
+			t.Fatalf("enter on %q did not leave stats layout (notice=%q)", tc.rowSubstr, m.notice)
+		}
+		if m.views[m.view].Config.Layout != "list" {
+			t.Fatalf("enter on %q layout = %q, want list", tc.rowSubstr, m.views[m.view].Config.Layout)
+		}
+		if m.query != tc.wantQuery {
+			t.Fatalf("enter on %q query = %q, want %q", tc.rowSubstr, m.query, tc.wantQuery)
+		}
+		if _, err := query.Parse(m.query, query.Options{}); err != nil {
+			t.Fatalf("enter on %q produced invalid query %q: %v", tc.rowSubstr, m.query, err)
+		}
+
+		// backspace restores stats layout, prior query, window, cursor, scroll, and folds.
+		m = sendStatsKey(m, "backspace")
+		if !m.isStats() {
+			t.Fatalf("backspace after %q did not restore stats layout", tc.rowSubstr)
+		}
+		if m.query != "is:open" {
+			t.Fatalf("backspace query = %q, want is:open", m.query)
+		}
+		if m.statsSince() != "12w" {
+			t.Fatalf("backspace since = %q, want 12w", m.statsSince())
+		}
+		if m.statsCursor != wantCursor || m.statsScroll != wantScroll {
+			t.Fatalf("backspace cursor/scroll = %d/%d, want %d/%d", m.statsCursor, m.statsScroll, wantCursor, wantScroll)
+		}
+		if !m.statsFolded["agents"] {
+			t.Fatal("backspace did not restore folded panels")
+		}
+	}
+
+	// Flow applied query is preserved on Flow drill-downs (and Past p85 falls back to category:active without refs).
+	rBase := fullMockupReport()
+	rBase.Flow.Query = "label:tui"
+	rBase.Flow.PastP85Refs = nil
+	mBase := newStatsTestModel(t, rBase, "label:tui is:open", 120, 24, true, false)
+	for i, line := range mBase.statsLines {
+		plain := ansi.Strip(line.text)
+		switch {
+		case strings.Contains(plain, "To Do"):
+			if line.drillQuery != "label:tui status:todo is:open" {
+				t.Errorf("line %d To Do drill = %q, want %q", i, line.drillQuery, "label:tui status:todo is:open")
+			}
+		case strings.Contains(plain, "Past p85"):
+			if line.drillQuery != "label:tui category:active" {
+				t.Errorf("line %d Past p85 fallback drill = %q, want %q", i, line.drillQuery, "label:tui category:active")
+			}
+		case strings.Contains(plain, "Readiness"):
+			if line.drillQuery != "label:tui is:open is:blocked" {
+				t.Errorf("line %d Readiness drill = %q, want %q", i, line.drillQuery, "label:tui is:open is:blocked")
+			}
+		}
+	}
+
+	// Non-drillable rows stay in stats layout and show standard disabled hint.
+	nonDrillIdx := findRow("Lead time")
+	m.statsCursor = nonDrillIdx
+	m.notice = ""
+	m = sendStatsKey(m, "enter")
+	if !m.isStats() {
+		t.Fatal("enter on non-drillable Lead time row left stats layout")
+	}
+	if !strings.HasPrefix(m.notice, "Disabled: ") {
+		t.Fatalf("enter on non-drillable row notice = %q, want Disabled: ...", m.notice)
+	}
+
+	// Item-edit keys stay disabled in stats layout.
+	for _, key := range []string{"s", "p", "e", "E", "D", "S", "a", "A", "#", "C", "space"} {
+		m.notice = ""
+		m = sendStatsKey(m, key)
+		if !strings.HasPrefix(m.notice, "Disabled: ") {
+			t.Fatalf("item-edit key %q in stats layout notice = %q, want Disabled: ...", key, m.notice)
+		}
+	}
+}
+
+// Catches cursor and folded-panel rendering regressions at 80 columns under
+// NO_COLOR and --high-contrast.
+func TestStatsNavigationGolden80(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+
+	mNoColor := newStatsTestModel(t, r, "assignee:me is:open", 80, 24, true, false)
+	mHighContrast := newStatsTestModel(t, r, "assignee:me is:open", 80, 24, false, true)
+
+	// Focus the To Do drillable row (index 4).
+	todoIdx := -1
+	for i, l := range mNoColor.statsLines {
+		if strings.Contains(ansi.Strip(l.text), "To Do") {
+			todoIdx = i
+			break
+		}
+	}
+	if todoIdx < 0 {
+		t.Fatal("To Do row not found")
+	}
+	mNoColor.statsCursor = todoIdx
+	mHighContrast.statsCursor = todoIdx
+
+	focusedNC := mNoColor.statsPane(80, 12)
+	focusedHC := mHighContrast.statsPane(80, 12)
+	for i := range focusedNC {
+		if ansi.Strip(focusedNC[i]) != focusedNC[i] {
+			t.Fatalf("NO_COLOR focused line %d contains ANSI escapes: %q", i, focusedNC[i])
+		}
+		if w := ansi.StringWidth(focusedNC[i]); w > 80 {
+			t.Fatalf("NO_COLOR focused line %d width = %d > 80", i, w)
+		}
+		if w := ansi.StringWidth(focusedHC[i]); w > 80 {
+			t.Fatalf("high-contrast focused line %d width = %d > 80", i, w)
+		}
+		if ansi.Strip(focusedHC[i]) != focusedNC[i] {
+			t.Fatalf("high-contrast plain text diverged on line %d:\n got: %q\nwant: %q", i, ansi.Strip(focusedHC[i]), focusedNC[i])
+		}
+	}
+	if !strings.Contains(focusedHC[todoIdx], "\x1b[7m") {
+		t.Fatalf("high-contrast focused row missing reverse video:\n%q", focusedHC[todoIdx])
+	}
+
+	// Fold all panels (zM) and check 80-col rendering under both NO_COLOR and --high-contrast.
+	mNoColor = send(mNoColor, "z")
+	mNoColor = send(mNoColor, "M")
+	mHighContrast = send(mHighContrast, "z")
+	mHighContrast = send(mHighContrast, "M")
+
+	foldedNC := mNoColor.statsPane(80, 8)
+	foldedHC := mHighContrast.statsPane(80, 8)
+	for i := range foldedNC {
+		if ansi.Strip(foldedNC[i]) != foldedNC[i] {
+			t.Fatalf("NO_COLOR folded line %d contains ANSI escapes: %q", i, foldedNC[i])
+		}
+		if w := ansi.StringWidth(foldedNC[i]); w > 80 {
+			t.Fatalf("NO_COLOR folded line %d width = %d > 80", i, w)
+		}
+		if w := ansi.StringWidth(foldedHC[i]); w > 80 {
+			t.Fatalf("high-contrast folded line %d width = %d > 80", i, w)
+		}
+		if ansi.Strip(foldedHC[i]) != foldedNC[i] {
+			t.Fatalf("high-contrast folded plain text diverged on line %d:\n got: %q\nwant: %q", i, ansi.Strip(foldedHC[i]), foldedNC[i])
+		}
+	}
+
+	out := strings.Join(focusedNC, "\n") + "\n---\n" + strings.Join(foldedNC, "\n") + "\n"
+	golden(t, "stats-nav-80-no-color", out)
 }

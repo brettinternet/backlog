@@ -163,7 +163,7 @@ under a file lock. The tab appears at once and persists.
 | List | Group headers with counts. `za` folds, `[` `]` jump groups. | All item keys |
 | Board | A column per status (or group value). `h`/`l` change column, `j`/`k` move within it. | `<`/`>` move to the previous or next status the source accepts |
 | Tree | Parent/child hierarchy. `h` collapses or goes to the parent; `l` expands or goes to the first child. | All item keys |
-| Stats | One scrolling pane of Flow, Reviews, Activity, and Agents panels (`j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, `G`). `=` cycles the window (`7d`, `4w`, `12w`, `26w`, `1y`). | Item keys are disabled |
+| Stats | One cursor-navigable pane of Flow, Reviews, Activity, and Agents panels (`j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, `G`, `[`/`]` panel jump, `za`/`zM`/`zR` fold, `enter` drill-down / `backspace` return). `=` cycles the window (`7d`, `4w`, `12w`, `26w`, `1y`). | Item keys are disabled |
 
 **Board:** configured statuses in workflow order, including empty ones, then
 undeclared statuses. Keys a status `includes` share its column, and cards keep
@@ -249,7 +249,13 @@ status`—and stack narrower, cleanly omitting the `Trend` column and whisker
 bars so numbers never wrap. All visuals stay legible under `NO_COLOR` and
 `--high-contrast` with no legends; `unavailable` panels render as their header
 line alone, and `partial`/`stale` panels show their status and reason without
-affecting other panels. See [Stats](stats.md).
+affecting other panels. `[` and `]` jump between panel headers; `za`, `zM`,
+`zR`, and `enter` on a panel header fold and unfold panels to their header lines
+(`▸`) while keeping summaries and statuses visible. Pressing `enter` on a
+drillable Flow status, `Past p85`, `Readiness`, `Assignee`, or Reviews
+`Unreviewed`/`Open PRs` row switches to `list` layout with a valid query filter
+(preserving Flow's applied query), and `backspace` restores `layout: stats` with
+the prior query, window, cursor, scroll, and folds. See [Stats](stats.md).
 
 ## Navigation
 

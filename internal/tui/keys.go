@@ -107,6 +107,9 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 			m.queryWarning = ""
 			m.folded = nil
 			m.foldAll = false
+			m.statsCursor = 0
+			m.statsScroll = 0
+			m.statsReturn = nil
 			m.board = boardState{}
 			m.serial++
 			m.project()
@@ -137,6 +140,17 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 	}
 	if m.detailOpen && m.detailFocus {
 		return m.detailKey(s)
+	}
+	if s == "backspace" && m.statsReturn != nil {
+		m.count = 0
+		m.inputSerial++
+		m.popStatsReturn()
+		return m, nil
+	}
+	if m.isStats() && s == "enter" {
+		m.count = 0
+		m.inputSerial++
+		return m, m.enterStats()
 	}
 	// enter, l and right open detail from a list; they never close it.
 	openDetail := s == "enter" || !m.isTree() && !m.isBoard() && (s == "l" || s == "right")
@@ -225,7 +239,8 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 	if m.isStats() {
 		switch {
 		case prefix == "g" && s == "g", s == "home":
-			m.statsScroll = 0
+			m.statsCursor = 0
+			m.keepStatsCursorVisible()
 		case prefix == "g" && s == "t":
 			m.switchView((m.view + 1) % len(m.views))
 		case prefix == "g" && s == "T":
@@ -237,23 +252,28 @@ func (m Model) canonicalKey(s string) (tea.Model, tea.Cmd) {
 				m.count = 0
 			}
 		case s == "j" || s == "down":
-			m.scrollStats(n)
+			m.moveStatsCursor(n)
 		case s == "k" || s == "up":
-			m.scrollStats(-n)
+			m.moveStatsCursor(-n)
 		case s == "G" || s == "end":
 			if s == "G" && hadCount {
-				m.statsScroll = max(0, min(n-1, max(0, len(m.statsLines)-m.bodyRows())))
+				m.statsCursor = max(0, min(n-1, max(0, len(m.statsLines)-1)))
 			} else {
-				m.statsScroll = max(0, len(m.statsLines)-m.bodyRows())
+				m.statsCursor = max(0, len(m.statsLines)-1)
 			}
+			m.keepStatsCursorVisible()
 		case s == "ctrl+d":
-			m.scrollStats(max(1, m.bodyRows()/2) * n)
+			m.moveStatsCursor(max(1, m.bodyRows()/2) * n)
 		case s == "ctrl+u":
-			m.scrollStats(-max(1, m.bodyRows()/2) * n)
+			m.moveStatsCursor(-max(1, m.bodyRows()/2) * n)
 		case s == "ctrl+f":
-			m.scrollStats(max(1, m.bodyRows()) * n)
+			m.moveStatsCursor(max(1, m.bodyRows()) * n)
 		case s == "ctrl+b":
-			m.scrollStats(-max(1, m.bodyRows()) * n)
+			m.moveStatsCursor(-max(1, m.bodyRows()) * n)
+		case s == "]":
+			m.jumpStatsPanel(true, n)
+		case s == "[":
+			m.jumpStatsPanel(false, n)
 		case s == "R":
 			if m.opts.Store != nil {
 				m.opts.Store.Refresh()
