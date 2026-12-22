@@ -87,8 +87,15 @@ func fullMockupReport() stats.Report {
 				Added:   []int{3210, 2087, 4932, 1831},
 				Removed: []int{1104, 640, 2415, 751},
 				Authors: []stats.CommitStats{
-					{Name: "bob", Me: true, Commits: 97, Added: 6480, Removed: 2950},
-					{Name: "dana", Commits: 61, Added: 4120, Removed: 1310},
+					{Name: "bob", Me: true, Commits: 97, ActiveDays: 18, Share: 97.0 / 186.0, Added: 6480, Removed: 2950},
+					{Name: "dana", Commits: 61, ActiveDays: 14, Share: 61.0 / 186.0, Added: 4120, Removed: 1310},
+				},
+				Areas: []stats.AreaStats{
+					{Path: "internal/tui", Commits: 58, Added: 4120, Removed: 1640},
+					{Path: "internal/engine", Commits: 44, Added: 2890, Removed: 1120},
+					{Path: "internal/stats", Commits: 31, Added: 1940, Removed: 610},
+					{Path: "docs", Commits: 19, Added: 820, Removed: 290},
+					{Path: ".", Commits: 11, Added: 210, Removed: 95},
 				},
 			}},
 		},
@@ -763,6 +770,41 @@ func TestStatsReviewsGolden(t *testing.T) {
 				}
 			}
 			golden(t, tc.name, strings.Join(lines, "\n")+"\n")
+		})
+	}
+}
+
+// Catches visual regressions in the TUI Activity panel's author Days column and
+// Areas bar block at 120 and 80 cols under NO_COLOR.
+func TestStatsActivityGolden(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	th := newTheme(true, false, nil, nil)
+	for _, tc := range []struct {
+		name  string
+		width int
+		wide  bool
+	}{
+		{"stats-activity-120", 120, true},
+		{"stats-activity-80", 80, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := renderActivityPanel(r.Window, r.Activity, tc.width, tc.wide, th)
+			for i, line := range lines {
+				if ansi.Strip(line) != line {
+					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
+				}
+				if w := ansi.StringWidth(line); w > tc.width {
+					t.Fatalf("line %d exceeds %d cols (%d): %q", i, tc.width, w, line)
+				}
+			}
+			out := strings.Join(lines, "\n") + "\n"
+			for _, want := range []string{"Days", "Areas", "internal/tui", "█"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("%s missing %q:\n%s", tc.name, want, out)
+				}
+			}
+			golden(t, tc.name, out)
 		})
 	}
 }

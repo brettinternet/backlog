@@ -853,9 +853,19 @@ func writeStats(out io.Writer, r stats.Report) error {
 					labels[i] = lbl
 					nameW = max(nameW, ansi.StringWidth(lbl))
 				}
-				fmt.Fprintf(&b, "  %-*s  %7s  %7s  %7s\n", nameW, "AUTHOR", "COMMITS", "ADDED", "REMOVED")
+				fmt.Fprintf(&b, "  %-*s  %7s  %4s  %7s  %7s\n", nameW, "AUTHOR", "COMMITS", "DAYS", "ADDED", "REMOVED")
 				for i, a := range repo.Authors {
-					fmt.Fprintf(&b, "  %-*s  %7d  %7d  %7d\n", nameW, labels[i], a.Commits, a.Added, a.Removed)
+					fmt.Fprintf(&b, "  %-*s  %7d  %4d  %7d  %7d\n", nameW, labels[i], a.Commits, a.ActiveDays, a.Added, a.Removed)
+				}
+			}
+			if len(repo.Areas) > 0 {
+				pathW := len("AREA")
+				for _, ar := range repo.Areas {
+					pathW = max(pathW, ansi.StringWidth(textutil.Line(ar.Path)))
+				}
+				fmt.Fprintf(&b, "  %-*s  %7s  %7s  %7s\n", pathW, "AREA", "COMMITS", "ADDED", "REMOVED")
+				for _, ar := range repo.Areas {
+					fmt.Fprintf(&b, "  %-*s  %7d  %7d  %7d\n", pathW, textutil.Line(ar.Path), ar.Commits, ar.Added, ar.Removed)
 				}
 			}
 		}

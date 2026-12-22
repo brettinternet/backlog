@@ -583,20 +583,23 @@ func TestStatsCLIActivityMailmapBinaryAndText(t *testing.T) {
 	if len(repo.Authors) != 2 {
 		t.Fatalf("authors = %+v, want 2 mailmap-resolved authors", repo.Authors)
 	}
-	// Bob (2 commits, +10 -1, me=true) MUST precede Alice (1 commit, +30 -0).
-	if repo.Authors[0].Name != "Bob" || !repo.Authors[0].Me || repo.Authors[0].Commits != 2 || repo.Authors[0].Added != 10 || repo.Authors[0].Removed != 1 {
-		t.Errorf("authors[0] = %+v, want Bob me commits=2 +10 -1", repo.Authors[0])
+	// Bob (2 commits, 2 active days, share 2/3, +10 -1, me=true) MUST precede Alice (1 commit, 1 active day, share 1/3, +30 -0).
+	if repo.Authors[0].Name != "Bob" || !repo.Authors[0].Me || repo.Authors[0].Commits != 2 || repo.Authors[0].ActiveDays != 2 || repo.Authors[0].Share < 0.66 || repo.Authors[0].Share > 0.67 || repo.Authors[0].Added != 10 || repo.Authors[0].Removed != 1 {
+		t.Errorf("authors[0] = %+v, want Bob me commits=2 activeDays=2 share~0.67 +10 -1", repo.Authors[0])
 	}
-	if repo.Authors[1].Name != "Alice" || repo.Authors[1].Me || repo.Authors[1].Commits != 1 || repo.Authors[1].Added != 30 || repo.Authors[1].Removed != 0 {
-		t.Errorf("authors[1] = %+v, want Alice commits=1 +30 -0", repo.Authors[1])
+	if repo.Authors[1].Name != "Alice" || repo.Authors[1].Me || repo.Authors[1].Commits != 1 || repo.Authors[1].ActiveDays != 1 || repo.Authors[1].Share < 0.33 || repo.Authors[1].Share > 0.34 || repo.Authors[1].Added != 30 || repo.Authors[1].Removed != 0 {
+		t.Errorf("authors[1] = %+v, want Alice commits=1 activeDays=1 share~0.33 +30 -0", repo.Authors[1])
+	}
+	if len(repo.Areas) != 1 || repo.Areas[0].Path != "." || repo.Areas[0].Commits != 3 || repo.Areas[0].Added != 40 || repo.Areas[0].Removed != 1 {
+		t.Errorf("areas = %+v, want [{Path:. Commits:3 Added:40 Removed:1}]", repo.Areas)
 	}
 
-	// Text output includes Activity header with branch, bucket table, and author table with "me".
+	// Text output includes Activity header with branch, bucket table, author table with DAYS & "me", and AREA table.
 	codeT, outT, errT := run("-C", root, "stats", "--since", "4w")
 	if codeT != 0 || errT != "" {
 		t.Fatalf("stats text failed: %d %s", codeT, errT)
 	}
-	for _, want := range []string{"Activity · main", "3 commits", "COMMITS", "ADDED", "REMOVED", "Bob  me", "Alice"} {
+	for _, want := range []string{"Activity · main", "3 commits", "COMMITS", "DAYS", "ADDED", "REMOVED", "Bob  me", "Alice", "AREA"} {
 		if !strings.Contains(outT, want) {
 			t.Errorf("text output missing %q:\n%s", want, outT)
 		}

@@ -368,6 +368,27 @@
         }
       }
     },
+    "stats": {
+      "description": "Read-only stats configuration (docs/stats.md).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "activity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "exclude": {
+              "description": "Slash-normalized glob patterns (including ** segment wildcards) excluded from Activity added/removed line counts without dropping commit counts.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
     "history": {
       "type": "object",
       "additionalProperties": false,

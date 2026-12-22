@@ -13,7 +13,15 @@ import (
 	"github.com/brettinternet/backlog/internal/filelock"
 )
 
-const activitySchema = 1
+const activitySchema = 2
+
+// ActivityFile is one touched file path and its line counts from git log --numstat.
+// Binary files are retained with Added: 0, Removed: 0 so area commit counts stay accurate.
+type ActivityFile struct {
+	Path    string
+	Added   int
+	Removed int
+}
 
 // ActivityCommit is one cached non-merge commit row from git log --numstat.
 type ActivityCommit struct {
@@ -23,6 +31,7 @@ type ActivityCommit struct {
 	AuthorEmail string
 	Added       int
 	Removed     int
+	Files       []ActivityFile
 }
 
 // ActivitySnapshot is one disposable cached activity read for a repository's

@@ -61,6 +61,7 @@ type activityRepo struct {
 	ref         string
 	head        string
 	viewerEmail string
+	exclude     []string
 	unavailable string
 }
 
@@ -140,6 +141,7 @@ func collectActivityRepos(cfg project.Config, scopeProject string) []activityRep
 			ref:         ref,
 			head:        head,
 			viewerEmail: git.UserEmail(p.Discovery),
+			exclude:     p.Settings.Stats.Activity.Exclude,
 		})
 	}
 	return out
@@ -199,7 +201,9 @@ func readCachedActivityPanel(
 			inputs = append(inputs, snapshotToActivityInput(repo, cached))
 			continue
 		} else if entry, ok := mem[repo.commonDir]; ok && entry.covers(repo.branch, repo.head, w.Since) {
-			inputs = append(inputs, entry.input)
+			in := entry.input
+			in.Exclude = repo.exclude
+			inputs = append(inputs, in)
 			continue
 		} else if hit && cached.Branch == repo.branch {
 			in := snapshotToActivityInput(repo, cached)
@@ -255,12 +259,24 @@ func loadRepoActivityInput(ctx context.Context, repo activityRepo, wantSince tim
 func snapshotToActivityInput(repo activityRepo, snap cache.ActivitySnapshot) stats.RepoActivityInput {
 	commits := make([]stats.ActivityCommit, len(snap.Commits))
 	for i, c := range snap.Commits {
+		var files []stats.ActivityFile
+		if len(c.Files) > 0 {
+			files = make([]stats.ActivityFile, len(c.Files))
+			for j, f := range c.Files {
+				files[j] = stats.ActivityFile{
+					Path:    f.Path,
+					Added:   f.Added,
+					Removed: f.Removed,
+				}
+			}
+		}
 		commits[i] = stats.ActivityCommit{
 			AuthorTime:  c.AuthorTime,
 			AuthorName:  c.AuthorName,
 			AuthorEmail: c.AuthorEmail,
 			Added:       c.Added,
 			Removed:     c.Removed,
+			Files:       files,
 		}
 	}
 	status := stats.StatusOK
@@ -276,6 +292,7 @@ func snapshotToActivityInput(repo activityRepo, snap cache.ActivitySnapshot) sta
 		Status:      status,
 		Reason:      reason,
 		Commits:     commits,
+		Exclude:     repo.exclude,
 	}
 }
 
@@ -431,11 +448,12 @@ func runActivityLog(
 							commits = append(commits, c)
 						}
 					} else if len(commits) > 0 {
-						add, del, ok := parseNumstatLine(line)
+						file, ok := parseNumstatLine(line)
 						if ok {
 							cur := &commits[len(commits)-1]
-							cur.Added += add
-							cur.Removed += del
+							cur.Added += file.Added
+							cur.Removed += file.Removed
+							cur.Files = append(cur.Files, file)
 						}
 					}
 				}
@@ -478,23 +496,25 @@ func parseActivityHeader(line string) (cache.ActivityCommit, bool) {
 	}, true
 }
 
-func parseNumstatLine(line string) (added, removed int, ok bool) {
+func parseNumstatLine(line string) (cache.ActivityFile, bool) {
 	addStr, rest, found := strings.Cut(line, "\t")
 	if !found {
-		return 0, 0, false
+		return cache.ActivityFile{}, false
 	}
-	delStr, _, found := strings.Cut(rest, "\t")
-	if !found {
-		return 0, 0, false
+	delStr, filePath, found := strings.Cut(rest, "\t")
+	if !found || filePath == "" {
+		return cache.ActivityFile{}, false
 	}
-	// Binary files report "-" for both added and removed and add to neither count.
+	normPath := stats.NormalizeNumstatPath(filePath)
+	// Binary files report "-" for both added and removed and add to neither
+	// line count, but keep the path so area commit counts stay accurate.
 	if addStr == "-" || delStr == "-" {
-		return 0, 0, false
+		return cache.ActivityFile{Path: normPath}, true
 	}
 	add, err1 := strconv.Atoi(addStr)
 	del, err2 := strconv.Atoi(delStr)
 	if err1 != nil || err2 != nil {
-		return 0, 0, false
+		return cache.ActivityFile{}, false
 	}
-	return add, del, true
+	return cache.ActivityFile{Path: normPath, Added: add, Removed: del}, true
 }
