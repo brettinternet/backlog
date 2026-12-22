@@ -39,11 +39,27 @@ func fullMockupReport() stats.Report {
 					{Status: "in-review", Name: "In Review", Category: "active", Count: 7},
 				},
 				Age: stats.Dist{P50: i64(6 * 86400), P85: i64(34 * 86400), Max: i64(112 * 86400), N: 31},
+				Readiness: &stats.FlowReadiness{
+					Ready:      12,
+					Active:     10,
+					Blocked:    3,
+					HumanGated: 2,
+					Waiting:    1,
+					Unknown:    3,
+					Overdue:    2,
+				},
+				ByPriority: []stats.PriorityCount{
+					{Priority: "urgent", Count: 2},
+					{Priority: "high", Count: 9},
+					{Priority: "medium", Count: 14},
+					{Priority: "low", Count: 6},
+				},
 			},
-			Created: []int{12, 8, 15, 7},
-			Closed:  []int{9, 14, 12, 23},
-			Lead:    &stats.Dist{P50: i64(3 * 86400), P85: i64(11 * 86400), N: 58, ByBucket: []*int64{i64(5 * 86400), i64(4 * 86400), i64(3 * 86400), i64(2 * 86400)}},
-			Cycle:   &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 54, Unknown: 4, ByBucket: []*int64{i64(12 * 3600), i64(8 * 3600), i64(5 * 3600), i64(3 * 3600)}},
+			Created:  []int{12, 8, 15, 7},
+			Closed:   []int{9, 14, 12, 23},
+			Canceled: []int{0, 1, 0, 0},
+			Lead:     &stats.Dist{P50: i64(3 * 86400), P85: i64(11 * 86400), N: 58, ByBucket: []*int64{i64(5 * 86400), i64(4 * 86400), i64(3 * 86400), i64(2 * 86400)}},
+			Cycle:    &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 54, Unknown: 4, ByBucket: []*int64{i64(12 * 3600), i64(8 * 3600), i64(5 * 3600), i64(3 * 3600)}},
 			InStatus: []stats.StatusDist{
 				{Status: "todo", Name: "To Do", Dist: stats.Dist{P50: i64(2 * 86400), P85: i64(9 * 86400), N: 40}},
 				{Status: "in-progress", Name: "In Progress", Dist: stats.Dist{P50: i64(4 * 3600), P85: i64(86400), N: 40}},
@@ -51,6 +67,22 @@ func fullMockupReport() stats.Report {
 			},
 			PastP85:  iptr(3),
 			Forecast: &stats.FlowForecast{Open: 31, Weeks: 3, WeeksSlow: 4, Rate: 12, RateSlow: 9},
+			Reopened: &stats.RatioCount{Count: 2, Of: 58},
+			ClosedByType: []stats.TypeCount{
+				{Type: "feature", Count: 24},
+				{Type: "bug", Count: 11},
+				{Type: "chore", Count: 3},
+			},
+			ClosedByLabel: []stats.LabelCount{
+				{Label: "tui", Count: 12},
+				{Label: "engine", Count: 9},
+				{Label: "docs", Count: 5},
+			},
+			Assignees: []stats.FlowAssignee{
+				{Assignee: "alice", Name: "alice", Open: 9, Active: 3, Blocked: 2, Closed: 14, Cycle: i64(4 * 3600)},
+				{Assignee: "bob", Name: "bob", Me: true, Open: 6, Active: 2, Blocked: 0, Closed: 19, Cycle: i64(5 * 3600)},
+				{Assignee: "", Name: "unassigned", Unassigned: true, Open: 16, Active: 1, Blocked: 4, Closed: 25, Cycle: i64(12 * 3600)},
+			},
 			Proof: &stats.FlowProof{
 				Observed: stats.FlowProofObserved{
 					Ran:     []int{6, 9, 11, 14},
@@ -929,5 +961,72 @@ func TestStatsVisualsGolden(t *testing.T) {
 	eqBar := renderWhiskerBar(i64(3600), i64(3600), 3600, th)
 	if !strings.HasSuffix(eqBar, "█") || strings.Contains(eqBar, "┤") {
 		t.Errorf("p50 == p85 whisker bar = %q, want single █ with no ┤ cap", eqBar)
+	}
+}
+
+// Catches visual regressions in the Flow workload breakdown (readiness glyph
+// bar, net flow + canceled, priority/closed mix, reopened, and Assignees table)
+// at 120 and 80 cols under NO_COLOR, plus Assignees table hiding rules.
+func TestStatsFlowGolden(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	r.Flow.Query = "" // Unfiltered so the Assignees table renders.
+	th := newTheme(true, false, nil, nil)
+
+	for _, tc := range []struct {
+		name  string
+		width int
+		wide  bool
+	}{
+		{"stats-flow-120", 120, true},
+		{"stats-flow-80", 80, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := renderFlowPanel(r.Window, r.Flow, tc.width, tc.wide, th)
+			for i, line := range lines {
+				if ansi.Strip(line) != line {
+					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
+				}
+				if w := ansi.StringWidth(line); w > tc.width {
+					t.Fatalf("line %d exceeds %d cols (%d): %q", i, tc.width, w, line)
+				}
+			}
+			out := strings.Join(lines, "\n") + "\n"
+			for _, want := range []string{
+				"+42 / -58 · net -16 · 1 canceled",
+				"Readiness",
+				"█", "▓", "▒", "░",
+				"2 human",
+				"2 overdue",
+				"Priority",
+				"Closed mix",
+				"Reopened",
+				"Assignee",
+				"bob  me",
+				"unassigned",
+			} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("%s missing %q:\n%s", tc.name, want, out)
+				}
+			}
+			golden(t, tc.name, out)
+		})
+	}
+
+	// Single-assignee query (e.g. Mine tab) hides the Assignees table.
+	rSingle := fullMockupReport()
+	rSingle.Flow.Query = "assignee:me"
+	singleOut := strings.Join(renderFlowPanel(rSingle.Window, rSingle.Flow, 120, true, th), "\n")
+	if strings.Contains(singleOut, "Assignee") {
+		t.Fatalf("single-assignee Flow query must hide Assignees table:\n%s", singleOut)
+	}
+
+	// All-unassigned population hides the Assignees table.
+	rUnassigned := fullMockupReport()
+	rUnassigned.Flow.Query = ""
+	rUnassigned.Flow.Assignees = []stats.FlowAssignee{{Assignee: "", Name: "unassigned", Unassigned: true, Open: 5}}
+	unassignedOut := strings.Join(renderFlowPanel(rUnassigned.Window, rUnassigned.Flow, 120, true, th), "\n")
+	if strings.Contains(unassignedOut, "Assignee") {
+		t.Fatalf("all-unassigned Flow panel must hide Assignees table:\n%s", unassignedOut)
 	}
 }

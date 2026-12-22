@@ -21,6 +21,19 @@ type StatusDistSamples struct {
 	Unknown    int
 }
 
+// FlowAssigneeSamples holds raw per-assignee counts and cycle-time samples so
+// workspace projects can merge underlying samples before computing medians.
+type FlowAssigneeSamples struct {
+	Assignee     string
+	Name         string
+	Me           bool
+	Open         int
+	Active       int
+	Blocked      int
+	Closed       int
+	CycleSamples []int64
+}
+
 // FlowSamples holds raw counts and sample slices for one project so multiple
 // workspace projects can merge from underlying samples rather than percentiles.
 type FlowSamples struct {
@@ -32,6 +45,8 @@ type FlowSamples struct {
 	Reasons            []string
 	OpenCount          int
 	OpenByStatus       []StatusCount
+	OpenReadiness      FlowReadiness
+	OpenByPriority     [5]int
 	AgeSamples         []int64
 	AgeUnknown         int
 	Created            []int
@@ -54,6 +69,56 @@ type FlowSamples struct {
 	ProofUnknown       []int
 	ProofPartial       bool
 	ProofReasons       []string
+	Assignees          []FlowAssigneeSamples
+	Unassigned         FlowAssigneeSamples
+	ClosedByType       map[string]int
+	ClosedByLabel      map[string]int
+	ReopenedCount      int
+	ReopenedOf         int
+}
+
+const maxClosedLabels = 6
+
+var canonicalPriorities = [5]string{"urgent", "high", "medium", "low", "none"}
+
+func priorityIndex(p model.Priority) int {
+	switch strings.ToLower(string(p)) {
+	case "urgent":
+		return 0
+	case "high":
+		return 1
+	case "medium":
+		return 2
+	case "low":
+		return 3
+	default:
+		return 4
+	}
+}
+
+// HasSingleAssigneeFilter reports whether the applied Flow query narrows the
+// population to a single assignee (e.g. assignee:me, assignee:alice, is:mine).
+// Used by CLI text and TUI to omit a redundant single-row Assignees table.
+func HasSingleAssigneeFilter(appliedQuery string) bool {
+	if strings.TrimSpace(appliedQuery) == "" {
+		return false
+	}
+	q, err := query.Parse(appliedQuery, query.Options{})
+	if err != nil {
+		return false
+	}
+	for _, t := range q.Terms {
+		if t.Negated {
+			continue
+		}
+		if t.Field == "assignee" && len(t.Values) == 1 {
+			return true
+		}
+		if t.Field == "is" && len(t.Values) == 1 && strings.EqualFold(t.Values[0].Text, "mine") {
+			return true
+		}
+	}
+	return false
 }
 
 // ComputeFlow computes snapshot-only Flow counts and age samples for one
@@ -220,10 +285,111 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 	}
 	ages := make([]int64, 0, min(len(snap.Items), 1024))
 	openCount := 0
+	var openReadiness FlowReadiness
+	var openByPriority [5]int
 	ageUnknown := 0
 	leadUnknown := 0
 	cycleUnknown := 0
+	reopenedCount := 0
+	reopenedOf := 0
 	hasTerms := len(applied.Terms) > 0
+
+	todayY, todayM, todayD := now.Date()
+	todayMidnight := time.Date(todayY, todayM, todayD, 0, 0, 0, 0, now.Location())
+
+	var assigneeMap map[string]*FlowAssigneeSamples
+	var unassigned FlowAssigneeSamples
+	var closedByType map[string]int
+	var closedByLabel map[string]int
+
+	getAssignee := func(a string, item model.Item) *FlowAssigneeSamples {
+		if assigneeMap == nil {
+			assigneeMap = map[string]*FlowAssigneeSamples{}
+		}
+		entry, ok := assigneeMap[a]
+		if !ok {
+			name := a
+			if n := item.Names[a]; n != "" {
+				name = n
+			}
+			entry = &FlowAssigneeSamples{
+				Assignee: a,
+				Name:     name,
+			}
+			assigneeMap[a] = entry
+		} else if entry.Name == entry.Assignee {
+			if n := item.Names[a]; n != "" {
+				entry.Name = n
+			}
+		}
+		if me := snap.Me[item.Ref.Source]; me != "" && a == me {
+			entry.Me = true
+		}
+		return entry
+	}
+
+	recordOpenAssignees := func(item model.Item, isActive, isBlocked bool) {
+		assigned := false
+		for j, a := range item.Assignees {
+			if a == "" || slices.Contains(item.Assignees[:j], a) {
+				continue
+			}
+			assigned = true
+			entry := getAssignee(a, item)
+			entry.Open++
+			if isActive {
+				entry.Active++
+			}
+			if isBlocked {
+				entry.Blocked++
+			}
+		}
+		if !assigned {
+			unassigned.Open++
+			if isActive {
+				unassigned.Active++
+			}
+			if isBlocked {
+				unassigned.Blocked++
+			}
+		}
+	}
+
+	recordClosedItem := func(item model.Item, hasCycle bool, cycleSec int64) {
+		if typ := strings.TrimSpace(item.Type); typ != "" {
+			if closedByType == nil {
+				closedByType = map[string]int{}
+			}
+			closedByType[typ]++
+		}
+		for j, lbl := range item.Labels {
+			if lbl == "" || slices.Contains(item.Labels[:j], lbl) {
+				continue
+			}
+			if closedByLabel == nil {
+				closedByLabel = map[string]int{}
+			}
+			closedByLabel[lbl]++
+		}
+		assigned := false
+		for j, a := range item.Assignees {
+			if a == "" || slices.Contains(item.Assignees[:j], a) {
+				continue
+			}
+			assigned = true
+			entry := getAssignee(a, item)
+			entry.Closed++
+			if hasCycle {
+				entry.CycleSamples = append(entry.CycleSamples, cycleSec)
+			}
+		}
+		if !assigned {
+			unassigned.Closed++
+			if hasCycle {
+				unassigned.CycleSamples = append(unassigned.CycleSamples, cycleSec)
+			}
+		}
+	}
 
 	categoryOf := func(status string, item model.Item) model.StatusCategory {
 		if cat, ok := catByStatus[status]; ok {
@@ -277,6 +443,29 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 					}
 					ages = append(ages, age)
 				}
+				openByPriority[priorityIndex(item.Priority)]++
+				rd := snap.States[item.Ref].Readiness
+				humanGated := model.HasUncheckedHumanStep(item)
+				switch {
+				case humanGated:
+					openReadiness.HumanGated++
+				case rd == "blocked":
+					openReadiness.Blocked++
+				case item.Category == model.Active:
+					openReadiness.Active++
+				case rd == "ready":
+					openReadiness.Ready++
+				case rd == "waiting":
+					openReadiness.Waiting++
+				default:
+					openReadiness.Unknown++
+				}
+				if len(item.Due) == 10 && item.Due[4] == '-' && item.Due[7] == '-' {
+					if dueDate, err := time.ParseInLocation(time.DateOnly, item.Due, now.Location()); err == nil && dueDate.Before(todayMidnight) {
+						openReadiness.Overdue++
+					}
+				}
+				recordOpenAssignees(item, item.Category == model.Active, humanGated || rd == "blocked" || rd == "waiting")
 			}
 		}
 
@@ -311,13 +500,17 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 						leadSamples = append(leadSamples, dur)
 						leadByBucket[bucket] = append(leadByBucket[bucket], dur)
 					}
+					var hasCycle bool
+					var cycleSec int64
 					if item.Started.IsZero() || closedAt.Before(item.Started) {
 						cycleUnknown++
 					} else {
-						dur := int64(closedAt.Sub(item.Started) / time.Second)
-						cycleSamples = append(cycleSamples, dur)
-						cycleByBucket[bucket] = append(cycleByBucket[bucket], dur)
+						hasCycle = true
+						cycleSec = int64(closedAt.Sub(item.Started) / time.Second)
+						cycleSamples = append(cycleSamples, cycleSec)
+						cycleByBucket[bucket] = append(cycleByBucket[bucket], cycleSec)
 					}
+					recordClosedItem(item, hasCycle, cycleSec)
 					recordProof(item, bucket)
 				}
 			} else if item.Category == model.Done || item.Category == model.Canceled {
@@ -364,10 +557,16 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		var firstActiveAt time.Time
 		var firstClosedAt time.Time
 		var firstClosedCat model.StatusCategory
+		var prevCat model.StatusCategory
+		reopened := false
 
 		for k := range nTr {
 			tr := getTr(k)
 			cat := categoryOf(tr.Status, item)
+			if k > 0 && !reopened && prevCat == model.Done && isOpenCategory(cat) && w.BucketIndex(tr.Time) >= 0 {
+				reopened = true
+			}
+			prevCat = cat
 			if firstActiveAt.IsZero() && cat == model.Active {
 				firstActiveAt = tr.Time
 			}
@@ -407,9 +606,13 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 			}
 		}
 
+		if reopened {
+			reopenedCount++
+		}
 		if !firstClosedAt.IsZero() {
 			if bucket := w.BucketIndex(firstClosedAt); bucket >= 0 {
 				closed[bucket]++
+				reopenedOf++
 				if firstClosedCat == model.Canceled {
 					canceled[bucket]++
 				}
@@ -420,13 +623,17 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 					leadSamples = append(leadSamples, dur)
 					leadByBucket[bucket] = append(leadByBucket[bucket], dur)
 				}
+				var hasCycle bool
+				var cycleSec int64
 				if firstActiveAt.IsZero() || firstClosedAt.Before(firstActiveAt) {
 					cycleUnknown++
 				} else {
-					dur := int64(firstClosedAt.Sub(firstActiveAt) / time.Second)
-					cycleSamples = append(cycleSamples, dur)
-					cycleByBucket[bucket] = append(cycleByBucket[bucket], dur)
+					hasCycle = true
+					cycleSec = int64(firstClosedAt.Sub(firstActiveAt) / time.Second)
+					cycleSamples = append(cycleSamples, cycleSec)
+					cycleByBucket[bucket] = append(cycleByBucket[bucket], cycleSec)
 				}
+				recordClosedItem(item, hasCycle, cycleSec)
 				recordProof(item, bucket)
 			}
 		} else if item.Category == model.Done || item.Category == model.Canceled {
@@ -483,6 +690,14 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		}
 	}
 
+	var assignees []FlowAssigneeSamples
+	if len(assigneeMap) > 0 {
+		assignees = make([]FlowAssigneeSamples, 0, len(assigneeMap))
+		for _, entry := range assigneeMap {
+			assignees = append(assignees, *entry)
+		}
+	}
+
 	return FlowSamples{
 		Query:              appliedText,
 		BucketKind:         w.Bucket,
@@ -492,6 +707,8 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		Reasons:            reasons,
 		OpenCount:          openCount,
 		OpenByStatus:       byStatus,
+		OpenReadiness:      openReadiness,
+		OpenByPriority:     openByPriority,
 		AgeSamples:         ages,
 		AgeUnknown:         ageUnknown,
 		Created:            created,
@@ -514,6 +731,12 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		ProofUnknown:       proofUnknown,
 		ProofPartial:       proofPartial,
 		ProofReasons:       proofReasons,
+		Assignees:          assignees,
+		Unassigned:         unassigned,
+		ClosedByType:       closedByType,
+		ClosedByLabel:      closedByLabel,
+		ReopenedCount:      reopenedCount,
+		ReopenedOf:         reopenedOf,
 	}, nil
 }
 
@@ -534,17 +757,91 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 		status = StatusPartial
 		reason = strings.Join(samples.Reasons, "; ")
 	}
+	readiness := samples.OpenReadiness
+	var byPriority []PriorityCount
+	if samples.OpenByPriority[0] > 0 || samples.OpenByPriority[1] > 0 || samples.OpenByPriority[2] > 0 || samples.OpenByPriority[3] > 0 {
+		for idx, count := range samples.OpenByPriority {
+			if count > 0 {
+				byPriority = append(byPriority, PriorityCount{
+					Priority: canonicalPriorities[idx],
+					Count:    count,
+				})
+			}
+		}
+	}
 	panel := FlowPanel{
 		Status: status,
 		Reason: reason,
 		Query:  samples.Query,
 		Open: &FlowOpen{
-			Count:    samples.OpenCount,
-			ByStatus: byStatus,
-			Age:      age,
+			Count:      samples.OpenCount,
+			ByStatus:   byStatus,
+			Age:        age,
+			Readiness:  &readiness,
+			ByPriority: byPriority,
 		},
 		Created: created,
 	}
+
+	if len(samples.Assignees) > 0 {
+		rows := make([]FlowAssignee, 0, len(samples.Assignees)+1)
+		for _, a := range samples.Assignees {
+			if a.Open == 0 && a.Closed == 0 {
+				continue
+			}
+			var cycle *int64
+			if len(a.CycleSamples) > 0 {
+				slices.Sort(a.CycleSamples)
+				p50 := NearestRank(a.CycleSamples, 50)
+				cycle = &p50
+			}
+			rows = append(rows, FlowAssignee{
+				Assignee: a.Assignee,
+				Name:     cmp.Or(a.Name, a.Assignee),
+				Me:       a.Me,
+				Open:     a.Open,
+				Active:   a.Active,
+				Blocked:  a.Blocked,
+				Closed:   a.Closed,
+				Cycle:    cycle,
+			})
+		}
+		// Sort by open desc, then active desc, then name asc — never closed desc (D48).
+		slices.SortFunc(rows, func(a, b FlowAssignee) int {
+			if c := cmp.Compare(b.Open, a.Open); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.Active, a.Active); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Name, b.Name); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Assignee, b.Assignee)
+		})
+		if len(rows) > 0 && (samples.Unassigned.Open > 0 || samples.Unassigned.Closed > 0) {
+			var uCycle *int64
+			if len(samples.Unassigned.CycleSamples) > 0 {
+				slices.Sort(samples.Unassigned.CycleSamples)
+				p50 := NearestRank(samples.Unassigned.CycleSamples, 50)
+				uCycle = &p50
+			}
+			rows = append(rows, FlowAssignee{
+				Assignee:   "",
+				Name:       "unassigned",
+				Unassigned: true,
+				Open:       samples.Unassigned.Open,
+				Active:     samples.Unassigned.Active,
+				Blocked:    samples.Unassigned.Blocked,
+				Closed:     samples.Unassigned.Closed,
+				Cycle:      uCycle,
+			})
+		}
+		if len(rows) > 0 {
+			panel.Assignees = rows
+		}
+	}
+
 	if !samples.HasTimelines {
 		return panel
 	}
@@ -575,6 +872,49 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 				Name:   entry.Name,
 				Dist:   ComputeDist(entry.Samples, entry.Unknown, false),
 			})
+		}
+		panel.Reopened = &RatioCount{
+			Count: samples.ReopenedCount,
+			Of:    samples.ReopenedOf,
+		}
+	}
+
+	if len(samples.ClosedByType) > 0 {
+		types := make([]TypeCount, 0, len(samples.ClosedByType))
+		for typ, count := range samples.ClosedByType {
+			if count > 0 {
+				types = append(types, TypeCount{Type: typ, Count: count})
+			}
+		}
+		slices.SortFunc(types, func(a, b TypeCount) int {
+			if c := cmp.Compare(b.Count, a.Count); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Type, b.Type)
+		})
+		if len(types) > 0 {
+			panel.ClosedByType = types
+		}
+	}
+
+	if len(samples.ClosedByLabel) > 0 {
+		labels := make([]LabelCount, 0, len(samples.ClosedByLabel))
+		for lbl, count := range samples.ClosedByLabel {
+			if count > 0 {
+				labels = append(labels, LabelCount{Label: lbl, Count: count})
+			}
+		}
+		slices.SortFunc(labels, func(a, b LabelCount) int {
+			if c := cmp.Compare(b.Count, a.Count); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Label, b.Label)
+		})
+		if len(labels) > maxClosedLabels {
+			labels = labels[:maxClosedLabels]
+		}
+		if len(labels) > 0 {
+			panel.ClosedByLabel = labels
 		}
 	}
 
@@ -701,6 +1041,7 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 	configuredInStatusIdx := map[string]int{}
 	var undeclaredInStatus []StatusDistSamples
 	undeclaredInStatusIdx := map[string]int{}
+	var mergedAssignees map[string]*FlowAssigneeSamples
 
 	totalAges, totalLead, totalCycle, totalActive := 0, 0, 0, 0
 	for _, p := range parts {
@@ -760,6 +1101,50 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 
 	for _, p := range parts {
 		merged.OpenCount += p.OpenCount
+		merged.OpenReadiness.Ready += p.OpenReadiness.Ready
+		merged.OpenReadiness.Active += p.OpenReadiness.Active
+		merged.OpenReadiness.Blocked += p.OpenReadiness.Blocked
+		merged.OpenReadiness.HumanGated += p.OpenReadiness.HumanGated
+		merged.OpenReadiness.Waiting += p.OpenReadiness.Waiting
+		merged.OpenReadiness.Unknown += p.OpenReadiness.Unknown
+		merged.OpenReadiness.Overdue += p.OpenReadiness.Overdue
+		for idx := range merged.OpenByPriority {
+			merged.OpenByPriority[idx] += p.OpenByPriority[idx]
+		}
+		merged.Unassigned.Open += p.Unassigned.Open
+		merged.Unassigned.Active += p.Unassigned.Active
+		merged.Unassigned.Blocked += p.Unassigned.Blocked
+		merged.Unassigned.Closed += p.Unassigned.Closed
+		merged.Unassigned.CycleSamples = append(merged.Unassigned.CycleSamples, p.Unassigned.CycleSamples...)
+		for _, a := range p.Assignees {
+			if mergedAssignees == nil {
+				mergedAssignees = map[string]*FlowAssigneeSamples{}
+			}
+			entry, ok := mergedAssignees[a.Assignee]
+			if !ok {
+				entry = &FlowAssigneeSamples{
+					Assignee:     a.Assignee,
+					Name:         a.Name,
+					Me:           a.Me,
+					Open:         a.Open,
+					Active:       a.Active,
+					Blocked:      a.Blocked,
+					Closed:       a.Closed,
+					CycleSamples: slices.Clone(a.CycleSamples),
+				}
+				mergedAssignees[a.Assignee] = entry
+			} else {
+				if entry.Name == entry.Assignee && a.Name != "" && a.Name != a.Assignee {
+					entry.Name = a.Name
+				}
+				entry.Me = entry.Me || a.Me
+				entry.Open += a.Open
+				entry.Active += a.Active
+				entry.Blocked += a.Blocked
+				entry.Closed += a.Closed
+				entry.CycleSamples = append(entry.CycleSamples, a.CycleSamples...)
+			}
+		}
 		merged.AgeUnknown += p.AgeUnknown
 		merged.AgeSamples = append(merged.AgeSamples, p.AgeSamples...)
 		for i := 0; i < len(p.Created) && i < len(merged.Created); i++ {
@@ -777,6 +1162,20 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 				merged.CycleByBucket[i] = append(merged.CycleByBucket[i], p.CycleByBucket[i]...)
 			}
 			merged.ActiveAges = append(merged.ActiveAges, p.ActiveAges...)
+			merged.ReopenedCount += p.ReopenedCount
+			merged.ReopenedOf += p.ReopenedOf
+			for typ, count := range p.ClosedByType {
+				if merged.ClosedByType == nil {
+					merged.ClosedByType = map[string]int{}
+				}
+				merged.ClosedByType[typ] += count
+			}
+			for lbl, count := range p.ClosedByLabel {
+				if merged.ClosedByLabel == nil {
+					merged.ClosedByLabel = map[string]int{}
+				}
+				merged.ClosedByLabel[lbl] += count
+			}
 			for i := 0; i < len(p.Closed) && i < len(merged.Closed); i++ {
 				merged.Closed[i] += p.Closed[i]
 			}
@@ -881,6 +1280,13 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		return cmp.Compare(a.Status, b.Status)
 	})
 	merged.InStatus = append(configuredInStatus, remainingUndeclaredInStatus...)
+
+	if len(mergedAssignees) > 0 {
+		merged.Assignees = make([]FlowAssigneeSamples, 0, len(mergedAssignees))
+		for _, entry := range mergedAssignees {
+			merged.Assignees = append(merged.Assignees, *entry)
+		}
+	}
 
 	return BuildFlow(merged)
 }

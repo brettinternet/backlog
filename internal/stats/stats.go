@@ -237,19 +237,23 @@ type Report struct {
 
 // FlowPanel reports item flow metrics for the applied query.
 type FlowPanel struct {
-	Status   string        `json:"status"`
-	Reason   string        `json:"reason,omitempty"`
-	Query    string        `json:"query"`
-	Open     *FlowOpen     `json:"open,omitempty"`
-	Created  []int         `json:"created,omitempty"`
-	Closed   []int         `json:"closed,omitempty"`
-	Canceled []int         `json:"canceled,omitempty"`
-	Lead     *Dist         `json:"lead,omitempty"`
-	Cycle    *Dist         `json:"cycle,omitempty"`
-	InStatus []StatusDist  `json:"inStatus,omitempty"`
-	PastP85  *int          `json:"pastP85,omitempty"`
-	Forecast *FlowForecast `json:"forecast,omitempty"`
-	Proof    *FlowProof    `json:"proof,omitempty"`
+	Status        string         `json:"status"`
+	Reason        string         `json:"reason,omitempty"`
+	Query         string         `json:"query"`
+	Open          *FlowOpen      `json:"open,omitempty"`
+	Created       []int          `json:"created,omitempty"`
+	Closed        []int          `json:"closed,omitempty"`
+	Canceled      []int          `json:"canceled,omitempty"`
+	Lead          *Dist          `json:"lead,omitempty"`
+	Cycle         *Dist          `json:"cycle,omitempty"`
+	InStatus      []StatusDist   `json:"inStatus,omitempty"`
+	PastP85       *int           `json:"pastP85,omitempty"`
+	Forecast      *FlowForecast  `json:"forecast,omitempty"`
+	Proof         *FlowProof     `json:"proof,omitempty"`
+	Assignees     []FlowAssignee `json:"assignees,omitempty"`
+	ClosedByType  []TypeCount    `json:"closedByType,omitempty"`
+	ClosedByLabel []LabelCount   `json:"closedByLabel,omitempty"`
+	Reopened      *RatioCount    `json:"reopened,omitempty"`
 }
 
 // MarshalJSON ensures an unavailable FlowPanel emits only status and reason,
@@ -266,9 +270,52 @@ func (f FlowPanel) MarshalJSON() ([]byte, error) {
 }
 
 type FlowOpen struct {
-	Count    int           `json:"count"`
-	ByStatus []StatusCount `json:"byStatus"`
-	Age      Dist          `json:"age"`
+	Count      int             `json:"count"`
+	ByStatus   []StatusCount   `json:"byStatus"`
+	Age        Dist            `json:"age"`
+	Readiness  *FlowReadiness  `json:"readiness,omitempty"`
+	ByPriority []PriorityCount `json:"byPriority,omitempty"`
+}
+
+// FlowReadiness partitions open non-archived matched items into mutually
+// exclusive readiness buckets summing to FlowOpen.Count, plus overdue items.
+type FlowReadiness struct {
+	Ready      int `json:"ready"`
+	Active     int `json:"active"`
+	Blocked    int `json:"blocked"`
+	HumanGated int `json:"humanGated"`
+	Waiting    int `json:"waiting"`
+	Unknown    int `json:"unknown"`
+	Overdue    int `json:"overdue,omitempty"`
+}
+
+type PriorityCount struct {
+	Priority string `json:"priority"`
+	Count    int    `json:"count"`
+}
+
+type TypeCount struct {
+	Type  string `json:"type"`
+	Count int    `json:"count"`
+}
+
+type LabelCount struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+// FlowAssignee reports per-assignee workload and ownership counts plus median
+// cycle time for matched items closed in the window (design.md D42, D48).
+type FlowAssignee struct {
+	Assignee   string `json:"assignee"`
+	Name       string `json:"name"`
+	Me         bool   `json:"me,omitempty"`
+	Unassigned bool   `json:"unassigned,omitempty"`
+	Open       int    `json:"open"`
+	Active     int    `json:"active"`
+	Blocked    int    `json:"blocked"`
+	Closed     int    `json:"closed"`
+	Cycle      *int64 `json:"cycle,omitempty"`
 }
 
 type StatusCount struct {

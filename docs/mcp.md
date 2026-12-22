@@ -112,7 +112,10 @@ and write tools return `item`, each an item summary:
 {"item":{"source":"tasks","id":"BL-2","title":"Add sign-in page","status":"in-progress","category":"active","priority":"high","version":"VERSION"}}
 ```
 
-`stats` returns `window`, `flow` (including `flow.proof` with `observed` entry
+`stats` returns `window`, `flow` (including `flow.open.readiness` with D47
+`humanGated` and `overdue`, `flow.open.byPriority`, `flow.assignees` sorted by
+`open` then `active`, `flow.closedByType`, top-6 `flow.closedByLabel`,
+full-timeline `flow.reopened`, and `flow.proof` with `observed` entry
 kinds/share and cached `proved` state share/unknown on sources with criteria),
 `reviews`, `activity`, `agents`, and, with
 `workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)),

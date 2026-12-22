@@ -1,0 +1,26 @@
+ Flow                                                                                               31 open · 58 closed 
+
+   Open                           Week to   Created            Closed
+   Draft         4  ███           Nov 30    ██████▌       12   ████▌          9
+   To Do        14  ██████████    Dec  7    ████           8   ███████▌      14
+   In Progress   6  ████▌         Dec 14    ████████      15   ██████▌       12
+   In Review     7  █████         Dec 21    ███▌           7   ████████████  23
+                                  Total     +42 / -58 · net -16 · 1 canceled
+
+   Age of open   p50  6d   p85 34d   oldest 16w                     Time in status    p50    p85
+   Lead time     p50  3d   p85 11d   █▇▅▄                           To Do              2d     9d   ────────█┤
+   Cycle time    p50  5h   p85  2d   4 unknown   █▆▄▃               In Progress        4h     1d   ──────█─┤
+   Past p85      3 active                                           In Review          1d     4d   ───────█┤
+   Clears in     3 to 4 weeks at 12 to 9 closed a week
+   Reopened      2 of 58 (3%)
+   Proof         ran 74% (40/54)   proved 68% (3 unknown)   ▁▄▆█
+
+   Readiness     █████▓▓▓▓▒▒░░   12 ready · 10 active · 3 blocked · 2 human · 1 waiting · 3 unknown · 2 overdue
+   Priority      2 urgent · 9 high · 14 med · 6 low
+   Closed mix    24 feature · 11 bug · 3 chore
+   Top labels    12 tui · 9 engine · 5 docs
+
+   Assignee          Open  Active  Blocked  Closed  Cycle
+   alice                9       3        2      14     4h
+   bob  me              6       2        0      19     5h
+   unassigned          16       1        4      25    12h
