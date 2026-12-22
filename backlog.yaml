@@ -35,7 +35,7 @@ workflow:
     start: in-progress
     done: done
 evidence:
-    mode: suggest
+    mode: require
 milestones:
     - key: m-0
       name: Foundation
