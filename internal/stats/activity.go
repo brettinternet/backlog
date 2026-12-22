@@ -220,13 +220,14 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 		excludes := compileExcludePatterns(in.Exclude)
 
 		type authorAcc struct {
-			key     string
-			name    string
-			me      bool
-			commits int
-			days    map[int]struct{}
-			added   int
-			removed int
+			key      string
+			name     string
+			me       bool
+			commits  int
+			days     map[int]struct{}
+			added    int
+			removed  int
+			byBucket []int
 		}
 		type areaAcc struct {
 			path    string
@@ -296,10 +297,11 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 					display = strings.TrimSpace(c.AuthorEmail)
 				}
 				acc = &authorAcc{
-					key:  key,
-					name: display,
-					me:   viewer != "" && email != "" && email == viewer,
-					days: map[int]struct{}{},
+					key:      key,
+					name:     display,
+					me:       viewer != "" && email != "" && email == viewer,
+					days:     map[int]struct{}{},
+					byBucket: make([]int, n),
 				}
 				byAuthor[key] = acc
 			} else if acc.name == "" && name != "" {
@@ -310,6 +312,7 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 			acc.commits++
 			acc.added += commitAdded
 			acc.removed += commitRemoved
+			acc.byBucket[idx]++
 		}
 
 		accs := make([]*authorAcc, 0, len(byAuthor))
@@ -344,6 +347,7 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 				Share:      share,
 				Added:      acc.added,
 				Removed:    acc.removed,
+				ByBucket:   acc.byBucket,
 			}
 		}
 

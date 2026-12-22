@@ -30,11 +30,13 @@ type AgentKindSamples struct {
 	Closed       int
 	ClaimSamples []int64
 	ClaimUnknown int
+	ByBucket     []int
 }
 
 // AgentSamples holds raw per-project agent metrics before percentile reduction.
 type AgentSamples struct {
 	Host            string
+	BucketCount     int
 	HasLog          bool
 	Coordination    bool
 	Closed          int
@@ -51,9 +53,10 @@ type AgentSamples struct {
 // matchedRefs (when non-nil) are included. When closedRefs is non-nil (e.g.
 // from a status timeline), matched items in closedRefs with no local closing
 // event count as unknown.
-func ComputeAgents(ctx context.Context, events []AgentEvent, matchedRefs, closedRefs map[model.Ref]bool, host string, coordination bool) (AgentSamples, error) {
+func ComputeAgents(ctx context.Context, events []AgentEvent, matchedRefs, closedRefs map[model.Ref]bool, w Window, host string, coordination bool) (AgentSamples, error) {
 	samples := AgentSamples{
 		Host:         host,
+		BucketCount:  len(w.Bounds),
 		HasLog:       true,
 		Coordination: coordination,
 		Kinds:        map[string]*AgentKindSamples{},
@@ -127,9 +130,15 @@ func ComputeAgents(ctx context.Context, events []AgentEvent, matchedRefs, closed
 		ks := samples.Kinds[kind]
 		if ks == nil {
 			ks = &AgentKindSamples{Agent: kind}
+			if len(w.Bounds) > 0 {
+				ks.ByBucket = make([]int, len(w.Bounds))
+			}
 			samples.Kinds[kind] = ks
 		}
 		ks.Closed++
+		if b := w.BucketIndex(doneEv.Time); b >= 0 && b < len(ks.ByBucket) {
+			ks.ByBucket[b]++
+		}
 
 		if !coordination {
 			continue
@@ -243,8 +252,9 @@ func BuildAgents(samples AgentSamples) AgentsPanel {
 		kinds := make([]AgentKind, 0, len(samples.Kinds))
 		for _, ks := range samples.Kinds {
 			ak := AgentKind{
-				Agent:  ks.Agent,
-				Closed: ks.Closed,
+				Agent:    ks.Agent,
+				Closed:   ks.Closed,
+				ByBucket: ks.ByBucket,
 			}
 			if samples.Coordination {
 				d := ComputeDist(ks.ClaimSamples, ks.ClaimUnknown, false)
@@ -275,6 +285,22 @@ func MergeAgents(host string, parts ...AgentSamples) AgentsPanel {
 	withCoord := 0
 	withoutCoord := 0
 
+	bucketCount := 0
+	for _, p := range parts {
+		if !p.HasLog {
+			continue
+		}
+		if p.BucketCount > bucketCount {
+			bucketCount = p.BucketCount
+		}
+		for _, ks := range p.Kinds {
+			if len(ks.ByBucket) > bucketCount {
+				bucketCount = len(ks.ByBucket)
+			}
+		}
+	}
+	merged.BucketCount = bucketCount
+
 	for _, p := range parts {
 		if !p.HasLog {
 			withoutLog++
@@ -298,11 +324,17 @@ func MergeAgents(host string, parts ...AgentSamples) AgentsPanel {
 			dst := merged.Kinds[name]
 			if dst == nil {
 				dst = &AgentKindSamples{Agent: name}
+				if bucketCount > 0 {
+					dst.ByBucket = make([]int, bucketCount)
+				}
 				merged.Kinds[name] = dst
 			}
 			dst.Closed += ks.Closed
 			dst.ClaimUnknown += ks.ClaimUnknown
 			dst.ClaimSamples = append(dst.ClaimSamples, ks.ClaimSamples...)
+			for i := 0; i < len(ks.ByBucket) && i < len(dst.ByBucket); i++ {
+				dst.ByBucket[i] += ks.ByBucket[i]
+			}
 		}
 	}
 

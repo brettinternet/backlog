@@ -132,7 +132,7 @@ func loadProjectAgents(ctx context.Context, cfg project.Config, snap query.Snaps
 		return stats.AgentSamples{}, err
 	}
 
-	return stats.ComputeAgents(ctx, events, matchedRefs, nil, host, cfg.Coordination.Enabled())
+	return stats.ComputeAgents(ctx, events, matchedRefs, nil, w, host, cfg.Coordination.Enabled())
 }
 
 func matchedRefsForAgents(ctx context.Context, snap query.Snapshot, applied query.Query, localByAlias map[string]string) (map[model.Ref]bool, error) {

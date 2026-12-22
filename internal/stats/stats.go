@@ -113,13 +113,45 @@ func (w Window) BucketIndex(t time.Time) int {
 }
 
 // Dist summarizes a sample of durations (integer seconds) using nearest-rank
-// percentiles. P50, P85, and Max are omitted when N is zero.
+// percentiles. P50, P85, and Max are omitted when N is zero. ByBucket holds
+// nearest-rank p50 per window bucket (nil for empty buckets) when populated
+// for multi-bucket duration series.
 type Dist struct {
-	P50     *int64 `json:"p50,omitempty"`
-	P85     *int64 `json:"p85,omitempty"`
-	Max     *int64 `json:"max,omitempty"`
-	N       int    `json:"n"`
-	Unknown int    `json:"unknown"`
+	P50      *int64   `json:"p50,omitempty"`
+	P85      *int64   `json:"p85,omitempty"`
+	Max      *int64   `json:"max,omitempty"`
+	N        int      `json:"n"`
+	Unknown  int      `json:"unknown"`
+	ByBucket []*int64 `json:"byBucket,omitempty"`
+}
+
+// ComputeBucketP50 computes nearest-rank p50 per bucket from per-bucket sample
+// slices, sorting each non-empty slice in place. Returns nil when fewer than
+// two buckets exist or when every bucket is empty.
+func ComputeBucketP50(byBucket [][]int64) []*int64 {
+	if len(byBucket) < 2 {
+		return nil
+	}
+	hasAny := false
+	for _, s := range byBucket {
+		if len(s) > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	out := make([]*int64, len(byBucket))
+	for i, s := range byBucket {
+		if len(s) == 0 {
+			continue
+		}
+		slices.Sort(s)
+		p50 := NearestRank(s, 50)
+		out[i] = &p50
+	}
+	return out
 }
 
 // ComputeDist computes a Dist from samples, sorting samples in place.
@@ -388,17 +420,19 @@ type ReviewerStats struct {
 	Comments         int        `json:"comments"`
 	FirstReview      *int64     `json:"firstReview,omitempty"`
 	Waiting          *WaitCount `json:"waiting,omitempty"`
+	ByBucket         []int      `json:"byBucket,omitempty"`
 }
 
 type AuthorStats struct {
-	Login   string `json:"login"`
-	Me      bool   `json:"me,omitempty"`
-	Bot     bool   `json:"bot,omitempty"`
-	Open    int    `json:"open"`
-	Opened  int    `json:"opened"`
-	Merged  int    `json:"merged"`
-	Merge   *int64 `json:"merge,omitempty"`
-	SizeP50 *int64 `json:"sizeP50,omitempty"`
+	Login    string `json:"login"`
+	Me       bool   `json:"me,omitempty"`
+	Bot      bool   `json:"bot,omitempty"`
+	Open     int    `json:"open"`
+	Opened   int    `json:"opened"`
+	Merged   int    `json:"merged"`
+	Merge    *int64 `json:"merge,omitempty"`
+	SizeP50  *int64 `json:"sizeP50,omitempty"`
+	ByBucket []int  `json:"byBucket,omitempty"`
 }
 
 type ActivityPanel struct {
@@ -425,6 +459,7 @@ type CommitStats struct {
 	Share      float64 `json:"share"`
 	Added      int     `json:"added"`
 	Removed    int     `json:"removed"`
+	ByBucket   []int   `json:"byBucket,omitempty"`
 }
 
 type AreaStats struct {
@@ -460,6 +495,7 @@ type AgentKind struct {
 	Agent       string `json:"agent"`
 	Closed      int    `json:"closed"`
 	ClaimToDone *Dist  `json:"claimToDone,omitempty"`
+	ByBucket    []int  `json:"byBucket,omitempty"`
 }
 
 func UnavailableFlow(reason string) FlowPanel {

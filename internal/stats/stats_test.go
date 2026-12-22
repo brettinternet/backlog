@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brettinternet/backlog/internal/changes"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/query"
@@ -878,5 +879,218 @@ func TestFlowProof(t *testing.T) {
 	// Loading pass had all 3 items unknown; merged unknown = [0 0 1 3].
 	if !slices.Equal(merged.Proof.Proved.Unknown, []int{0, 0, 1, 3}) {
 		t.Errorf("merged proved.unknown = %v, want [0 0 1 3]", merged.Proof.Proved.Unknown)
+	}
+}
+
+// Catches regressions in per-bucket p50 duration trends (Flow lead/cycle,
+// Reviews firstReview/merge), workspace raw-sample merging per bucket, single-
+// bucket omission, and per-person/per-agent byBucket count slices across
+// Reviews, Activity, and Agents.
+func TestStatsBucketTrends(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, err := NewWindow(now, 4*7*24*time.Hour) // 4 week buckets: [0..3]
+	if err != nil {
+		t.Fatal(err)
+	}
+	bMid := func(i int) time.Time { return w.Bounds[i].Start.Add(3 * 24 * time.Hour) }
+
+	// 1. Flow lead/cycle byBucket + empty bucket null + workspace raw-sample merge.
+	// Project A closes one item in bucket 0 (lead 100s, cycle 10s) and one in bucket 2 (lead 900s, cycle 90s).
+	// Project B closes three items in bucket 0 (lead 10s, 20s, 30s; cycle 1s, 2s, 3s).
+	// Merged bucket 0 lead samples: [10, 20, 30, 100] -> nearest-rank p50 = 20 (NOT median of medians).
+	// Bucket 1 and 3 have 0 samples -> nil (JSON null).
+	settings := project.Settings{
+		Statuses: []project.StatusConfig{
+			{Key: "todo", Name: "To Do", Category: "todo"},
+			{Key: "active", Name: "Active", Category: "active"},
+			{Key: "done", Name: "Done", Category: "done"},
+		},
+	}
+	makeItem := func(id string, created time.Time) model.Item {
+		return model.Item{
+			Ref:      model.Ref{Source: "tasks", ID: id},
+			Status:   "done",
+			Category: model.Done,
+			Created:  created,
+			Updated:  created.Add(time.Hour),
+		}
+	}
+	snapA := query.Snapshot{
+		Settings: settings,
+		Now:      now,
+		Items: []model.Item{
+			makeItem("A-1", bMid(0).Add(-100*time.Second)),
+			makeItem("A-2", bMid(2).Add(-900*time.Second)),
+		},
+		States: map[model.Ref]query.State{},
+	}
+	tlA := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"A-1": {{Time: bMid(0).Add(-10 * time.Second), Status: "active"}, {Time: bMid(0), Status: "done"}},
+				"A-2": {{Time: bMid(2).Add(-90 * time.Second), Status: "active"}, {Time: bMid(2), Status: "done"}},
+			},
+		},
+	}
+	snapB := query.Snapshot{
+		Settings: settings,
+		Now:      now,
+		Items: []model.Item{
+			makeItem("B-1", bMid(0).Add(-10*time.Second)),
+			makeItem("B-2", bMid(0).Add(-20*time.Second)),
+			makeItem("B-3", bMid(0).Add(-30*time.Second)),
+		},
+		States: map[model.Ref]query.State{},
+	}
+	tlB := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"B-1": {{Time: bMid(0).Add(-1 * time.Second), Status: "active"}, {Time: bMid(0), Status: "done"}},
+				"B-2": {{Time: bMid(0).Add(-2 * time.Second), Status: "active"}, {Time: bMid(0), Status: "done"}},
+				"B-3": {{Time: bMid(0).Add(-3 * time.Second), Status: "active"}, {Time: bMid(0), Status: "done"}},
+			},
+		},
+	}
+	sA, err := ComputeFlowWithTimelines(context.Background(), snapA, query.Query{}, w, now, tlA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB, err := ComputeFlowWithTimelines(context.Background(), snapB, query.Query{}, w, now, tlB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedFlow := MergeFlow("", len(w.Bounds), sA, sB)
+	checkBucketP50 := func(name string, got []*int64, want []int64, present []bool) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s len = %d, want %d", name, len(got), len(want))
+		}
+		for i := range want {
+			if !present[i] {
+				if got[i] != nil {
+					t.Errorf("%s[%d] = %d, want nil", name, i, *got[i])
+				}
+				continue
+			}
+			if got[i] == nil {
+				t.Errorf("%s[%d] = nil, want %d", name, i, want[i])
+			} else if *got[i] != want[i] {
+				t.Errorf("%s[%d] = %d, want %d", name, i, *got[i], want[i])
+			}
+		}
+	}
+	checkBucketP50("flow.lead.byBucket", mergedFlow.Lead.ByBucket, []int64{20, 0, 900, 0}, []bool{true, false, true, false})
+	checkBucketP50("flow.cycle.byBucket", mergedFlow.Cycle.ByBucket, []int64{2, 0, 90, 0}, []bool{true, false, true, false})
+
+	// JSON encodes empty buckets as null.
+	rawFlow, err := json.Marshal(mergedFlow.Lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(mergedFlow.Lead.ByBucket[1:2], []*int64{nil}) || string(rawFlow) == "" {
+		t.Fatalf("unexpected lead JSON: %s", rawFlow)
+	}
+	var decoded struct {
+		ByBucket []*int64 `json:"byBucket"`
+	}
+	if err := json.Unmarshal(rawFlow, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.ByBucket) != 4 || decoded.ByBucket[0] == nil || *decoded.ByBucket[0] != 20 || decoded.ByBucket[1] != nil || decoded.ByBucket[2] == nil || *decoded.ByBucket[2] != 900 || decoded.ByBucket[3] != nil {
+		t.Fatalf("decoded lead.byBucket = %+v", decoded.ByBucket)
+	}
+
+	// Single-bucket window omits byBucket.
+	w1, err := NewWindow(now, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ComputeBucketP50([][]int64{{100}}); got != nil {
+		t.Errorf("single-bucket ComputeBucketP50 = %v, want nil", got)
+	}
+	if got := ComputeBucketP50([][]int64{nil, nil}); got != nil {
+		t.Errorf("empty ComputeBucketP50 = %v, want nil", got)
+	}
+	_ = w1
+
+	// 2. Reviews firstReview/merge byBucket + reviewers/authors byBucket.
+	revPanel := ComputeReviews([]ForgeInput{{
+		Name:           "github acme/app",
+		StatsSupported: true,
+		Pulls: []changes.PullRequest{
+			{Number: 1, State: changes.StateMerged, Author: "bob", Created: bMid(0), Merged: bMid(0).Add(100 * time.Second)},
+			{Number: 2, State: changes.StateMerged, Author: "bob", Created: bMid(2), Merged: bMid(2).Add(400 * time.Second)},
+			{Number: 3, State: changes.StateOpen, Author: "bob", Created: bMid(3)},
+		},
+		Stats: map[int]changes.ReviewStatsRow{
+			1: {
+				Number: 1, State: changes.StateMerged, Author: "bob", Created: bMid(0), Merged: bMid(0).Add(100 * time.Second),
+				// Two reviews by alice on PR #1 in bucket 0 must count as 1 distinct PR in bucket 0.
+				Reviews: []changes.ReviewEvent{
+					{Author: "alice", State: "COMMENTED", SubmittedAt: bMid(0).Add(30 * time.Second)},
+					{Author: "alice", State: "APPROVED", SubmittedAt: bMid(0).Add(60 * time.Second)},
+				},
+			},
+			2: {
+				Number: 2, State: changes.StateMerged, Author: "bob", Created: bMid(2), Merged: bMid(2).Add(400 * time.Second),
+				Reviews: []changes.ReviewEvent{
+					{Author: "alice", State: "APPROVED", SubmittedAt: bMid(2).Add(120 * time.Second)},
+				},
+			},
+		},
+	}}, w, now)
+	fg := revPanel.Forges[0]
+	checkBucketP50("reviews.firstReview.byBucket", fg.FirstReview.ByBucket, []int64{30, 0, 120, 0}, []bool{true, false, true, false})
+	checkBucketP50("reviews.merge.byBucket", fg.Merge.ByBucket, []int64{100, 0, 400, 0}, []bool{true, false, true, false})
+	if len(fg.Reviewers) != 1 || !slices.Equal(fg.Reviewers[0].ByBucket, []int{1, 0, 1, 0}) {
+		t.Errorf("reviewer byBucket = %+v, want [1 0 1 0]", fg.Reviewers)
+	}
+	if len(fg.Authors) != 1 || !slices.Equal(fg.Authors[0].ByBucket, []int{1, 0, 1, 1}) {
+		t.Errorf("author byBucket = %+v, want [1 0 1 1]", fg.Authors)
+	}
+
+	// 3. Activity authors byBucket.
+	actPanel := ComputeActivity([]RepoActivityInput{{
+		Name:   "acme/app",
+		Branch: "main",
+		Commits: []ActivityCommit{
+			{AuthorTime: bMid(0), AuthorName: "Bob", AuthorEmail: "bob@example.com", Added: 10},
+			{AuthorTime: bMid(0).Add(time.Hour), AuthorName: "Bob", AuthorEmail: "bob@example.com", Added: 5},
+			{AuthorTime: bMid(3), AuthorName: "Bob", AuthorEmail: "bob@example.com", Added: 2},
+		},
+	}}, w)
+	if len(actPanel.Repos) != 1 || len(actPanel.Repos[0].Authors) != 1 || !slices.Equal(actPanel.Repos[0].Authors[0].ByBucket, []int{2, 0, 0, 1}) {
+		t.Errorf("activity author byBucket = %+v, want [2 0 0 1]", actPanel.Repos)
+	}
+
+	// 4. Agents kinds byBucket + workspace MergeAgents.
+	ref := func(id string) model.Ref { return model.Ref{Source: "tasks", ID: id} }
+	a1, err := ComputeAgents(context.Background(), []AgentEvent{
+		{Type: "item.updated", Time: bMid(0), Ref: ref("BL-1"), SessionID: "s1", SessionAgent: "claude", FromCategory: model.Active, ToCategory: model.Done},
+		{Type: "item.updated", Time: bMid(2), Ref: ref("BL-2"), SessionID: "s2", SessionAgent: "claude", FromCategory: model.Active, ToCategory: model.Done},
+	}, nil, nil, w, "studio", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := ComputeAgents(context.Background(), []AgentEvent{
+		{Type: "item.updated", Time: bMid(2), Ref: ref("BL-3"), SessionID: "s3", SessionAgent: "claude", FromCategory: model.Active, ToCategory: model.Done},
+		{Type: "item.updated", Time: bMid(3), Ref: ref("BL-4"), SessionID: "tui:1", FromCategory: model.Active, ToCategory: model.Done},
+	}, nil, nil, w, "studio", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedAgents := MergeAgents("studio", a1, a2)
+	byKind := map[string][]int{}
+	for _, k := range mergedAgents.Kinds {
+		byKind[k.Agent] = k.ByBucket
+	}
+	if !slices.Equal(byKind["claude"], []int{1, 0, 2, 0}) {
+		t.Errorf("agents claude byBucket = %v, want [1 0 2 0]", byKind["claude"])
+	}
+	if !slices.Equal(byKind["person"], []int{0, 0, 0, 1}) {
+		t.Errorf("agents person byBucket = %v, want [0 0 0 1]", byKind["person"])
 	}
 }

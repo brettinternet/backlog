@@ -42,8 +42,8 @@ func fullMockupReport() stats.Report {
 			},
 			Created: []int{12, 8, 15, 7},
 			Closed:  []int{9, 14, 12, 23},
-			Lead:    &stats.Dist{P50: i64(3 * 86400), P85: i64(11 * 86400), N: 58},
-			Cycle:   &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 54, Unknown: 4},
+			Lead:    &stats.Dist{P50: i64(3 * 86400), P85: i64(11 * 86400), N: 58, ByBucket: []*int64{i64(5 * 86400), i64(4 * 86400), i64(3 * 86400), i64(2 * 86400)}},
+			Cycle:   &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 54, Unknown: 4, ByBucket: []*int64{i64(12 * 3600), i64(8 * 3600), i64(5 * 3600), i64(3 * 3600)}},
 			InStatus: []stats.StatusDist{
 				{Status: "todo", Name: "To Do", Dist: stats.Dist{P50: i64(2 * 86400), P85: i64(9 * 86400), N: 40}},
 				{Status: "in-progress", Name: "In Progress", Dist: stats.Dist{P50: i64(4 * 3600), P85: i64(86400), N: 40}},
@@ -75,22 +75,22 @@ func fullMockupReport() stats.Report {
 				Opened:           []int{12, 8, 15, 7},
 				Merged:           []int{10, 9, 12, 16},
 				ClosedUnmerged:   []int{8, 4, 7, 3},
-				FirstReview:      &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 44},
-				Merge:            &stats.Dist{P50: i64(86400), P85: i64(4 * 86400), N: 47},
+				FirstReview:      &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 44, ByBucket: []*int64{i64(9 * 3600), i64(6 * 3600), i64(5 * 3600), i64(3 * 3600)}},
+				Merge:            &stats.Dist{P50: i64(86400), P85: i64(4 * 86400), N: 47, ByBucket: []*int64{i64(2 * 86400), nil, i64(86400), i64(12 * 3600)}},
 				Size:             &stats.Dist{P50: i64(142), P85: i64(680), N: 47},
 				ChangesRequested: &stats.RatioCount{Count: 9, Of: 47},
 				Unreviewed:       &stats.WaitCount{Count: 5, Oldest: i64(6 * 86400)},
 				OpenHealth:       &stats.OpenPRHealth{Unreviewed: 5, ApprovedWaitingMerge: 2, ChangesRequested: 1, FailingChecks: 3, Draft: 4},
 				Bot:              &stats.BotPRCounts{Opened: 24, Merged: 3, ClosedUnmerged: 21},
 				Reviewers: []stats.ReviewerStats{
-					{Login: "review-bot", Bot: true, Reviewed: 52, Approved: 0, ChangesRequested: 0, Comments: 140, FirstReview: i64(120)},
-					{Login: "alice", Reviewed: 41, Approved: 33, ChangesRequested: 6, Comments: 87, FirstReview: i64(3 * 3600), Waiting: &stats.WaitCount{Count: 2, Oldest: i64(86400)}},
-					{Login: "bob", Me: true, Reviewed: 18, Approved: 15, ChangesRequested: 2, Comments: 31, FirstReview: i64(9 * 3600), Waiting: &stats.WaitCount{Count: 7, Oldest: i64(6 * 86400)}},
+					{Login: "review-bot", Bot: true, Reviewed: 52, Approved: 0, ChangesRequested: 0, Comments: 140, FirstReview: i64(120), ByBucket: []int{12, 14, 11, 15}},
+					{Login: "alice", Reviewed: 41, Approved: 33, ChangesRequested: 6, Comments: 87, FirstReview: i64(3 * 3600), Waiting: &stats.WaitCount{Count: 2, Oldest: i64(86400)}, ByBucket: []int{8, 12, 10, 11}},
+					{Login: "bob", Me: true, Reviewed: 18, Approved: 15, ChangesRequested: 2, Comments: 31, FirstReview: i64(9 * 3600), Waiting: &stats.WaitCount{Count: 7, Oldest: i64(6 * 86400)}, ByBucket: []int{2, 0, 7, 9}},
 				},
 				Authors: []stats.AuthorStats{
-					{Login: "bob", Me: true, Open: 2, Opened: 22, Merged: 24, Merge: i64(86400), SizeP50: i64(184)},
-					{Login: "dependabot", Bot: true, Open: 1, Opened: 18, Merged: 3, Merge: i64(4 * 3600), SizeP50: i64(12)},
-					{Login: "dana", Open: 3, Opened: 14, Merged: 15, Merge: i64(2 * 86400), SizeP50: i64(420)},
+					{Login: "bob", Me: true, Open: 2, Opened: 22, Merged: 24, Merge: i64(86400), SizeP50: i64(184), ByBucket: []int{4, 6, 5, 7}},
+					{Login: "dependabot", Bot: true, Open: 1, Opened: 18, Merged: 3, Merge: i64(4 * 3600), SizeP50: i64(12), ByBucket: []int{6, 3, 5, 4}},
+					{Login: "dana", Open: 3, Opened: 14, Merged: 15, Merge: i64(2 * 86400), SizeP50: i64(420), ByBucket: []int{2, 4, 0, 8}},
 				},
 			}},
 		},
@@ -103,8 +103,8 @@ func fullMockupReport() stats.Report {
 				Added:   []int{3210, 2087, 4932, 1831},
 				Removed: []int{1104, 640, 2415, 751},
 				Authors: []stats.CommitStats{
-					{Name: "bob", Me: true, Commits: 97, ActiveDays: 18, Share: 97.0 / 186.0, Added: 6480, Removed: 2950},
-					{Name: "dana", Commits: 61, ActiveDays: 14, Share: 61.0 / 186.0, Added: 4120, Removed: 1310},
+					{Name: "bob", Me: true, Commits: 97, ActiveDays: 18, Share: 97.0 / 186.0, Added: 6480, Removed: 2950, ByBucket: []int{20, 18, 28, 31}},
+					{Name: "dana", Commits: 61, ActiveDays: 14, Share: 61.0 / 186.0, Added: 4120, Removed: 1310, ByBucket: []int{15, 11, 17, 18}},
 				},
 				Areas: []stats.AreaStats{
 					{Path: "internal/tui", Commits: 58, Added: 4120, Removed: 1640},
@@ -123,8 +123,8 @@ func fullMockupReport() stats.Report {
 			Sessions:   &stats.SessionStats{P50: i64(1), P85: i64(3), Single: 0.71},
 			HandedOver: &stats.RatioCount{Count: 6, Of: 49},
 			Kinds: []stats.AgentKind{
-				{Agent: "claude", Closed: 27, ClaimToDone: &stats.Dist{P50: i64(38 * 60), P85: i64(2 * 3600), N: 27}},
-				{Agent: "person", Closed: 6, ClaimToDone: &stats.Dist{P50: i64(3 * 3600), P85: i64(86400), N: 6}},
+				{Agent: "claude", Closed: 27, ClaimToDone: &stats.Dist{P50: i64(38 * 60), P85: i64(2 * 3600), N: 27}, ByBucket: []int{4, 6, 7, 10}},
+				{Agent: "person", Closed: 6, ClaimToDone: &stats.Dist{P50: i64(3 * 3600), P85: i64(86400), N: 6}, ByBucket: []int{0, 2, 0, 4}},
 			},
 		},
 	}
@@ -555,15 +555,15 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 	t.Parallel()
 	th := newTheme(true, false, nil, nil)
 	r := fullMockupReport()
-	full := ansi.Strip(strings.Join(renderAgentsPanel(r.Agents, 100, th), "\n"))
+	full := ansi.Strip(strings.Join(renderAgentsPanel(r.Agents, 100, true, th), "\n"))
 	for _, want := range []string{
 		"Agents · this host (studio)",
 		"58 closed · 9 unknown",
 		"Sessions per item   p50 1   p85 3   one session 71%",
 		"Handed over         6 of 49",
-		"Agent       Closed   Claim to done",
-		"claude          27   p50 38m   p85  2h",
-		"person           6   p50  3h   p85  1d",
+		"Agent       Closed  Trend   Claim to done",
+		"claude          27  ▄▅▆█    p50 38m   p85  2h",
+		"person           6  ·▅·█    p50  3h   p85  1d",
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("Agents mockup missing %q:\n%s", want, full)
@@ -579,7 +579,7 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 		Sessions: &stats.SessionStats{P50: &p50, P85: &p85, Single: 0.75},
 		Kinds:    []stats.AgentKind{{Agent: "claude", Closed: 3}, {Agent: "person", Closed: 1}},
 	}
-	partialOut := ansi.Strip(strings.Join(renderAgentsPanel(partial, 100, th), "\n"))
+	partialOut := ansi.Strip(strings.Join(renderAgentsPanel(partial, 100, true, th), "\n"))
 	for _, want := range []string{
 		"Agents · this host (studio)",
 		"partial · claim metrics unavailable",
@@ -790,8 +790,9 @@ func TestStatsReviewsGolden(t *testing.T) {
 	}
 }
 
-// Catches visual regressions in the TUI Activity panel's author Days column and
-// Areas bar block at 120 and 80 cols under NO_COLOR.
+// Catches visual regressions in the TUI Activity panel's author Days column,
+// Trend sparkline column on wide viewports, and Areas bar block at 120 and 80
+// cols under NO_COLOR.
 func TestStatsActivityGolden(t *testing.T) {
 	t.Parallel()
 	r := fullMockupReport()
@@ -861,5 +862,72 @@ func TestStatsGolden(t *testing.T) {
 	wantFallback := "ran 75% (6/8)   proved — (3 unknown)   ·▅·█"
 	if fallback != wantFallback {
 		t.Fatalf("fallback proof line = %q, want %q", fallback, wantFallback)
+	}
+}
+
+// Catches regressions in inline sparklines, Trend sparkline columns on wide
+// viewports (and clean omission at 80 cols), Time in status log-normalized
+// whisker bars (including p50 == p85 single-block rendering), and NO_COLOR /
+// high-contrast legibility across all four panels.
+func TestStatsVisualsGolden(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	r.Reviews.Status = stats.StatusOK
+	r.Reviews.Reason = ""
+
+	for _, tc := range []struct {
+		name  string
+		width int
+		wide  bool
+	}{
+		{"stats-visuals-120", 120, true},
+		{"stats-visuals-80", 80, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			th := newTheme(true, false, nil, nil)
+			lines := renderStatsReport(r, tc.width, th)
+			for i, line := range lines {
+				if ansi.Strip(line) != line {
+					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
+				}
+				if w := ansi.StringWidth(line); w > tc.width {
+					t.Fatalf("line %d exceeds %d cols (%d): %q", i, tc.width, w, line)
+				}
+			}
+			out := strings.Join(lines, "\n") + "\n"
+			if tc.wide {
+				if !strings.Contains(out, "Trend") {
+					t.Fatalf("wide stats report missing Trend column:\n%s", out)
+				}
+				if !strings.Contains(out, "┤") {
+					t.Fatalf("wide stats report missing Time in status whisker cap:\n%s", out)
+				}
+			} else {
+				if strings.Contains(out, "Trend") {
+					t.Fatalf("80-col stats report must drop Trend column:\n%s", out)
+				}
+				if strings.Contains(out, "┤") || strings.Contains(out, "──") {
+					t.Fatalf("80-col stats report must omit Time in status whisker bars:\n%s", out)
+				}
+			}
+			// High-contrast rendering must produce the exact same plain text and stay within width.
+			hcLines := renderStatsReport(r, tc.width, newTheme(false, true, nil, nil))
+			for i, line := range hcLines {
+				if w := ansi.StringWidth(line); w > tc.width {
+					t.Fatalf("high-contrast line %d exceeds %d cols (%d): %q", i, tc.width, w, ansi.Strip(line))
+				}
+				if ansi.Strip(line) != lines[i] {
+					t.Fatalf("high-contrast plain text diverged on line %d:\n got: %q\nwant: %q", i, ansi.Strip(line), lines[i])
+				}
+			}
+			golden(t, tc.name, out)
+		})
+	}
+
+	// Single █ when p50 == p85.
+	th := newTheme(true, false, nil, nil)
+	eqBar := renderWhiskerBar(i64(3600), i64(3600), 3600, th)
+	if !strings.HasSuffix(eqBar, "█") || strings.Contains(eqBar, "┤") {
+		t.Errorf("p50 == p85 whisker bar = %q, want single █ with no ┤ cap", eqBar)
 	}
 }

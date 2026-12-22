@@ -13,8 +13,8 @@
    Dec 21    ███▌           7   ████████████  23
 
    Age of open   p50  6d   p85 34d   oldest 16w
-   Lead time     p50  3d   p85 11d
-   Cycle time    p50  5h   p85  2d   4 unknown
+   Lead time     p50  3d   p85 11d   █▇▅▄
+   Cycle time    p50  5h   p85  2d   4 unknown   █▆▄▃
    Past p85      3 active
    Clears in     3 to 4 weeks at 12 to 9 closed a week
    Proof         ran 74% (40/54)   proved 68% (3 unknown)   ▁▄▆█
@@ -32,8 +32,8 @@
    Dec 14    █████████▌  15   ███████▌    12
    Dec 21    ████▌        7   ██████████  16
 
-   First review    p50  5h   p85  2d
-   Merge           p50  1d   p85  4d
+   First review    p50  5h   p85  2d   █▆▅▃
+   Merge           p50  1d   p85  4d   █·▅▃
    PR size         p50 142   p85 680 lines
    Changes req     9 of 47 (19%)
    Unreviewed      5 open · oldest 6d

@@ -68,7 +68,11 @@ func TestComputeAgentsCoreMetrics(t *testing.T) {
 		ref("BL-9"): true,
 	}
 
-	samples, err := ComputeAgents(context.Background(), events, matched, closedRefs, "studio", true)
+	w, err := NewWindow(base, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := ComputeAgents(context.Background(), events, matched, closedRefs, w, "studio", true)
 	if err != nil {
 		t.Fatalf("ComputeAgents: %v", err)
 	}
@@ -126,7 +130,11 @@ func TestComputeAgentsWithoutCoordinationAndNoLog(t *testing.T) {
 		{Type: "item.updated", Time: base, Ref: ref, SessionID: "s1", SessionAgent: "claude", FromCategory: model.Active, ToCategory: model.Done},
 	}
 
-	samples, err := ComputeAgents(context.Background(), events, map[model.Ref]bool{ref: true}, nil, "studio", false)
+	w, err := NewWindow(base, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := ComputeAgents(context.Background(), events, map[model.Ref]bool{ref: true}, nil, w, "studio", false)
 	if err != nil {
 		t.Fatalf("ComputeAgents: %v", err)
 	}

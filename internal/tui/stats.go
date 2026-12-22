@@ -248,7 +248,7 @@ func renderStatsReport(report stats.Report, width int, t theme) []string {
 	appendPanel(renderFlowPanel(report.Window, report.Flow, width, wide, t))
 	appendPanel(renderReviewsPanel(report.Window, report.Reviews, width, wide, t))
 	appendPanel(renderActivityPanel(report.Window, report.Activity, width, wide, t))
-	appendPanel(renderAgentsPanel(report.Agents, width, t))
+	appendPanel(renderAgentsPanel(report.Agents, width, wide, t))
 	return lines
 }
 
@@ -326,7 +326,7 @@ func renderFlowPanel(w stats.Window, f stats.FlowPanel, width int, wide bool, t 
 
 	// Bottom section: Durations/forecast (left) + Time in status (right).
 	metricsLines := renderFlowMetrics(f, t)
-	inStatusLines := renderTimeInStatus(f.InStatus, t)
+	inStatusLines := renderTimeInStatus(f.InStatus, wide, t)
 	if len(metricsLines) > 0 || len(inStatusLines) > 0 {
 		lines = append(lines, "")
 		lines = append(lines, combineSections(metricsLines, inStatusLines, width, wide)...)
@@ -428,14 +428,30 @@ func renderFlowMetrics(f stats.FlowPanel, t theme) []string {
 	return out
 }
 
-func renderTimeInStatus(list []stats.StatusDist, t theme) []string {
+func renderTimeInStatus(list []stats.StatusDist, wide bool, t theme) []string {
 	if len(list) == 0 {
 		return nil
 	}
 	maxName := len("Time in status")
+	var maxP85 int64
+	hasRange := false
 	for _, s := range list {
 		if w := ansi.StringWidth(textutil.Line(s.Name)); w > maxName {
 			maxName = w
+		}
+		if wide {
+			if s.P85 != nil {
+				hasRange = true
+				if *s.P85 > maxP85 {
+					maxP85 = *s.P85
+				}
+			}
+			if s.P50 != nil {
+				hasRange = true
+				if *s.P50 > maxP85 {
+					maxP85 = *s.P50
+				}
+			}
 		}
 	}
 	maxName = min(maxName, 18)
@@ -449,7 +465,13 @@ func renderTimeInStatus(list []stats.StatusDist, t theme) []string {
 		if s.P85 != nil {
 			p85 = stats.FormatDuration(*s.P85)
 		}
-		out = append(out, "   "+cell(s.Name, maxName)+"  "+padLeft(p50, 5)+"  "+padLeft(p85, 5))
+		row := "   " + cell(s.Name, maxName) + "  " + padLeft(p50, 5) + "  " + padLeft(p85, 5)
+		if wide && hasRange {
+			if bar := renderWhiskerBar(s.P50, s.P85, maxP85, t); bar != "" {
+				row += "   " + bar
+			}
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -491,7 +513,7 @@ func renderReviewsPanel(w stats.Window, r stats.ReviewsPanel, width int, wide bo
 			lines = append(lines, "")
 			lines = append(lines, tbl...)
 		}
-		if tbl := renderAuthorTable(forge.Authors, t); len(tbl) > 0 {
+		if tbl := renderAuthorTable(forge.Authors, wide, t); len(tbl) > 0 {
 			lines = append(lines, "")
 			lines = append(lines, tbl...)
 		}
@@ -614,15 +636,37 @@ func renderReviewerTable(reviewers []stats.ReviewerStats, width int, t theme) []
 		nameW, firstW, waitW, sep = 15, 8, 9, " "
 		firstHead, waitHead = "1st rev", "Waiting"
 	}
-	head := "   " + t.muted.render(
-		cell("Reviewer", nameW)+sep+
-			padLeft("Reviewed", 8)+sep+
-			padLeft("Approved", 8)+sep+
-			padLeft("Changes", 7)+sep+
-			padLeft("Comments", 8)+sep+
-			padLeft(firstHead, firstW)+sep+
-			padLeft(waitHead, waitW),
-	)
+	trendW := 0
+	if !compact {
+		maxLen := 0
+		for _, r := range reviewers {
+			if len(r.ByBucket) > maxLen {
+				maxLen = len(r.ByBucket)
+			}
+		}
+		if maxLen >= 2 {
+			trendW = max(len("Trend"), maxLen)
+			baseW := 3 + nameW + len(sep) + 8 + len(sep) + 8 + len(sep) + 7 + len(sep) + 8 + len(sep) + firstW + len(sep) + waitW
+			if overflow := baseW + len(sep) + trendW - width; overflow > 0 {
+				if nameW-overflow >= 12 {
+					nameW -= overflow
+				} else {
+					trendW = 0
+				}
+			}
+		}
+	}
+	headText := cell("Reviewer", nameW) + sep +
+		padLeft("Reviewed", 8) + sep +
+		padLeft("Approved", 8) + sep +
+		padLeft("Changes", 7) + sep +
+		padLeft("Comments", 8) + sep +
+		padLeft(firstHead, firstW) + sep +
+		padLeft(waitHead, waitW)
+	if trendW > 0 {
+		headText += sep + cell("Trend", trendW)
+	}
+	head := "   " + t.muted.render(headText)
 	out := make([]string, 0, len(reviewers)+1)
 	out = append(out, head)
 	for _, r := range reviewers {
@@ -638,24 +682,44 @@ func renderReviewerTable(reviewers []stats.ReviewerStats, width int, t theme) []
 				wait += " · " + stats.FormatDuration(*r.Waiting.Oldest)
 			}
 		}
-		out = append(out, "   "+name+sep+
-			padLeft(formatInt(r.Reviewed), 8)+sep+
-			padLeft(formatInt(r.Approved), 8)+sep+
-			padLeft(formatInt(r.ChangesRequested), 7)+sep+
-			padLeft(formatInt(r.Comments), 8)+sep+
-			padLeft(fr, firstW)+sep+
-			padLeft(wait, waitW))
+		row := "   " + name + sep +
+			padLeft(formatInt(r.Reviewed), 8) + sep +
+			padLeft(formatInt(r.Approved), 8) + sep +
+			padLeft(formatInt(r.ChangesRequested), 7) + sep +
+			padLeft(formatInt(r.Comments), 8) + sep +
+			padLeft(fr, firstW) + sep +
+			padLeft(wait, waitW)
+		if trendW > 0 {
+			row += sep + padBar(renderCountSparkline(r.ByBucket, t.accent, t.muted), trendW)
+		}
+		out = append(out, row)
 	}
 	return out
 }
 
-func renderAuthorTable(authors []stats.AuthorStats, t theme) []string {
+func renderAuthorTable(authors []stats.AuthorStats, wide bool, t theme) []string {
 	if len(authors) == 0 {
 		return nil
 	}
 	const nameW = 16
+	trendW := 0
+	if wide {
+		maxLen := 0
+		for _, a := range authors {
+			if len(a.ByBucket) > maxLen {
+				maxLen = len(a.ByBucket)
+			}
+		}
+		if maxLen >= 2 {
+			trendW = max(len("Trend"), maxLen)
+		}
+	}
+	headText := cell("Author", nameW) + "  " + padLeft("Open", 4) + "  " + padLeft("Opened", 6) + "  " + padLeft("Merged", 6) + "  " + padLeft("Merge", 6) + "  " + padLeft("Size", 7)
+	if trendW > 0 {
+		headText += "  " + cell("Trend", trendW)
+	}
 	out := make([]string, 0, len(authors)+1)
-	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Open", 4)+"  "+padLeft("Opened", 6)+"  "+padLeft("Merged", 6)+"  "+padLeft("Merge", 6)+"  "+padLeft("Size", 7)))
+	out = append(out, "   "+t.muted.render(headText))
 	for _, a := range authors {
 		name := formatPersonLabel(a.Login, a.Me, a.Bot, nameW, t)
 		mg := "—"
@@ -666,7 +730,11 @@ func renderAuthorTable(authors []stats.AuthorStats, t theme) []string {
 		if a.SizeP50 != nil {
 			sz = formatInt(int(*a.SizeP50))
 		}
-		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Open), 4)+"  "+padLeft(formatInt(a.Opened), 6)+"  "+padLeft(formatInt(a.Merged), 6)+"  "+padLeft(mg, 6)+"  "+padLeft(sz, 7))
+		row := "   " + name + "  " + padLeft(formatInt(a.Open), 4) + "  " + padLeft(formatInt(a.Opened), 6) + "  " + padLeft(formatInt(a.Merged), 6) + "  " + padLeft(mg, 6) + "  " + padLeft(sz, 7)
+		if trendW > 0 {
+			row += "  " + padBar(renderCountSparkline(a.ByBucket, t.accent, t.muted), trendW)
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -689,7 +757,7 @@ func renderActivityPanel(w stats.Window, a stats.ActivityPanel, width int, wide 
 		lines = append(lines, panelHeaderLine("Activity", subtitle, a.Status, a.Reason, summary, width, t))
 
 		bucketLines := renderActivityBuckets(w, repo, t)
-		authorLines := renderActivityAuthors(repo.Authors, t)
+		authorLines := renderActivityAuthors(repo.Authors, wide, t)
 		if len(bucketLines) > 0 || len(authorLines) > 0 {
 			lines = append(lines, "")
 			lines = append(lines, combineSections(bucketLines, authorLines, width, wide)...)
@@ -725,23 +793,39 @@ func renderActivityBuckets(w stats.Window, repo stats.RepoStats, t theme) []stri
 	return out
 }
 
-func renderActivityAuthors(authors []stats.CommitStats, t theme) []string {
+func renderActivityAuthors(authors []stats.CommitStats, wide bool, t theme) []string {
 	if len(authors) == 0 {
 		return nil
 	}
 	const nameW = 14
 	commitsW, daysW, addW, remW := 7, 4, 7, 7
+	trendW := 0
+	maxLen := 0
 	for _, a := range authors {
 		commitsW = max(commitsW, len(formatInt(a.Commits)))
 		daysW = max(daysW, len(formatInt(a.ActiveDays)))
 		addW = max(addW, len(formatInt(a.Added)))
 		remW = max(remW, len(formatInt(a.Removed)))
+		if wide && len(a.ByBucket) > maxLen {
+			maxLen = len(a.ByBucket)
+		}
+	}
+	if wide && maxLen >= 2 {
+		trendW = max(len("Trend"), maxLen)
+	}
+	headText := cell("Author", nameW) + "  " + padLeft("Commits", commitsW) + "  " + padLeft("Days", daysW) + "  " + padLeft("Added", addW) + "  " + padLeft("Removed", remW)
+	if trendW > 0 {
+		headText += "  " + cell("Trend", trendW)
 	}
 	out := make([]string, 0, len(authors)+1)
-	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Commits", commitsW)+"  "+padLeft("Days", daysW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
+	out = append(out, "   "+t.muted.render(headText))
 	for _, a := range authors {
 		name := formatPersonLabel(a.Name, a.Me, false, nameW, t)
-		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Commits), commitsW)+"  "+padLeft(formatInt(a.ActiveDays), daysW)+"  "+padLeft(formatInt(a.Added), addW)+"  "+padLeft(formatInt(a.Removed), remW))
+		row := "   " + name + "  " + padLeft(formatInt(a.Commits), commitsW) + "  " + padLeft(formatInt(a.ActiveDays), daysW) + "  " + padLeft(formatInt(a.Added), addW) + "  " + padLeft(formatInt(a.Removed), remW)
+		if trendW > 0 {
+			row += "  " + padBar(renderCountSparkline(a.ByBucket, t.accent, t.muted), trendW)
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -783,7 +867,7 @@ func renderActivityAreas(areas []stats.AreaStats, t theme) []string {
 	return out
 }
 
-func renderAgentsPanel(a stats.AgentsPanel, width int, t theme) []string {
+func renderAgentsPanel(a stats.AgentsPanel, width int, wide bool, t theme) []string {
 	subtitle := ""
 	if a.Host != "" {
 		subtitle = "this host (" + a.Host + ")"
@@ -819,27 +903,41 @@ func renderAgentsPanel(a stats.AgentsPanel, width int, t theme) []string {
 	}
 	if len(a.Kinds) > 0 {
 		hasClaims := false
+		maxLen := 0
 		for _, k := range a.Kinds {
 			if k.ClaimToDone != nil {
 				hasClaims = true
-				break
+			}
+			if wide && len(k.ByBucket) > maxLen {
+				maxLen = len(k.ByBucket)
 			}
 		}
+		trendW := 0
+		if wide && maxLen >= 2 {
+			trendW = max(len("Trend"), maxLen)
+		}
 		lines = append(lines, "")
+		head := cell("Agent", 10) + "  " + padLeft("Closed", 6)
+		if trendW > 0 {
+			head += "  " + cell("Trend", trendW)
+		}
 		if hasClaims {
-			lines = append(lines, "   "+t.muted.render(cell("Agent", 10)+"  "+padLeft("Closed", 6)+"   Claim to done"))
-			for _, k := range a.Kinds {
+			head += "   Claim to done"
+		}
+		lines = append(lines, "   "+t.muted.render(head))
+		for _, k := range a.Kinds {
+			row := "   " + cell(k.Agent, 10) + "  " + padLeft(formatInt(k.Closed), 6)
+			if trendW > 0 {
+				row += "  " + padBar(renderCountSparkline(k.ByBucket, t.accent, t.muted), trendW)
+			}
+			if hasClaims {
 				ctd := ""
 				if k.ClaimToDone != nil {
 					ctd = formatDistLine(*k.ClaimToDone, false, t)
 				}
-				lines = append(lines, "   "+cell(k.Agent, 10)+"  "+padLeft(formatInt(k.Closed), 6)+"   "+ctd)
+				row += "   " + ctd
 			}
-		} else {
-			lines = append(lines, "   "+t.muted.render(cell("Agent", 10)+"  "+padLeft("Closed", 6)))
-			for _, k := range a.Kinds {
-				lines = append(lines, "   "+cell(k.Agent, 10)+"  "+padLeft(formatInt(k.Closed), 6))
-			}
+			lines = append(lines, row)
 		}
 	}
 	return lines
@@ -892,6 +990,113 @@ func combineSections(left, right []string, width int, wide bool) []string {
 	return out
 }
 
+// renderDurationSparkline scales non-nil duration buckets [0..max] into [0..1]
+// and delegates to the shared renderSparkline helper. Returns "" for < 2 buckets.
+func renderDurationSparkline(values []*int64, style, muted paint) string {
+	if len(values) < 2 {
+		return ""
+	}
+	var maxVal int64
+	for _, p := range values {
+		if p != nil && *p > maxVal {
+			maxVal = *p
+		}
+	}
+	norm := make([]*float64, len(values))
+	for i, p := range values {
+		if p == nil {
+			continue
+		}
+		var v float64
+		if *p > 0 && maxVal > 0 {
+			v = float64(*p) / float64(maxVal)
+		}
+		norm[i] = &v
+	}
+	return renderSparkline(norm, style, muted)
+}
+
+// renderCountSparkline renders a sparkline for an integer count series where
+// 0 renders as · and positive counts scale across ▁..█ against the series max.
+func renderCountSparkline(values []int, style, muted paint) string {
+	if len(values) < 2 {
+		return ""
+	}
+	maxVal := 0
+	for _, v := range values {
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	norm := make([]*float64, len(values))
+	for i, v := range values {
+		if v > 0 && maxVal > 0 {
+			f := float64(v) / float64(maxVal)
+			norm[i] = &f
+		}
+	}
+	return renderSparkline(norm, style, muted)
+}
+
+const whiskerWidth = 10
+
+// renderWhiskerBar renders a shared-scale, log1p-normalized 10-cell range bar
+// with ─ leading track, █ at p50, ─ span, and ┤ at p85 (single █ when
+// p50 == p85). Returns "" when either percentile is missing.
+func renderWhiskerBar(p50, p85 *int64, maxP85 int64, t theme) string {
+	if p50 == nil || p85 == nil {
+		return ""
+	}
+	maxLog := math.Log1p(float64(max(int64(0), maxP85)))
+	p50Val := max(int64(0), *p50)
+	p85Val := max(p50Val, *p85)
+
+	posFloor := func(sec int64) int {
+		if sec <= 0 || maxLog <= 0 {
+			return 0
+		}
+		p := int(math.Floor(math.Log1p(float64(sec)) / maxLog * float64(whiskerWidth-1)))
+		return max(0, min(whiskerWidth-1, p))
+	}
+	posRound := func(sec int64) int {
+		if sec <= 0 || maxLog <= 0 {
+			return 0
+		}
+		p := int(math.Round(math.Log1p(float64(sec)) / maxLog * float64(whiskerWidth-1)))
+		return max(0, min(whiskerWidth-1, p))
+	}
+
+	p50Pos := posFloor(p50Val)
+	p85Pos := posRound(p85Val)
+	if p85Val == p50Val {
+		p50Pos = p85Pos
+	} else {
+		if p85Pos < p50Pos {
+			p85Pos = p50Pos
+		}
+		if p85Pos == p50Pos {
+			if p50Pos > 0 {
+				p50Pos--
+			} else if p85Pos < whiskerWidth-1 {
+				p85Pos++
+			}
+		}
+	}
+
+	var b strings.Builder
+	if p50Pos > 0 {
+		b.WriteString(t.muted.render(strings.Repeat("─", p50Pos)))
+	}
+	b.WriteString(t.accent.render("█"))
+	if p85Pos > p50Pos {
+		if span := p85Pos - p50Pos - 1; span > 0 {
+			b.WriteString(t.muted.render(strings.Repeat("─", span)))
+		}
+		b.WriteString(t.muted.render("┤"))
+	}
+	return b.String()
+}
+
 func renderBar(value, maxVal, maxWidth int, style paint) string {
 	if value <= 0 || maxVal <= 0 || maxWidth <= 0 {
 		return ""
@@ -938,6 +1143,9 @@ func formatDistLine(d stats.Dist, includeMax bool, t theme) string {
 	}
 	if d.Unknown > 0 {
 		parts = append(parts, t.muted.render(formatInt(d.Unknown)+" unknown"))
+	}
+	if spark := renderDurationSparkline(d.ByBucket, t.accent, t.muted); spark != "" {
+		parts = append(parts, spark)
 	}
 	return strings.Join(parts, "   ")
 }

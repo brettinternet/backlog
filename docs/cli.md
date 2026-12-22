@@ -106,8 +106,8 @@ spaces.
   with the `bl proof` deriver and cached by head commit and item version so
   aggregation starts no Git process.
 - `--workspace NAME` computes each project in its own context, sums counts,
-  merges distributions from the underlying samples, and adds top-level
-  `projects` (`[{id, root?}]`).
+  merges distributions (including per-bucket `byBucket` duration samples) from
+  the underlying samples, and adds top-level `projects` (`[{id, root?}]`).
 - Every panel (`flow`, `reviews`, `activity`, `agents`) reports its own `status`
   (`ok`, `partial`, `stale`, or `unavailable`) and `reason` when not `ok`. A
   failing or cancelled panel never fails the command. An `unavailable` panel
@@ -115,19 +115,22 @@ spaces.
 - `reviews` reports per-forge pull request counts (opened, merged, closed
   unmerged per bucket, plus `bot` window totals `{opened, merged, closedUnmerged}`),
   first-review and merge time distributions measured from the later of opened
-  and last marked ready, merged pull request `size` distribution (`additions +
-  deletions` at p50/p85), review rework share (`changesRequested`: `{count, of}`
-  on merged pull requests with review-stats rows loaded, omitted when `of` is 0),
-  unreviewed open non-draft pull requests (`unreviewed`) alongside `openHealth`
-  (`unreviewed`, `approvedWaitingMerge`, `changesRequested`, `failingChecks`,
-  `draft`) derived from cached pull requests with zero extra forge requests,
-  per-reviewer activity and waiting requests (sorted by reviewed), and
-  per-author `open`, `opened`, `merged`, median `merge` time, and median merged
-  `sizeP50` (sorted by opened descending, never by lines). Bots remain listed
-  and marked `bot` in both tables. On GitHub it runs a demand-gated,
-  incremental, single-flight read with a bounded wait, returning `partial`
-  during backfill and `stale` with cached rows after a failed refresh. On GitLab
-  it reports list-derived numbers and `partial` for reviewers with a reason.
+  and last marked ready (each with nearest-rank `p50` per bucket in `byBucket`,
+  `null` for empty buckets, omitted when empty or single-bucket), merged pull
+  request `size` distribution (`additions + deletions` at p50/p85), review
+  rework share (`changesRequested`: `{count, of}` on merged pull requests with
+  review-stats rows loaded, omitted when `of` is 0), unreviewed open non-draft
+  pull requests (`unreviewed`) alongside `openHealth` (`unreviewed`,
+  `approvedWaitingMerge`, `changesRequested`, `failingChecks`, `draft`) derived
+  from cached pull requests with zero extra forge requests, per-reviewer
+  activity, waiting requests, and distinct PRs reviewed per bucket (`byBucket`,
+  sorted by reviewed), and per-author `open`, `opened`, `merged`, median
+  `merge` time, median merged `sizeP50`, and PRs opened per bucket (`byBucket`,
+  sorted by opened descending, never by lines). Bots remain listed and marked
+  `bot` in both tables. On GitHub it runs a demand-gated, incremental,
+  single-flight read with a bounded wait, returning `partial` during backfill
+  and `stale` with cached rows after a failed refresh. On GitLab it reports
+  list-derived numbers and `partial` for reviewers with a reason.
 - `activity` reads each repository's default branch with one bounded
   `git log --no-merges --numstat` in the D43 Git environment (bounded to the
   window and 20,000 commits), cached in the disposable XDG cache by repository
@@ -137,20 +140,21 @@ spaces.
   matching `stats.activity.exclude` glob patterns add to neither line count
   without dropping commit counts, applied during aggregation without re-running
   Git), mailmap-resolved `authors` keyed by email, shown by name, with
-  `activeDays` (distinct local calendar days) and `share` (`commits / total`),
-  sorted by commits descending (never by lines), with the viewer's `user.email`
-  flagged `me`, and `areas` (top 6 directories at depth ≤ 2, normalizing
-  `--numstat` rename paths, sorted by commits descending then path ascending).
-  Truncated reads report `partial`; projects without a Git repository or
-  default branch report `unavailable`.
+  `activeDays` (distinct local calendar days), `share` (`commits / total`), and
+  per-bucket commit counts (`byBucket`), sorted by commits descending (never by
+  lines), with the viewer's `user.email` flagged `me`, and `areas` (top 6
+  directories at depth ≤ 2, normalizing `--numstat` rename paths, sorted by
+  commits descending then path ascending). Truncated reads report `partial`;
+  projects without a Git repository or default branch report `unavailable`.
 - `agents` reads this host's event log once per request (`hooks.Log.VisitSince`,
   starting no Worklease process) for matched items that transitioned into a
   `done` category in the window: `host`, `closed`, `unknown`, `sessions`
   (`p50`, `p85`, `single`), `handedOver` (`count`, `of`; `claim.transferred`
   does not count as handed over), and `kinds` (`agent`, `closed`, `claimToDone`,
-  with `tui:` grouped as `person`, empty agent as `other`, and pre-window claims
-  counted as `unknown`). Without coordination, `agents` is `partial` with claim
-  metrics omitted; without an event log, `agents` is `unavailable`.
+  `byBucket`, with `tui:` grouped as `person`, empty agent as `other`, and
+  pre-window claims counted as `unknown`). Without coordination, `agents` is
+  `partial` with claim metrics omitted; without an event log, `agents` is
+  `unavailable`.
 
 Frozen JSON `data` shape (durations in integer seconds; arrays under a panel
 align with `window.buckets`; distribution percentiles use the nearest-rank
@@ -175,8 +179,8 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "created": [12, 8, 15, 7],
     "closed": [9, 14, 12, 23],
     "canceled": [0, 1, 0, 0],
-    "lead": {"p50": 259200, "p85": 950400, "n": 58, "unknown": 0},
-    "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4},
+    "lead": {"p50": 259200, "p85": 950400, "n": 58, "unknown": 0, "byBucket": [432000, 345600, 259200, 172800]},
+    "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4, "byBucket": [43200, 28800, 18000, 10800]},
     "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
     "pastP85": 3,
     "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9},
@@ -194,7 +198,7 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
       "commits": [41, 33, 53, 59],
       "added": [3210, 2087, 4932, 1831],
       "removed": [1104, 640, 2415, 751],
-      "authors": [{"name": "bob", "me": true, "commits": 97, "activeDays": 18, "share": 0.5215, "added": 6480, "removed": 2950}],
+      "authors": [{"name": "bob", "me": true, "commits": 97, "activeDays": 18, "share": 0.5215, "added": 6480, "removed": 2950, "byBucket": [20, 18, 28, 31]}],
       "areas": [{"path": "internal/tui", "commits": 58, "added": 4120, "removed": 1640}]
     }]
   },
@@ -205,8 +209,8 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "sessions": {"p50": 1, "p85": 2, "single": 0.5},
     "handedOver": {"count": 1, "of": 4},
     "kinds": [
-      {"agent": "claude", "closed": 2, "claimToDone": {"p50": 3600, "p85": 7200, "n": 2, "unknown": 0}},
-      {"agent": "person", "closed": 1, "claimToDone": {"p50": 1800, "p85": 1800, "n": 1, "unknown": 0}}
+      {"agent": "claude", "closed": 2, "claimToDone": {"p50": 3600, "p85": 7200, "n": 2, "unknown": 0}, "byBucket": [1, 0, 1, 0]},
+      {"agent": "person", "closed": 1, "claimToDone": {"p50": 1800, "p85": 1800, "n": 1, "unknown": 0}, "byBucket": [0, 0, 0, 1]}
     ]
   }
 }
