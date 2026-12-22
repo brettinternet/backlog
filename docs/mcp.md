@@ -132,11 +132,15 @@ authors), and the cached, incremental default-branch `activity` panel (per-day
 `daily` commit counts, `previous`, mailmap-resolved authors with `activeDays`,
 `share`, and `byBucket` sorted by commits, top-6 codebase `areas` at depth ≤ 2,
 and binary files or `stats.activity.exclude` globs adding to neither line
-count). `agents` aggregates this host's event log (caching immutable rotated
-`.jsonl` segments by file identity in the disposable XDG cache) without starting
-Worklease (`partial` without coordination, `unavailable` without an event log).
-`since` defaults to `4w` and accepts `y` (52w / 364d) and `mo` (30d) in addition
-to `s`/`m`/`h`/`d`/`w`;
+count). `agents` aggregates this host's event log once per request (caching
+immutable rotated `.jsonl` segments by file identity in the disposable XDG
+cache) without starting Worklease or Git, reporting `sessions`, `handedOver`,
+`independent` (reusing cached proof state and D49 independent-session rules,
+marking `partial` while proof state loads), `concurrency` (bounded lapsed-claim
+active concurrency), `humanWait` (D47 `human-step` readiness wait distribution),
+and `kinds` (`partial` without coordination, `unavailable` without an event
+log). `since` defaults to `4w` and accepts `y` (52w / 364d) and `mo` (30d) in
+addition to `s`/`m`/`h`/`d`/`w`;
 malformed or non-positive durations return `usage`.
 
 `events` returns `events` like `bl events --json`, plus `cursor` and `more`.

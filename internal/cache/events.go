@@ -10,21 +10,43 @@ import (
 	"time"
 )
 
-const eventSegmentSchema = 1
+const eventSegmentSchema = 2
+
+// CachedCriterion holds the minimal criterion fields retained in a cached
+// event-log segment for D49 independent-session attribution.
+type CachedCriterion struct {
+	Text     string
+	Checked  bool
+	Evidence string
+}
+
+// CachedCriterionChange holds before/after criteria or DoD slices for an
+// item.updated event in a cached event-log segment.
+type CachedCriterionChange struct {
+	From []CachedCriterion
+	To   []CachedCriterion
+}
 
 // AgentEvent is the minimal cached projection of one rotated event-log line
 // needed for Agents stats aggregation (design.md D22, D48).
 type AgentEvent struct {
-	Type         string
-	Time         time.Time
-	Source       string
-	ID           string
-	SessionID    string
-	SessionAgent string
-	FromStatus   string
-	ToStatus     string
-	FromCategory string
-	ToCategory   string
+	Type            string
+	Time            time.Time
+	Source          string
+	ID              string
+	SessionID       string
+	SessionAgent    string
+	TransferTo      string
+	FromStatus      string
+	ToStatus        string
+	FromCategory    string
+	ToCategory      string
+	Changed         []string
+	CriteriaChange  *CachedCriterionChange
+	DoDChange       *CachedCriterionChange
+	ReadinessFrom   string
+	ReadinessTo     string
+	ReadinessReason []string
 }
 
 // EventSegmentSnapshot is one disposable cached summary of a rotated .jsonl

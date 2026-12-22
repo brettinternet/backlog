@@ -592,14 +592,24 @@ type AreaStats struct {
 }
 
 type AgentsPanel struct {
-	Status     string        `json:"status"`
-	Reason     string        `json:"reason,omitempty"`
-	Host       string        `json:"host,omitempty"`
-	Closed     int           `json:"closed,omitempty"`
-	Unknown    int           `json:"unknown,omitempty"`
-	Sessions   *SessionStats `json:"sessions,omitempty"`
-	HandedOver *RatioCount   `json:"handedOver,omitempty"`
-	Kinds      []AgentKind   `json:"kinds,omitempty"`
+	Status      string            `json:"status"`
+	Reason      string            `json:"reason,omitempty"`
+	Host        string            `json:"host,omitempty"`
+	Closed      int               `json:"closed,omitempty"`
+	Unknown     int               `json:"unknown,omitempty"`
+	Sessions    *SessionStats     `json:"sessions,omitempty"`
+	HandedOver  *RatioCount       `json:"handedOver,omitempty"`
+	Independent *RatioCount       `json:"independent,omitempty"`
+	Concurrency *ConcurrencyStats `json:"concurrency,omitempty"`
+	HumanWait   *Dist             `json:"humanWait,omitempty"`
+	Kinds       []AgentKind       `json:"kinds,omitempty"`
+}
+
+type ConcurrencyStats struct {
+	Peak int `json:"peak"`
+	P50  int `json:"p50"`
+	P85  int `json:"p85"`
+	N    int `json:"n"`
 }
 
 type SessionStats struct {

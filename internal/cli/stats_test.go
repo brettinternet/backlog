@@ -179,7 +179,9 @@ func TestStatsCLIAgents(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := []hooks.Event{
-		// BL-1: single claude session, 1h claim-to-done.
+		// BL-1: waited 2h on human-step, then single claude session, 1h claim-to-done.
+		{Type: "item.readiness", Time: now.Add(-5 * time.Hour), Ref: "tasks:BL-1", Changes: map[string]hooks.Change{"readiness": {From: "ready", To: "waiting", Reason: []map[string]any{{"code": "human-step"}}}}},
+		{Type: "item.readiness", Time: now.Add(-3 * time.Hour), Ref: "tasks:BL-1", Changes: map[string]hooks.Change{"readiness": {From: "waiting", To: "ready", Reason: []map[string]any{{"code": "candidate"}}}}},
 		{Type: "claim.acquired", Time: now.Add(-3 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}},
 		{Type: "item.updated", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "active", To: "done"}}},
 		// BL-2: claim.transferred from sup to worker -> not handed over, 2h claim-to-done.
@@ -232,6 +234,12 @@ func TestStatsCLIAgents(t *testing.T) {
 	if a.HandedOver == nil || a.HandedOver.Count != 1 || a.HandedOver.Of != 4 {
 		t.Fatalf("handedOver = %+v, want 1 of 4", a.HandedOver)
 	}
+	if a.Concurrency == nil || a.Concurrency.Peak != 2 || a.Concurrency.N != 3 {
+		t.Fatalf("concurrency = %+v, want peak=2 n=3", a.Concurrency)
+	}
+	if a.HumanWait == nil || a.HumanWait.N != 1 || *a.HumanWait.P50 != 7200 {
+		t.Fatalf("humanWait = %+v, want n=1 p50=7200", a.HumanWait)
+	}
 	byKind := map[string]stats.AgentKind{}
 	for _, k := range a.Kinds {
 		byKind[k.Agent] = k
@@ -251,7 +259,7 @@ func TestStatsCLIAgents(t *testing.T) {
 	if codeText != 0 || errText != "" {
 		t.Fatalf("text: code=%d err=%q", codeText, errText)
 	}
-	for _, want := range []string{"Agents · this host (" + a.Host + ")", "Sessions per item", "Handed over", "1 of 4", "CLAIM TO DONE", "claude", "person", "codex"} {
+	for _, want := range []string{"Agents · this host (" + a.Host + ")", "Sessions per item", "Handed over", "1 of 4", "Concurrency  peak 2", "Human gate wait  p50 2h", "CLAIM TO DONE", "claude", "person", "codex"} {
 		if !strings.Contains(outText, want) {
 			t.Errorf("text output missing %q:\n%s", want, outText)
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/source/backlogmd"
+	"github.com/brettinternet/backlog/internal/stats"
 )
 
 // ProofResult is the JSON and rendering model for bl proof and MCP proof
@@ -690,7 +691,7 @@ func latestEvidenceRecorder(events []hooks.Event, list string, index int, text, 
 		}
 		before := parseEventCriteria(ch.From)
 		after := parseEventCriteria(ch.To)
-		if !eventWroteEvidence(before, after, index, text, evidence) {
+		if !stats.EventWroteEvidence(before, after, index, text, evidence) {
 			continue
 		}
 		if e.Session == nil {
@@ -699,26 +700,6 @@ func latestEvidenceRecorder(events []hooks.Event, list string, index int, text, 
 		return e.Session.ID
 	}
 	return ""
-}
-
-func eventWroteEvidence(before, after []model.Criterion, index int, text, evidence string) bool {
-	if index >= 0 && index < len(after) && after[index].Evidence == evidence {
-		if index >= len(before) || before[index].Evidence != evidence {
-			return true
-		}
-	}
-	beforeCount, afterCount := 0, 0
-	for _, c := range before {
-		if c.Text == text && c.Evidence == evidence {
-			beforeCount++
-		}
-	}
-	for _, c := range after {
-		if c.Text == text && c.Evidence == evidence {
-			afterCount++
-		}
-	}
-	return afterCount > beforeCount
 }
 
 func parseEventCriteria(raw any) []model.Criterion {

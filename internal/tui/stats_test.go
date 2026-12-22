@@ -148,12 +148,15 @@ func fullMockupReport() stats.Report {
 			}},
 		},
 		Agents: stats.AgentsPanel{
-			Status:     stats.StatusOK,
-			Host:       "studio",
-			Closed:     58,
-			Unknown:    9,
-			Sessions:   &stats.SessionStats{P50: i64(1), P85: i64(3), Single: 0.71},
-			HandedOver: &stats.RatioCount{Count: 6, Of: 49},
+			Status:      stats.StatusOK,
+			Host:        "studio",
+			Closed:      58,
+			Unknown:     9,
+			Sessions:    &stats.SessionStats{P50: i64(1), P85: i64(3), Single: 0.71},
+			HandedOver:  &stats.RatioCount{Count: 6, Of: 49},
+			Independent: &stats.RatioCount{Count: 14, Of: 38},
+			Concurrency: &stats.ConcurrencyStats{Peak: 4, P50: 2, P85: 3, N: 38},
+			HumanWait:   &stats.Dist{P50: i64(2 * 3600), P85: i64(86400), N: 7},
 			Kinds: []stats.AgentKind{
 				{Agent: "claude", Closed: 27, ClaimToDone: &stats.Dist{P50: i64(38 * 60), P85: i64(2 * 3600), N: 27}, ByBucket: []int{4, 6, 7, 10}},
 				{Agent: "person", Closed: 6, ClaimToDone: &stats.Dist{P50: i64(3 * 3600), P85: i64(86400), N: 6}, ByBucket: []int{0, 2, 0, 4}},
@@ -597,8 +600,11 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 	for _, want := range []string{
 		"Agents · this host (studio)",
 		"58 closed · 9 unknown",
-		"Sessions per item   p50 1   p85 3   one session 71%",
-		"Handed over         6 of 49",
+		"Sessions per item       p50 1   p85 3   one session 71%",
+		"Handed over             6 of 49",
+		"Verified independently  14 of 38 (37%)",
+		"Concurrency             peak 4   p50 2   p85 3",
+		"Human gate wait         p50  2h   p85  1d",
 		"Agent       Closed  Trend   Claim to done",
 		"claude          27  ▄▅▆█    p50 38m   p85  2h",
 		"person           6  ·▅·█    p50  3h   p85  1d",
@@ -629,8 +635,8 @@ func TestStatsAgentsPanelMockupAndPartial(t *testing.T) {
 			t.Errorf("partial Agents panel missing %q:\n%s", want, partialOut)
 		}
 	}
-	if strings.Contains(partialOut, "Claim to done") || strings.Contains(partialOut, "Handed over") {
-		t.Errorf("partial Agents panel without coordination must omit claim metrics:\n%s", partialOut)
+	if strings.Contains(partialOut, "Claim to done") || strings.Contains(partialOut, "Handed over") || strings.Contains(partialOut, "Concurrency") || strings.Contains(partialOut, "Verified independently") || strings.Contains(partialOut, "Human gate wait") {
+		t.Errorf("partial Agents panel without coordination must omit absent metrics:\n%s", partialOut)
 	}
 }
 
@@ -855,6 +861,45 @@ func TestStatsActivityGolden(t *testing.T) {
 			}
 			out := strings.Join(lines, "\n") + "\n"
 			for _, want := range []string{"Days", "Areas", "internal/tui", "█"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("%s missing %q:\n%s", tc.name, want, out)
+				}
+			}
+			golden(t, tc.name, out)
+		})
+	}
+}
+
+// Catches visual regressions in the TUI Agents panel's Verified independently,
+// Concurrency, and Human gate wait lines at 120 and 80 cols under NO_COLOR.
+func TestStatsAgentsGolden(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	th := newTheme(true, false, nil, nil)
+	for _, tc := range []struct {
+		name  string
+		width int
+		wide  bool
+	}{
+		{"stats-agents-120", 120, true},
+		{"stats-agents-80", 80, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := renderAgentsPanel(r.Agents, tc.width, tc.wide, th)
+			for i, line := range lines {
+				if ansi.Strip(line) != line {
+					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
+				}
+				if w := ansi.StringWidth(line); w > tc.width {
+					t.Fatalf("line %d exceeds %d cols (%d): %q", i, tc.width, w, line)
+				}
+			}
+			out := strings.Join(lines, "\n") + "\n"
+			for _, want := range []string{
+				"Verified independently  14 of 38 (37%)",
+				"Concurrency             peak 4   p50 2   p85 3",
+				"Human gate wait         p50  2h   p85  1d",
+			} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("%s missing %q:\n%s", tc.name, want, out)
 				}

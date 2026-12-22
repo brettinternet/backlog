@@ -181,17 +181,26 @@ spaces.
   aligned to local calendar dates from `window.since` to `window.until`.
   Truncated reads report `partial`; projects without a Git repository or
   default branch report `unavailable`.
-- `agents` reads this host's event log (`*.jsonl` segments, caching immutable
-  rotated segments by platform file identity, size, and schema in the disposable
-  XDG cache so repeated `26w`/`1y` reads parse only `current.jsonl`, starting
-  no Worklease process) for matched items that transitioned into a
-  `done` category in the window: `host`, `closed`, `unknown`, `sessions`
-  (`p50`, `p85`, `single`), `handedOver` (`count`, `of`; `claim.transferred`
-  does not count as handed over), and `kinds` (`agent`, `closed`, `claimToDone`,
-  `byBucket`, with `tui:` grouped as `person`, empty agent as `other`, and
-  pre-window claims counted as `unknown`). Without coordination, `agents` is
-  `partial` with claim metrics omitted; without an event log, `agents` is
-  `unavailable`.
+- `agents` reads this host's event log once per request (`*.jsonl` segments,
+  caching immutable rotated segments by platform file identity, size, and schema
+  in the disposable XDG cache so repeated `26w`/`1y` reads parse only
+  `current.jsonl`, starting no Worklease or Git process) for matched items in
+  the window: `host`, `closed`, `unknown`, `sessions` (`p50`, `p85`, `single`),
+  `handedOver` (`count`, `of`; `claim.transferred` does not count as handed
+  over), `independent` (`count`, `of`; matched items closed locally on criteria
+  sources whose cached proof state is all-`current` with D49 independent-session
+  evidence on every checked non-`Human:` entry, omitted when `of == 0` or while
+  proof state is loading with `status: "partial"`), `concurrency` (`peak`,
+  `p50`, `p85`, `n`; concurrent active claims sampled at each `claim.acquired`
+  with a 2-hour lapsed-claim inactivity cap, merged across workspaces before
+  percentiles and omitted when coordination is disabled or `n == 0`),
+  `humanWait` (`Dist` of seconds in D47 `waiting`/`human-step` intervals ending
+  in the window, merged from raw samples across workspaces and omitted when
+  `n == 0`), and `kinds` (`agent`, `closed`, `claimToDone`, `byBucket`, with
+  `tui:` grouped as `person`, empty agent as `other`, and pre-window claims
+  counted as `unknown`). Without coordination, `agents` is `partial` with claim
+  metrics (`handedOver`, `concurrency`, `claimToDone`) omitted; without an event
+  log, `agents` is `unavailable`.
 
 Frozen JSON `data` shape (durations in integer seconds; arrays under a panel
 align with `window.buckets`; distribution percentiles use the nearest-rank
@@ -255,6 +264,9 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "closed": 4,
     "sessions": {"p50": 1, "p85": 2, "single": 0.5},
     "handedOver": {"count": 1, "of": 4},
+    "independent": {"count": 1, "of": 2},
+    "concurrency": {"peak": 2, "p50": 1, "p85": 2, "n": 3},
+    "humanWait": {"p50": 7200, "p85": 7200, "n": 1, "unknown": 0},
     "kinds": [
       {"agent": "claude", "closed": 2, "claimToDone": {"p50": 3600, "p85": 7200, "n": 2, "unknown": 0}, "byBucket": [1, 0, 1, 0]},
       {"agent": "person", "closed": 1, "claimToDone": {"p50": 1800, "p85": 1800, "n": 1, "unknown": 0}, "byBucket": [0, 0, 0, 1]}

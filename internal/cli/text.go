@@ -1059,6 +1059,16 @@ func writeStats(out io.Writer, r stats.Report) error {
 		if r.Agents.HandedOver != nil {
 			fmt.Fprintf(&b, "  Handed over  %d of %d\n", r.Agents.HandedOver.Count, r.Agents.HandedOver.Of)
 		}
+		if r.Agents.Independent != nil && r.Agents.Independent.Of > 0 {
+			pct := float64(r.Agents.Independent.Count) * 100 / float64(r.Agents.Independent.Of)
+			fmt.Fprintf(&b, "  Verified independently  %d of %d (%.0f%%)\n", r.Agents.Independent.Count, r.Agents.Independent.Of, pct)
+		}
+		if r.Agents.Concurrency != nil && r.Agents.Concurrency.N > 0 {
+			fmt.Fprintf(&b, "  Concurrency  peak %d  p50 %d  p85 %d\n", r.Agents.Concurrency.Peak, r.Agents.Concurrency.P50, r.Agents.Concurrency.P85)
+		}
+		if r.Agents.HumanWait != nil && r.Agents.HumanWait.N > 0 {
+			fmt.Fprintf(&b, "  Human gate wait  %s\n", formatStatsDist(*r.Agents.HumanWait))
+		}
 		if len(r.Agents.Kinds) > 0 {
 			nameWidth := len("AGENT")
 			hasClaims := false
