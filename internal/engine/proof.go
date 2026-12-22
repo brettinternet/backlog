@@ -218,7 +218,20 @@ func ItemProof(ctx context.Context, cfg project.Config, item model.Item) (ProofR
 			events = ev
 		}
 	}
-	return buildItemProof(ctx, item, res.Changes, d.Landed, ProjectItemDirs(projCfg), events, git.Run), nil
+	var claims []model.ClaimEpoch
+	claimsUnavailable := false
+	c, _ := Coordination(ctx)
+	if c == nil {
+		c = NewCoordinator(projCfg)
+	}
+	if c != nil {
+		if resource, resErr := c.Resource(item); resErr == nil && resource != "" {
+			var claimsErr string
+			claims, claimsErr = ClaimHistory(ctx, c, resource)
+			claimsUnavailable = claimsErr != ""
+		}
+	}
+	return buildItemProof(ctx, item, res.Changes, d.Landed, ProjectItemDirs(projCfg), events, claims, claimsUnavailable, git.Run), nil
 }
 
 func buildItemProof(
@@ -228,6 +241,8 @@ func buildItemProof(
 	landed []changes.Commit,
 	itemDirs []string,
 	events []hooks.Event,
+	claims []model.ClaimEpoch,
+	claimsUnavailable bool,
 	run gitRunFunc,
 ) ProofResult {
 	proofChanges := make([]ProofChange, 0, len(linked))
@@ -261,7 +276,7 @@ func buildItemProof(
 			entries[i].Proof.Reason = reason
 		}
 	}
-	markIndependentEntries(entries, events)
+	markIndependentEntries(entries, events, claims, claimsUnavailable)
 	return ProofResult{
 		Item:    itemjson.NewSummary(item),
 		Changes: proofChanges,
@@ -534,13 +549,17 @@ func commitMatches(evCommit, sha string) bool {
 }
 
 // markIndependentEntries sets Proof.Independent on each entry whose current
-// evidence was written by a non-empty session that never claimed the item or
-// moved it into an active status, while some other non-empty session did.
-func markIndependentEntries(entries []ProofEntry, events []hooks.Event) {
+// evidence was written by a non-empty session that never claimed the item
+// (including receiving a transferred claim) or moved it into an active status,
+// while some other non-empty session did.
+func markIndependentEntries(entries []ProofEntry, events []hooks.Event, claims []model.ClaimEpoch, claimsUnavailable bool) {
 	if len(events) == 0 {
 		return
 	}
-	implementers := implementingSessions(events)
+	if claimsUnavailable && hasUnattributedTransfer(events) {
+		return
+	}
+	implementers := implementingSessions(events, claims)
 	if len(implementers) == 0 {
 		return
 	}
@@ -555,9 +574,32 @@ func markIndependentEntries(entries []ProofEntry, events []hooks.Event) {
 	}
 }
 
-func implementingSessions(events []hooks.Event) map[string]bool {
-	out := map[string]bool{}
+func hasUnattributedTransfer(events []hooks.Event) bool {
 	for _, e := range events {
+		if e.Type != "claim.transferred" {
+			continue
+		}
+		to, _ := e.Changes["session"].To.(string)
+		if to == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func implementingSessions(events []hooks.Event, claims []model.ClaimEpoch) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range claims {
+		if c.Session != "" {
+			out[c.Session] = true
+		}
+	}
+	for _, e := range events {
+		if e.Type == "claim.transferred" {
+			if to, _ := e.Changes["session"].To.(string); to != "" {
+				out[to] = true
+			}
+		}
 		if e.Session == nil || e.Session.ID == "" {
 			continue
 		}

@@ -498,7 +498,7 @@ func (s *Server) proof(ctx context.Context, _ *mcp.CallToolRequest, args ProofAr
 	if err != nil {
 		return failed[any](reason(err), err.Error())
 	}
-	result, err := engine.ItemProof(ctx, s.cfg, item)
+	result, err := engine.ItemProof(engine.WithCoordination(ctx, s.coordinator, model.CallerContext{}), s.cfg, item)
 	if err != nil {
 		return failed[any](reason(err), engine.ErrorMessage(err))
 	}

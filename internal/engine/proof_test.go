@@ -255,7 +255,7 @@ func TestDeriveEvidenceStateUnknownStaleAndNoChange(t *testing.T) {
 	}
 
 	// 1. No linked change -> kind without state, summary counts ran/claimed with state counts at 0.
-	res := buildItemProof(ctx, item, nil, nil, nil, nil, nil)
+	res := buildItemProof(ctx, item, nil, nil, nil, nil, nil, false, nil)
 	if len(res.Entries) != 2 {
 		t.Fatalf("entries len=%d, want 2", len(res.Entries))
 	}
@@ -276,7 +276,7 @@ func TestDeriveEvidenceStateUnknownStaleAndNoChange(t *testing.T) {
 		Reason: "pull request not in forge data",
 		Head:   "1111111111110000000000000000000000000000",
 	}}
-	res = buildItemProof(ctx, item, unknownChange, nil, nil, nil, nil)
+	res = buildItemProof(ctx, item, unknownChange, nil, nil, nil, nil, false, nil)
 	if res.Entries[0].Proof.State != model.EvidenceUnknown || res.Entries[0].Proof.Reason != "pull request not in forge data" {
 		t.Fatalf("unknown change: got %+v", res.Entries[0].Proof)
 	}
@@ -289,7 +289,7 @@ func TestDeriveEvidenceStateUnknownStaleAndNoChange(t *testing.T) {
 		Reason: "github acme/app refresh failed: 503",
 		Head:   "1111111111110000000000000000000000000000",
 	}}
-	res = buildItemProof(ctx, item, staleChange, nil, nil, nil, nil)
+	res = buildItemProof(ctx, item, staleChange, nil, nil, nil, nil, false, nil)
 	if res.Entries[0].Proof.State != model.EvidenceUnknown || res.Entries[0].Proof.Reason != "github acme/app refresh failed: 503" {
 		t.Fatalf("stale change: got %+v", res.Entries[0].Proof)
 	}
@@ -299,7 +299,7 @@ func TestDeriveEvidenceStateUnknownStaleAndNoChange(t *testing.T) {
 		{ID: "branch:other", Stage: changes.StageBranch, State: changes.StateOpen, Head: "9999999999990000000000000000000000000000"},
 		staleChange[0],
 	}
-	res = buildItemProof(ctx, item, multi, nil, nil, nil, nil)
+	res = buildItemProof(ctx, item, multi, nil, nil, nil, nil, false, nil)
 	if res.Entries[1].Proof.State != model.EvidenceUnknown || res.Entries[1].Proof.Reason != "github acme/app refresh failed: 503" {
 		t.Fatalf("multi-change unknown preference: got %+v", res.Entries[1].Proof)
 	}
@@ -422,7 +422,7 @@ func TestIndependentVerifierMark(t *testing.T) {
 		},
 	}
 
-	res := buildItemProof(ctx, item, nil, nil, nil, events, nil)
+	res := buildItemProof(ctx, item, nil, nil, nil, events, nil, false, nil)
 	if !res.Entries[0].Proof.Independent {
 		t.Fatalf("AC 1 recorded by distinct non-implementing session should be independent")
 	}
@@ -452,13 +452,13 @@ func TestIndependentVerifierMark(t *testing.T) {
 			Changes: map[string]hooks.Change{"criteria": {From: cBefore, To: cAfterVerifier}},
 		},
 	}
-	resNoImpl := buildItemProof(ctx, item, nil, nil, nil, onlyVerifier, nil)
+	resNoImpl := buildItemProof(ctx, item, nil, nil, nil, onlyVerifier, nil, false, nil)
 	if resNoImpl.Entries[0].Proof.Independent {
 		t.Fatalf("without any implementing session, entry must not be marked independent")
 	}
 
 	// Events absent -> independent omitted.
-	resNoEvents := buildItemProof(ctx, item, nil, nil, nil, nil, nil)
+	resNoEvents := buildItemProof(ctx, item, nil, nil, nil, nil, nil, false, nil)
 	if resNoEvents.Entries[0].Proof.Independent {
 		t.Fatalf("without events, entry must not be marked independent")
 	}
@@ -481,11 +481,108 @@ func TestIndependentVerifierMark(t *testing.T) {
 			Changes: map[string]hooks.Change{"criteria": {From: cAfterImpl, To: cAfterVerifier}},
 		},
 	}
-	resActive := buildItemProof(ctx, item, nil, nil, nil, activeMoveEvents, nil)
+	resActive := buildItemProof(ctx, item, nil, nil, nil, activeMoveEvents, nil, false, nil)
 	if !resActive.Entries[0].Proof.Independent {
 		t.Fatalf("AC 1 recorded by non-starter session should be independent")
 	}
 	if resActive.Entries[1].Proof.Independent {
 		t.Fatalf("AC 2 recorded by session that moved item into active must not be independent")
+	}
+}
+
+// Catches a worker receiving a transferred claim from a supervisor session
+// being omitted from implementingSessions and having its own evidence falsely
+// marked independent (both via Worklease ClaimHistory and via claim.transferred
+// event metadata, and failing closed when transfer attribution is unavailable).
+func TestIndependentVerifierMarkTransferredClaim(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 16, 56, 0, 0, time.UTC)
+	item := model.Item{
+		Ref:   model.Ref{Source: "tasks", ID: "BL-237"},
+		Title: "Transferred claim test",
+		Criteria: []model.Criterion{
+			{Text: "AC 1: recorded by transferred worker", Checked: true, Evidence: "ran 111111111111: go test ./a"},
+			{Text: "AC 2: recorded by independent verifier", Checked: true, Evidence: "ran 111111111111: go test ./b"},
+		},
+	}
+
+	c0 := []model.Criterion{
+		{Text: "AC 1: recorded by transferred worker"},
+		{Text: "AC 2: recorded by independent verifier"},
+	}
+	c1 := []model.Criterion{
+		{Text: "AC 1: recorded by transferred worker", Checked: true, Evidence: "ran 111111111111: go test ./a"},
+		{Text: "AC 2: recorded by independent verifier"},
+	}
+	c2 := []model.Criterion{
+		{Text: "AC 1: recorded by transferred worker", Checked: true, Evidence: "ran 111111111111: go test ./a"},
+		{Text: "AC 2: recorded by independent verifier", Checked: true, Evidence: "ran 111111111111: go test ./b"},
+	}
+
+	// Case 1: Legacy claim.transferred event without Changes["session"].To,
+	// resolved through Worklease ClaimHistory containing the transferee epoch.
+	legacyEvents := []hooks.Event{
+		{
+			ID: "01", Type: "claim.acquired", Time: now, Ref: "tasks:BL-237",
+			Session: &hooks.Session{ID: "sup-session", Host: "sup.local"},
+		},
+		{
+			ID: "02", Type: "claim.transferred", Time: now.Add(10 * time.Second), Ref: "tasks:BL-237",
+			Session: &hooks.Session{ID: "sup-session", Host: "sup.local"},
+		},
+		{
+			ID: "03", Type: "item.updated", Time: now.Add(time.Minute), Ref: "tasks:BL-237",
+			Session: &hooks.Session{ID: "worker-session", Host: "worker.local"},
+			Changes: map[string]hooks.Change{"criteria": {From: c0, To: c1}},
+		},
+		{
+			ID: "04", Type: "item.updated", Time: now.Add(2 * time.Minute), Ref: "tasks:BL-237",
+			Session: &hooks.Session{ID: "verifier-session", Host: "verifier.local"},
+			Changes: map[string]hooks.Change{"criteria": {From: c1, To: c2}},
+		},
+	}
+	claims := []model.ClaimEpoch{
+		{ID: "c1", Session: "sup-session", AcquiredAt: now, EndedAt: now.Add(10 * time.Second), EndReason: "transferred"},
+		{ID: "c2", Session: "worker-session", AcquiredAt: now.Add(10 * time.Second)},
+	}
+
+	res := buildItemProof(ctx, item, nil, nil, nil, legacyEvents, claims, false, nil)
+	if res.Entries[0].Proof.Independent {
+		t.Fatalf("transferred worker's own evidence must NOT be marked independent")
+	}
+	if !res.Entries[1].Proof.Independent {
+		t.Fatalf("separate verifier session's evidence should be marked independent")
+	}
+
+	// Case 2: Fail closed when legacy claim.transferred lacks transferee in
+	// events AND Worklease claim history is unavailable.
+	resUnavailable := buildItemProof(ctx, item, nil, nil, nil, legacyEvents, nil, true, nil)
+	if resUnavailable.Entries[0].Proof.Independent || resUnavailable.Entries[1].Proof.Independent {
+		t.Fatalf("unattributed transfer with unavailable claims must fail closed: %+v", resUnavailable.Entries)
+	}
+
+	// Case 3: New claim.transferred event with Changes["session"].To recorded
+	// in local event log identifies transferee even without Worklease claims.
+	attributedEvents := slices.Clone(legacyEvents)
+	attributedEvents[1].Changes = map[string]hooks.Change{
+		"session": {From: "sup-session", To: "worker-session"},
+	}
+	resAttributed := buildItemProof(ctx, item, nil, nil, nil, attributedEvents, nil, false, nil)
+	if resAttributed.Entries[0].Proof.Independent {
+		t.Fatalf("transferred worker recorded in claim.transferred event must NOT be marked independent")
+	}
+	if !resAttributed.Entries[1].Proof.Independent {
+		t.Fatalf("separate verifier session's evidence should be marked independent")
+	}
+
+	// Never leak any session IDs or hostnames.
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"sup-session", "worker-session", "verifier-session", "sup.local", "worker.local", "verifier.local"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("ProofResult JSON leaked %q: %s", secret, raw)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/brettinternet/backlog/internal/format"
+	"github.com/brettinternet/backlog/internal/hooks"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
 	"github.com/brettinternet/backlog/internal/source"
@@ -192,9 +193,15 @@ func ReleaseItem(ctx context.Context, item model.Item) (result model.ClaimResult
 // holds a claim.
 func TransferItem(ctx context.Context, item model.Item, toSession, toAgent string) (result model.ClaimResult) {
 	predecessorID := ""
+	fromSession := ""
+	destSession := ""
 	defer func() {
 		if result.Outcome == model.ClaimTransferred {
-			recordClaimEventWithID(ctx, item, "claim.transferred", predecessorID, &result)
+			var changes map[string]hooks.Change
+			if checked := (hooks.Session{ID: destSession}).Checked(); checked != nil {
+				changes = map[string]hooks.Change{"session": {From: fromSession, To: checked.ID}}
+			}
+			recordClaimEventWithChanges(ctx, item, "claim.transferred", predecessorID, changes, &result)
 		}
 	}()
 	c, caller := Coordination(ctx)
@@ -211,6 +218,7 @@ func TransferItem(ctx context.Context, item model.Item, toSession, toAgent strin
 	if err := RequireSession(model.CallerContext{Session: toSession}); err != nil {
 		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: ErrorReason(err), Message: "destination " + ErrorMessage(err)}
 	}
+	destSession = toSession
 	toAgent = strings.TrimSpace(toAgent)
 	if toAgent != "" && !validTransferAgent(toAgent) {
 		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "rejected", Message: "invalid destination agent"}
@@ -220,6 +228,7 @@ func TransferItem(ctx context.Context, item model.Item, toSession, toAgent strin
 		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "unavailable", Message: err.Error()}
 	}
 	caller = caller.For(resource)
+	fromSession = caller.Session
 	if toSession == caller.Session {
 		return model.ClaimResult{Outcome: model.ClaimUnavailable, Reason: "rejected", Resource: resource, Message: "destination session must differ from source session"}
 	}
