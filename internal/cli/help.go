@@ -76,13 +76,21 @@ pass its version with --if-version so a changed list fails instead of
 updating the wrong criterion. --dod targets definition-of-done items, which
 are numbered separately.
 
+With -- COMMAND [ARG...], bl runs COMMAND directly (without a shell) in the
+invocation directory and checks every named entry atomically on exit 0,
+recording ran COMMIT: COMMAND (with --evidence text as the note). Plain
+--evidence without -- COMMAND takes one index and records claimed COMMIT: TEXT
+on a clean checkout.
+
 Examples:
   bl ac 12 check 1 2
-  bl ac 12 check 3 --evidence 'go test ./... passes'
+  bl ac 12 check 1 2 -- go test ./internal/tui -run TestHeldKey
+  bl ac 12 check 1 --evidence 'p95 9.8 ms' -- go test ./internal/tui -run TestHeldKey
+  bl ac 12 check 3 --evidence 'tour step 4'
   bl ac 12 add 'Docs updated'
   bl ac 12 set 2 'Handles empty input'
   bl ac 12 rm 4
-  bl ac 12 check 1 --dod --evidence 'task ci passed'`
+  bl ac 12 check 1 --dod -- task ci`
 
 const sourceAddHelp = `Validates source parameters and appends the declaration to backlog.yaml
 without modifying existing comments or keys. Never writes credentials into

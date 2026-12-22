@@ -360,6 +360,16 @@ func writeBackend(ctx context.Context, cfg project.Config, sourceID string) (sou
 	return nil, source.Refuse("unavailable", "unknown source "+sourceID)
 }
 
+// ValidateWrite checks whether m's source accepts m's operation and shape
+// without mutating any item.
+func ValidateWrite(ctx context.Context, cfg project.Config, m model.Mutation) error {
+	backend, err := writeBackend(ctx, cfg, m.Ref.Source)
+	if err != nil {
+		return err
+	}
+	return validateWrite(cfg, m.Ref.Source, backend.Info().Capabilities, m)
+}
+
 // validateWrite checks m against the configuration of its source, whose ID in
 // cfg is sourceID (a workspace qualifies m.Ref.Source).
 func validateWrite(cfg project.Config, sourceID string, caps model.Capabilities, m model.Mutation) error {

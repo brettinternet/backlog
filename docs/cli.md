@@ -216,7 +216,10 @@ metadata and only that section key. A missing section is `""`.
 - `fields` is the raw frontmatter, including unknown keys.
 - Native reads return stored edges only; inverse edges aren't computed.
 - Nonempty criteria and DoD also appear as `criteria` and `dod` arrays of
-  `{text, checked, evidence?}`. The Markdown sections include evidence lines.
+  `{text, checked, evidence?, proof?}`. When `evidence` is nonempty, `proof`
+  reports `{kind, commit?, command?, note?}` parsed from `evidence` (omitted
+  when `evidence` is empty; [proof.md](proof.md#evidence)). The Markdown
+  sections include evidence lines.
 - With coordination enabled, `data.resource` is the item's claim key, and
   `data.claims` lists the item's past and current claims from Worklease
   history, oldest first: `{claimId, session, agent, acquiredAt, endedAt?,
@@ -550,19 +553,41 @@ claimed loop.
 ```sh
 bl ac 12 check 1 3
 bl ac 12 uncheck 2
-bl ac 12 check 1 --evidence 'go test ./... passed' --if-version VERSION
+bl ac 12 check 1 2 -- go test ./internal/tui -run TestHeldKey
+bl ac 12 check 1 --evidence 'p95 9.8 ms' --if-version VERSION -- go test ./internal/tui -run TestHeldKey
+bl ac 12 check 1 --evidence 'tour step 4' --if-version VERSION
 bl ac 12 add 'Handles empty input'
 bl ac 12 set 2 'Handles empty and blank input'
 bl ac 12 rm 2
-bl ac 12 check 1 --dod --evidence 'task ci passed'
+bl ac 12 check 1 --dod -- task ci
 ```
 
-Indices start at 1. `--evidence` takes one index and one line, written as an
-indented `Evidence:` line under the criterion (replacing any old one). Checking
-without it keeps evidence; unchecking removes it. `set N TEXT` rewords one
-entry in place, keeping its check state, position, and evidence. Criteria renumber when one is
-removed, and evidence moves with its criterion. Always pass `--if-version` when
-the indices came from an earlier read. `--dod` applies the same operations to
+Indices start at 1. `-- COMMAND [ARG...]` runs `COMMAND` directly without a
+shell in the invocation directory (`-C`), with `bl`'s environment minus
+`OSC7577_TOKEN`, no stdin, and both stdout and stderr routed to `bl`'s stderr
+so `--json` stays clean. Item resolution, criteria capability, index bounds,
+`--if-version`, and command limits (at most 1 KiB once POSIX-shell-quoted and
+no control characters) are validated before starting `COMMAND`. On exit 0, every
+named index is checked atomically with `ran COMMIT: COMMAND` (plus `# NOTE`
+when `--evidence NOTE` is given); any nonzero exit or start failure writes
+nothing and exits 5 (`rejected`) with `command` and `exitStatus` in
+`error.details`.
+
+Without `-- COMMAND`, `--evidence TEXT` takes one index and one line, writing
+`claimed COMMIT: TEXT` on a clean checkout and plain `TEXT` otherwise. Evidence
+carries a commit only when the invocation directory is a Git checkout with a
+valid `HEAD`, no repository-configured filter driver, no modified, staged, or
+untracked paths outside the project's native and Backlog.md item directories,
+and (for `-- COMMAND`) an unchanged `HEAD` across the run. Otherwise evidence
+is written without a commit; JSON `outcomes[0].stamp` reports `{commit}` or
+`{reason, paths?}` (`dirty`, `no-repository`, `unborn-head`, `unverifiable`, or
+`head-moved`), and text output warns on stderr.
+
+Checking without `--evidence` or `-- COMMAND` keeps existing evidence;
+unchecking removes it. `set N TEXT` rewords one entry in place, keeping its
+check state, position, and evidence. Criteria renumber when one is removed, and
+evidence moves with its criterion. Always pass `--if-version` when the indices
+came from an earlier read. `--dod` applies the same operations to
 definition-of-done items, which are numbered separately from criteria. Any
 unchecked criterion or definition-of-done entry whose trimmed text starts with
 `Human:` (case-insensitive) marks a human step (design.md D47): the item stays

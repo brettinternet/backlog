@@ -372,8 +372,9 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 			return openTUI(ctx, cmd)
 		},
 	}
+	valueFlags := map[string]bool{}
 	// Help lists item commands in this order, then each category by name.
-	root.Commands = append(readCommands(&directory, in, out, errOut), writeCommands(&directory, in, out, errOut)...)
+	root.Commands = append(readCommands(&directory, in, out, errOut), writeCommands(&directory, args, valueFlags, in, out, errOut)...)
 	root.Commands = append(root.Commands,
 		&urfave.Command{Name: "tui", Usage: "Open the TUI (the default on a terminal)", ArgsUsage: "[QUERY]", Flags: []urfave.Flag{
 			&urfave.StringFlag{Name: "view", Aliases: []string{"V"}, Usage: "Start on the tab `NAME`"},
@@ -401,7 +402,6 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 	root.Commands = append(root.Commands, diagnosticCommands(&directory, out)...)
 	root.Commands = append(root.Commands, sourceCommands(&directory, out))
 	root.Commands = append(root.Commands, authCommands(&directory, in, out, errOut))
-	valueFlags := map[string]bool{}
 	_ = root.Walk(func(cmd *urfave.Command) error {
 		for _, flag := range cmd.Flags {
 			if f, ok := flag.(urfave.DocGenerationFlag); ok && f.TakesValue() {
@@ -543,6 +543,23 @@ func oauthCLIError(err error) *Error {
 
 func commandName(cmd *urfave.Command) string {
 	return strings.TrimPrefix(cmd.FullName(), "bl ")
+}
+
+// dashDashArgs returns the arguments after the first standalone "--" outside
+// flag values, matching jsonRequested's flag scan.
+func dashDashArgs(args []string, valueFlags map[string]bool) ([]string, bool) {
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return args[i+1:], true
+		}
+		name, _, hasValue := strings.Cut(arg, "=")
+		if strings.HasPrefix(name, "-") && valueFlags[strings.TrimLeft(name, "-")] && !hasValue {
+			i++
+			continue
+		}
+	}
+	return nil, false
 }
 
 // Inspect output flags even when parsing fails before reaching --json.

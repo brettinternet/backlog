@@ -287,6 +287,34 @@ func TestFoundationToolsAndWriteGuards(t *testing.T) {
 	if evidence.IsError {
 		t.Fatalf("single-line evidence containing r/n: %#v", evidence)
 	}
+	shownPlain, _ := show(ready.Item.ID)
+	if len(shownPlain.Criteria) != 1 || shownPlain.Criteria[0].Evidence != "reason" || shownPlain.Criteria[0].Proof == nil || *shownPlain.Criteria[0].Proof != (model.EvidenceProof{Kind: model.EvidenceClaimed, Note: "reason"}) {
+		t.Fatalf("show plain proof: %+v", shownPlain.Criteria)
+	}
+	// Commit with 40-char lowercase hex canonicalizes to 12 chars in claimed form.
+	fullCommit := "3ff4dea0c1b29999888877776666555544443333"
+	stamped := call("criteria", map[string]any{"id": ready.Item.ID, "operation": "check", "index": 1, "evidence": "tour step 4", "commit": fullCommit})
+	if stamped.IsError {
+		t.Fatalf("criteria check with commit: %#v", stamped)
+	}
+	shownStamped, _ := show(ready.Item.ID)
+	wantEv := "claimed 3ff4dea0c1b2: tour step 4"
+	if len(shownStamped.Criteria) != 1 || shownStamped.Criteria[0].Evidence != wantEv || shownStamped.Criteria[0].Proof == nil || *shownStamped.Criteria[0].Proof != (model.EvidenceProof{Kind: model.EvidenceClaimed, Commit: "3ff4dea0c1b2", Note: "tour step 4"}) {
+		t.Fatalf("show stamped proof: %+v", shownStamped.Criteria)
+	}
+	// Commit validation: requires check + evidence and 12..64 lowercase hex.
+	assertErr(call("criteria", map[string]any{"id": ready.Item.ID, "operation": "check", "index": 1, "commit": "3ff4dea0c1b2"}), "usage")
+	assertErr(call("criteria", map[string]any{"id": ready.Item.ID, "operation": "uncheck", "index": 1, "evidence": "x", "commit": "3ff4dea0c1b2"}), "usage")
+	assertErr(call("criteria", map[string]any{"id": ready.Item.ID, "operation": "check", "index": 1, "evidence": "x", "commit": "3ff4dea0c1b"}), "usage")
+	assertErr(call("criteria", map[string]any{"id": ready.Item.ID, "operation": "check", "index": 1, "evidence": "x", "commit": "3FF4DEA0C1B2"}), "usage")
+	// Empty evidence omits proof on show.
+	if un := call("criteria", map[string]any{"id": ready.Item.ID, "operation": "uncheck", "index": 1}); un.IsError {
+		t.Fatalf("criteria uncheck: %#v", un)
+	}
+	shownEmpty, _ := show(ready.Item.ID)
+	if len(shownEmpty.Criteria) != 1 || shownEmpty.Criteria[0].Evidence != "" || shownEmpty.Criteria[0].Proof != nil {
+		t.Fatalf("empty evidence should omit proof: %+v", shownEmpty.Criteria)
+	}
 	path = filepath.Join(root, "items", ready.Item.ID+".md")
 	before, err = os.ReadFile(path)
 	if err != nil {
@@ -322,7 +350,7 @@ func TestFoundationToolsAndWriteGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundCreate := false
+	foundCreate, foundCriteria := false, false
 	for _, tool := range tools.Tools {
 		if tool.Name == "create" {
 			foundCreate = true
@@ -333,9 +361,21 @@ func TestFoundationToolsAndWriteGuards(t *testing.T) {
 				}
 			}
 		}
+		if tool.Name == "criteria" {
+			foundCriteria = true
+			schema, _ := json.Marshal(tool.InputSchema)
+			if !contains(string(schema), `"commit"`) {
+				t.Fatalf("criteria schema lacks commit: %s", schema)
+			}
+			for _, forbidden := range []string{`"command"`, `"argv"`, `"args"`} {
+				if contains(string(schema), forbidden) {
+					t.Fatalf("criteria schema must not offer command execution (%s): %s", forbidden, schema)
+				}
+			}
+		}
 	}
-	if !foundCreate {
-		t.Fatal("create tool missing")
+	if !foundCreate || !foundCriteria {
+		t.Fatal("create or criteria tool missing")
 	}
 	resource, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: InstructionsURI})
 	if err != nil {

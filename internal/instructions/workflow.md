@@ -77,14 +77,19 @@ write), for VERSION. Never reuse an old version after a write.
 bl note ID "Plan: implement the full item and verify every criterion." --if-version VERSION --json
 ```
 
-Implement the entire item and run its required checks. Read criteria again
-before using their one-based indices. Record concrete evidence under each
-criterion, not in Notes by number:
+Implement the entire item and run its required checks. Commit your changes
+first, then record evidence so `bl` stamps each entry with the clean commit.
+Read criteria again before using their one-based indices. Record concrete
+evidence under each criterion, not in Notes by number. Use `-- COMMAND`
+wherever a command can verify the entry (one or more indices are checked
+atomically on exit 0), and plain `--evidence TEXT` when no command applies:
 
 ```sh
 bl show ID --json
-bl ac ID check 1 --evidence "Required verification command passed." --if-version VERSION --json
-bl ac ID check 1 --dod --evidence "Definition-of-done check passed." --if-version VERSION --json
+bl ac ID check 1 --if-version VERSION --json -- go test ./internal/pkg -run TestFeature
+bl ac ID check 1 2 --evidence "p95 9.8 ms" --if-version VERSION --json -- go test ./internal/pkg -run TestFeature
+bl ac ID check 3 --evidence "Verified layout in browser." --if-version VERSION --json
+bl ac ID check 1 --dod --if-version VERSION --json -- task ci
 ```
 
 Write plan or summary sections without an editor, and reword an entry in place:

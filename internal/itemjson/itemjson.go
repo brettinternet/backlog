@@ -32,13 +32,37 @@ func Summaries(items []model.Item) []Summary {
 	return out
 }
 
+// Criterion is the JSON shape of one acceptance criterion or definition-of-done
+// entry, adding the derived proof object beside the unchanged evidence text.
+type Criterion struct {
+	Text     string               `json:"text"`
+	Checked  bool                 `json:"checked"`
+	Evidence string               `json:"evidence,omitempty"`
+	Proof    *model.EvidenceProof `json:"proof,omitempty"`
+}
+
+func Criteria(values []model.Criterion) []Criterion {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]Criterion, len(values))
+	for i, c := range values {
+		entry := Criterion{Text: c.Text, Checked: c.Checked, Evidence: c.Evidence}
+		if proof, ok := model.ParseEvidence(c.Evidence); ok {
+			entry.Proof = &proof
+		}
+		out[i] = entry
+	}
+	return out
+}
+
 type Detail struct {
 	Resource string            `json:"resource,omitempty"`
 	Item     Summary           `json:"item"`
 	Metadata map[string]any    `json:"metadata"`
 	Sections map[string]string `json:"sections"`
-	Criteria []model.Criterion `json:"criteria,omitempty"`
-	DoD      []model.Criterion `json:"dod,omitempty"`
+	Criteria []Criterion       `json:"criteria,omitempty"`
+	DoD      []Criterion       `json:"dod,omitempty"`
 	// Claims and ClaimsError report the resource's Worklease history.
 	Claims      []model.ClaimEpoch `json:"claims,omitempty"`
 	ClaimsError string             `json:"claimsError,omitempty"`
@@ -49,7 +73,7 @@ type Detail struct {
 }
 
 func NewDetail(i model.Item, resource string) Detail {
-	return Detail{Resource: resource, Item: NewSummary(i), Metadata: Metadata(i), Sections: Sections(i), Criteria: i.Criteria, DoD: i.DoD}
+	return Detail{Resource: resource, Item: NewSummary(i), Metadata: Metadata(i), Sections: Sections(i), Criteria: Criteria(i.Criteria), DoD: Criteria(i.DoD)}
 }
 
 // Metadata writes edge targets as source:id, resolving local refs to the
