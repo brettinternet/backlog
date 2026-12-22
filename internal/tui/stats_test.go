@@ -55,21 +55,26 @@ func fullMockupReport() stats.Report {
 			Status: stats.StatusPartial,
 			Reason: "read 120 of 340",
 			Forges: []stats.ForgeStats{{
-				Name:           "github acme/app",
-				Opened:         []int{12, 8, 15, 7},
-				Merged:         []int{10, 9, 12, 16},
-				ClosedUnmerged: []int{1, 0, 2, 0},
-				FirstReview:    &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 44},
-				Merge:          &stats.Dist{P50: i64(86400), P85: i64(4 * 86400), N: 47},
-				Unreviewed:     &stats.WaitCount{Count: 5, Oldest: i64(6 * 86400)},
+				Name:             "github acme/app",
+				Opened:           []int{12, 8, 15, 7},
+				Merged:           []int{10, 9, 12, 16},
+				ClosedUnmerged:   []int{8, 4, 7, 3},
+				FirstReview:      &stats.Dist{P50: i64(5 * 3600), P85: i64(2 * 86400), N: 44},
+				Merge:            &stats.Dist{P50: i64(86400), P85: i64(4 * 86400), N: 47},
+				Size:             &stats.Dist{P50: i64(142), P85: i64(680), N: 47},
+				ChangesRequested: &stats.RatioCount{Count: 9, Of: 47},
+				Unreviewed:       &stats.WaitCount{Count: 5, Oldest: i64(6 * 86400)},
+				OpenHealth:       &stats.OpenPRHealth{Unreviewed: 5, ApprovedWaitingMerge: 2, ChangesRequested: 1, FailingChecks: 3, Draft: 4},
+				Bot:              &stats.BotPRCounts{Opened: 24, Merged: 3, ClosedUnmerged: 21},
 				Reviewers: []stats.ReviewerStats{
 					{Login: "review-bot", Bot: true, Reviewed: 52, Approved: 0, ChangesRequested: 0, Comments: 140, FirstReview: i64(120)},
 					{Login: "alice", Reviewed: 41, Approved: 33, ChangesRequested: 6, Comments: 87, FirstReview: i64(3 * 3600), Waiting: &stats.WaitCount{Count: 2, Oldest: i64(86400)}},
 					{Login: "bob", Me: true, Reviewed: 18, Approved: 15, ChangesRequested: 2, Comments: 31, FirstReview: i64(9 * 3600), Waiting: &stats.WaitCount{Count: 7, Oldest: i64(6 * 86400)}},
 				},
 				Authors: []stats.AuthorStats{
-					{Login: "bob", Me: true, Opened: 22, Merged: 24, Merge: i64(86400)},
-					{Login: "dana", Opened: 14, Merged: 15, Merge: i64(2 * 86400)},
+					{Login: "bob", Me: true, Open: 2, Opened: 22, Merged: 24, Merge: i64(86400), SizeP50: i64(184)},
+					{Login: "dependabot", Bot: true, Open: 1, Opened: 18, Merged: 3, Merge: i64(4 * 3600), SizeP50: i64(12)},
+					{Login: "dana", Open: 3, Opened: 14, Merged: 15, Merge: i64(2 * 86400), SizeP50: i64(420)},
 				},
 			}},
 		},
@@ -727,5 +732,37 @@ func TestStatsActivityPanelMockupAndUnavailable(t *testing.T) {
 	}
 	if strings.Contains(unavailOut, "186 commits") || strings.Contains(unavailOut, "6,480") {
 		t.Fatalf("unavailable Activity must render header alone:\n%s", unavailOut)
+	}
+}
+
+// Catches regressions in the Reviews depth layout (open PR health, PR size,
+// rework share, Author open/size columns, and bot volume) at 120 and 80 cols
+// under NO_COLOR.
+func TestStatsReviewsGolden(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+	r.Reviews.Status = stats.StatusOK
+	r.Reviews.Reason = ""
+	th := newTheme(true, false, nil, nil)
+
+	for _, tc := range []struct {
+		name  string
+		width int
+	}{
+		{"stats-reviews-120", 120},
+		{"stats-reviews-80", 80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := renderReviewsPanel(r.Window, r.Reviews, tc.width, tc.width >= statsWideThreshold, th)
+			for i, line := range lines {
+				if ansi.Strip(line) != line {
+					t.Fatalf("NO_COLOR line %d contains ANSI escapes: %q", i, line)
+				}
+				if w := ansi.StringWidth(line); w > tc.width {
+					t.Fatalf("line %d exceeds %d cols (%d): %q", i, tc.width, w, line)
+				}
+			}
+			golden(t, tc.name, strings.Join(lines, "\n")+"\n")
+		})
 	}
 }

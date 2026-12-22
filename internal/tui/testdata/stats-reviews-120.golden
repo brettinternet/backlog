@@ -1,0 +1,19 @@
+ Reviews · github acme/app                                                                            47 merged (3 bot) 
+
+   Week to   Opened           Merged            First review    p50  5h   p85  2d
+   Nov 30    ███████▌    12   ██████▌     10    Merge           p50  1d   p85  4d
+   Dec  7    █████        8   █████▌       9    PR size         p50 142   p85 680 lines
+   Dec 14    █████████▌  15   ███████▌    12    Changes req     9 of 47 (19%)
+   Dec 21    ████▌        7   ██████████  16    Unreviewed      5 open · oldest 6d
+                                                Open PRs        2 approved · 1 changes · 3 failing · 4 draft
+                                                Closed unmerged 22 (21 bot)
+
+   Reviewer            Reviewed  Approved  Changes  Comments  First review  Waiting on them
+   review-bot  bot           52         0        0       140            2m                 
+   alice                     41        33        6        87            3h           2 · 1d
+   bob  me                   18        15        2        31            9h           7 · 6d
+
+   Author            Open  Opened  Merged   Merge     Size
+   bob  me              2      22      24      1d      184
+   dependabot  bot      1      18       3      4h       12
+   dana                 3      14      15      2d      420

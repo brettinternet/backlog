@@ -37,6 +37,11 @@ type mergedPR struct {
 	merged         time.Time
 	closed         time.Time
 	readyForReview time.Time
+	hasPull        bool
+	additions      int
+	deletions      int
+	review         string
+	checks         string
 	hasRow         bool
 	row            changes.ReviewStatsRow
 }
@@ -75,15 +80,20 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 	byNum := make(map[int]mergedPR, max(len(f.Pulls), len(f.Stats)))
 	for _, pr := range f.Pulls {
 		byNum[pr.Number] = mergedPR{
-			number:  pr.Number,
-			state:   pr.State,
-			draft:   pr.Draft,
-			author:  pr.Author,
-			bot:     pr.Bot,
-			created: pr.Created,
-			updated: pr.Updated,
-			merged:  pr.Merged,
-			closed:  pr.Closed,
+			number:    pr.Number,
+			state:     pr.State,
+			draft:     pr.Draft,
+			author:    pr.Author,
+			bot:       pr.Bot,
+			created:   pr.Created,
+			updated:   pr.Updated,
+			merged:    pr.Merged,
+			closed:    pr.Closed,
+			hasPull:   true,
+			additions: pr.Additions,
+			deletions: pr.Deletions,
+			review:    pr.Review,
+			checks:    pr.Checks,
 		}
 	}
 	for num, row := range f.Stats {
@@ -134,9 +144,11 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 		login        string
 		me           bool
 		bot          bool
+		open         int
 		opened       int
 		merged       int
 		mergeSamples []int64
+		sizeSamples  []int64
 	}
 
 	reviewers := map[string]*reviewerAcc{}
@@ -178,6 +190,12 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 	firstRevUnknown := 0
 	var mergeSamples []int64
 	mergeUnknown := 0
+	var sizeSamples []int64
+	sizeUnknown := 0
+	changesReqCount := 0
+	changesReqOf := 0
+	var openHealth OpenPRHealth
+	var botCounts BotPRCounts
 	unreviewedCount := 0
 	var unreviewedOldest int64
 	hasUnreviewedOldest := false
@@ -188,13 +206,48 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 
 		if idx := w.BucketIndex(pr.created); idx >= 0 {
 			fs.Opened[idx]++
+			if pr.bot {
+				botCounts.Opened++
+			}
 			if pr.author != "" {
 				getAuthor(pr.author, pr.bot).opened++
 			}
 		}
+		if pr.state == changes.StateOpen {
+			if pr.author != "" {
+				getAuthor(pr.author, pr.bot).open++
+			}
+			if pr.draft {
+				openHealth.Draft++
+			} else {
+				switch strings.ToLower(pr.review) {
+				case changes.ReviewApproved:
+					openHealth.ApprovedWaitingMerge++
+				case changes.ReviewChanges, "changes_requested":
+					openHealth.ChangesRequested++
+				}
+				if strings.ToLower(pr.checks) == changes.ChecksFailing {
+					openHealth.FailingChecks++
+				}
+			}
+		}
+		mergedInWindow := false
 		if pr.state == changes.StateMerged {
 			if idx := w.BucketIndex(pr.merged); idx >= 0 {
+				mergedInWindow = true
 				fs.Merged[idx]++
+				if pr.bot {
+					botCounts.Merged++
+				}
+				if pr.hasPull {
+					sz := max(int64(0), int64(pr.additions)+int64(pr.deletions))
+					sizeSamples = append(sizeSamples, sz)
+					if pr.author != "" {
+						getAuthor(pr.author, pr.bot).sizeSamples = append(getAuthor(pr.author, pr.bot).sizeSamples, sz)
+					}
+				} else {
+					sizeUnknown++
+				}
 				if start.IsZero() {
 					mergeUnknown++
 				} else {
@@ -213,6 +266,9 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 		} else if pr.state == changes.StateClosed {
 			if idx := w.BucketIndex(pr.closed); idx >= 0 {
 				fs.ClosedUnmerged[idx]++
+				if pr.bot {
+					botCounts.ClosedUnmerged++
+				}
 			}
 		}
 
@@ -227,6 +283,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 		// Scan reviews: ignore PENDING and own-PR activity.
 		var earliestAny time.Time
 		hasHumanReview := false
+		hadChangesRequested := false
 		earliestByRev := map[string]time.Time{}
 		revMeta := map[string]struct {
 			login string
@@ -240,6 +297,9 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			}
 			if rev.Author == "" || (pr.author != "" && strings.EqualFold(rev.Author, pr.author)) {
 				continue
+			}
+			if strings.EqualFold(rev.State, "CHANGES_REQUESTED") {
+				hadChangesRequested = true
 			}
 			if earliestAny.IsZero() || rev.SubmittedAt.Before(earliestAny) {
 				earliestAny = rev.SubmittedAt
@@ -271,6 +331,13 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 					acc.changesRequested++
 				}
 				acc.comments += rev.CommentCount
+			}
+		}
+
+		if mergedInWindow {
+			changesReqOf++
+			if hadChangesRequested {
+				changesReqCount++
 			}
 		}
 
@@ -351,10 +418,17 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 
 	mergeDist := ComputeDist(mergeSamples, mergeUnknown, false)
 	fs.Merge = &mergeDist
+	sizeDist := ComputeDist(sizeSamples, sizeUnknown, false)
+	fs.Size = &sizeDist
+	fs.Bot = &botCounts
 
 	if f.StatsSupported {
 		firstRevDist := ComputeDist(firstRevSamples, firstRevUnknown, false)
 		fs.FirstReview = &firstRevDist
+
+		if changesReqOf > 0 {
+			fs.ChangesRequested = &RatioCount{Count: changesReqCount, Of: changesReqOf}
+		}
 
 		unrev := WaitCount{Count: unreviewedCount}
 		if unreviewedCount > 0 && hasUnreviewedOldest {
@@ -362,6 +436,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			unrev.Oldest = &oldest
 		}
 		fs.Unreviewed = &unrev
+		openHealth.Unreviewed = unreviewedCount
 
 		if len(reviewers) > 0 {
 			list := make([]ReviewerStats, 0, len(reviewers))
@@ -412,6 +487,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			fs.Reviewers = list
 		}
 	}
+	fs.OpenHealth = &openHealth
 
 	if len(authors) > 0 {
 		list := make([]AuthorStats, 0, len(authors))
@@ -420,6 +496,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				Login:  a.login,
 				Me:     a.me,
 				Bot:    a.bot,
+				Open:   a.open,
 				Opened: a.opened,
 				Merged: a.merged,
 			}
@@ -428,6 +505,11 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				med := NearestRank(a.mergeSamples, 50)
 				as.Merge = &med
 			}
+			if len(a.sizeSamples) > 0 {
+				slices.Sort(a.sizeSamples)
+				med := NearestRank(a.sizeSamples, 50)
+				as.SizeP50 = &med
+			}
 			list = append(list, as)
 		}
 		slices.SortFunc(list, func(a, b AuthorStats) int {
@@ -435,6 +517,9 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				return c
 			}
 			if c := cmp.Compare(b.Merged, a.Merged); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.Open, a.Open); c != 0 {
 				return c
 			}
 			return cmp.Compare(strings.ToLower(a.Login), strings.ToLower(b.Login))

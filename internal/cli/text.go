@@ -665,6 +665,9 @@ func writeStats(out io.Writer, r stats.Report) error {
 					mergedTotal += n
 				}
 				right = fmt.Sprintf("%d merged", mergedTotal)
+				if forge.Bot != nil && forge.Bot.Merged > 0 {
+					right = fmt.Sprintf("%d merged (%d bot)", mergedTotal, forge.Bot.Merged)
+				}
 			}
 			panelHeader("Reviews · "+forge.Name, right)
 			if st == stats.StatusUnavailable {
@@ -701,6 +704,21 @@ func writeStats(out io.Writer, r stats.Report) error {
 				}
 				b.WriteString(line + "\n")
 			}
+			if forge.Size != nil && (forge.Size.N > 0 || forge.Size.Unknown > 0) {
+				if forge.Size.N > 0 {
+					line := fmt.Sprintf("  PR size          p50 %d  p85 %d lines", *forge.Size.P50, *forge.Size.P85)
+					if forge.Size.Unknown > 0 {
+						line += fmt.Sprintf("  %d unknown", forge.Size.Unknown)
+					}
+					b.WriteString(line + "\n")
+				} else {
+					fmt.Fprintf(&b, "  PR size          —  %d unknown\n", forge.Size.Unknown)
+				}
+			}
+			if forge.ChangesRequested != nil && forge.ChangesRequested.Of > 0 {
+				pct := float64(forge.ChangesRequested.Count) * 100 / float64(forge.ChangesRequested.Of)
+				fmt.Fprintf(&b, "  Changes req      %d of %d (%.0f%%)\n", forge.ChangesRequested.Count, forge.ChangesRequested.Of, pct)
+			}
 			if forge.Unreviewed != nil {
 				line := fmt.Sprintf("  Unreviewed       %d open", forge.Unreviewed.Count)
 				if forge.Unreviewed.Count > 0 && forge.Unreviewed.Oldest != nil {
@@ -708,12 +726,19 @@ func writeStats(out io.Writer, r stats.Report) error {
 				}
 				b.WriteString(line + "\n")
 			}
+			if summary := openHealthText(forge.OpenHealth, forge.Unreviewed == nil); summary != "" {
+				fmt.Fprintf(&b, "  Open PRs         %s\n", summary)
+			}
 			if len(forge.ClosedUnmerged) > 0 {
 				closedTotal := 0
 				for _, n := range forge.ClosedUnmerged {
 					closedTotal += n
 				}
-				fmt.Fprintf(&b, "  Closed unmerged  %d\n", closedTotal)
+				if forge.Bot != nil && forge.Bot.ClosedUnmerged > 0 {
+					fmt.Fprintf(&b, "  Closed unmerged  %d (%d bot)\n", closedTotal, forge.Bot.ClosedUnmerged)
+				} else {
+					fmt.Fprintf(&b, "  Closed unmerged  %d\n", closedTotal)
+				}
 			}
 			if len(forge.Reviewers) > 0 {
 				nameW := len("REVIEWER")
@@ -759,13 +784,17 @@ func writeStats(out io.Writer, r stats.Report) error {
 					labels[i] = lbl
 					nameW = max(nameW, ansi.StringWidth(lbl))
 				}
-				fmt.Fprintf(&b, "  %-*s  %6s  %6s  %6s\n", nameW, "AUTHOR", "OPENED", "MERGED", "MERGE")
+				fmt.Fprintf(&b, "  %-*s  %4s  %6s  %6s  %6s  %7s\n", nameW, "AUTHOR", "OPEN", "OPENED", "MERGED", "MERGE", "SIZE")
 				for i, a := range forge.Authors {
 					mg := "—"
 					if a.Merge != nil {
 						mg = stats.FormatDuration(*a.Merge)
 					}
-					fmt.Fprintf(&b, "  %-*s  %6d  %6d  %6s\n", nameW, labels[i], a.Opened, a.Merged, mg)
+					sz := "—"
+					if a.SizeP50 != nil {
+						sz = fmt.Sprintf("%d", *a.SizeP50)
+					}
+					fmt.Fprintf(&b, "  %-*s  %4d  %6d  %6d  %6s  %7s\n", nameW, labels[i], a.Open, a.Opened, a.Merged, mg, sz)
 				}
 			}
 		}
@@ -907,4 +936,27 @@ func formatStatsDist(d stats.Dist) string {
 		line += fmt.Sprintf("  %d unknown", d.Unknown)
 	}
 	return line
+}
+
+func openHealthText(h *stats.OpenPRHealth, includeUnreviewed bool) string {
+	if h == nil {
+		return ""
+	}
+	var parts []string
+	if includeUnreviewed && h.Unreviewed > 0 {
+		parts = append(parts, fmt.Sprintf("%d unreviewed", h.Unreviewed))
+	}
+	if h.ApprovedWaitingMerge > 0 {
+		parts = append(parts, fmt.Sprintf("%d approved", h.ApprovedWaitingMerge))
+	}
+	if h.ChangesRequested > 0 {
+		parts = append(parts, fmt.Sprintf("%d changes", h.ChangesRequested))
+	}
+	if h.FailingChecks > 0 {
+		parts = append(parts, fmt.Sprintf("%d failing", h.FailingChecks))
+	}
+	if h.Draft > 0 {
+		parts = append(parts, fmt.Sprintf("%d draft", h.Draft))
+	}
+	return strings.Join(parts, " · ")
 }

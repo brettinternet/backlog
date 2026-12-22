@@ -279,17 +279,35 @@ type ReviewsPanel struct {
 }
 
 type ForgeStats struct {
-	Name           string          `json:"name"`
-	Status         string          `json:"status,omitempty"`
-	Reason         string          `json:"reason,omitempty"`
-	Opened         []int           `json:"opened"`
-	Merged         []int           `json:"merged"`
-	ClosedUnmerged []int           `json:"closedUnmerged"`
-	FirstReview    *Dist           `json:"firstReview,omitempty"`
-	Merge          *Dist           `json:"merge,omitempty"`
-	Unreviewed     *WaitCount      `json:"unreviewed,omitempty"`
-	Reviewers      []ReviewerStats `json:"reviewers,omitempty"`
-	Authors        []AuthorStats   `json:"authors,omitempty"`
+	Name             string          `json:"name"`
+	Status           string          `json:"status,omitempty"`
+	Reason           string          `json:"reason,omitempty"`
+	Opened           []int           `json:"opened"`
+	Merged           []int           `json:"merged"`
+	ClosedUnmerged   []int           `json:"closedUnmerged"`
+	FirstReview      *Dist           `json:"firstReview,omitempty"`
+	Merge            *Dist           `json:"merge,omitempty"`
+	Size             *Dist           `json:"size,omitempty"`
+	ChangesRequested *RatioCount     `json:"changesRequested,omitempty"`
+	Unreviewed       *WaitCount      `json:"unreviewed,omitempty"`
+	OpenHealth       *OpenPRHealth   `json:"openHealth,omitempty"`
+	Bot              *BotPRCounts    `json:"bot,omitempty"`
+	Reviewers        []ReviewerStats `json:"reviewers,omitempty"`
+	Authors          []AuthorStats   `json:"authors,omitempty"`
+}
+
+type OpenPRHealth struct {
+	Unreviewed           int `json:"unreviewed"`
+	ApprovedWaitingMerge int `json:"approvedWaitingMerge"`
+	ChangesRequested     int `json:"changesRequested"`
+	FailingChecks        int `json:"failingChecks"`
+	Draft                int `json:"draft"`
+}
+
+type BotPRCounts struct {
+	Opened         int `json:"opened"`
+	Merged         int `json:"merged"`
+	ClosedUnmerged int `json:"closedUnmerged"`
 }
 
 type WaitCount struct {
@@ -310,12 +328,14 @@ type ReviewerStats struct {
 }
 
 type AuthorStats struct {
-	Login  string `json:"login"`
-	Me     bool   `json:"me,omitempty"`
-	Bot    bool   `json:"bot,omitempty"`
-	Opened int    `json:"opened"`
-	Merged int    `json:"merged"`
-	Merge  *int64 `json:"merge,omitempty"`
+	Login   string `json:"login"`
+	Me      bool   `json:"me,omitempty"`
+	Bot     bool   `json:"bot,omitempty"`
+	Open    int    `json:"open"`
+	Opened  int    `json:"opened"`
+	Merged  int    `json:"merged"`
+	Merge   *int64 `json:"merge,omitempty"`
+	SizeP50 *int64 `json:"sizeP50,omitempty"`
 }
 
 type ActivityPanel struct {
