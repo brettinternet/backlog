@@ -31,7 +31,7 @@
                                                           │                                                             
                                                           │  Acceptance criteria  1/1  ▰▰▰▰▰▰▰▰▰▰                       
                                                           │▌   ✓ Keep input responsive                                  
-                                                          │      ↳ counter                                              
+                                                          │      ↳ claimed · counter                                    
                                                           │                                                             
                                                           │  Definition of done  0/1  ▱▱▱▱▱▱▱▱▱▱                        
                                                           │    ☐ CI passes                                              

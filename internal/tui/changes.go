@@ -230,6 +230,10 @@ func changesVersion(cs []changes.Change) string {
 			}
 			h.Write([]byte{0})
 		}
+		for _, cm := range c.Commits {
+			h.Write([]byte(cm.SHA))
+			h.Write([]byte{0})
+		}
 	}
 	return strconv.FormatUint(h.Sum64(), 36)
 }

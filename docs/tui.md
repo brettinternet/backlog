@@ -283,7 +283,13 @@ new version) keeps its body and shows loading on the header row.
 | Changes | Linked worktrees, branches, pull requests, and landed commits, furthest first ([Changes](changes.md)) |
 | History | Events, claims, sessions, comments, linked changes with their pull requests' reviews, comments, and review threads (read when History opens), commits to the item file, and provider activity (`github:`, `linear:`, `jira:`), oldest first (design.md D40) |
 
-In Criteria and Relations, `j`/`k` move a cursor over the entries. In
+In Criteria and Relations, `j`/`k` move a cursor over the entries. In Criteria,
+each acceptance criterion and definition-of-done entry with evidence marks its
+kind (`ran`, `claimed`) and, once linked changes arrive from the detail worker,
+its derived state (`current`, `stale`, `unknown`) as text
+([Proof](proof.md#state)). The stamp prefix is not repeated in the evidence
+text, and the commit and reason appear in parentheses only for `stale` and
+`unknown` evidence. In
 Relations, `enter` opens the entry's item in detail, as go-to does: the view and
 list selection stay. `backspace` leaves a change view, else returns to the
 previous item, back through every jump to the original selection, then closes

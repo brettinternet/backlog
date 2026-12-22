@@ -322,6 +322,7 @@ func New(opts Options) Model {
 		}
 		model.detailWorker = newDetailWorker(opts.Context, opts.Read, render)
 		model.detailWorker.history, model.detailWorker.position = opts.History, opts.HistoryPosition
+		model.detailWorker.evidence = deriveEvidence(opts.Workspace)
 		if tracker := opts.Changes; tracker != nil {
 			model.detailWorker.changeDetail, model.detailWorker.changeReview, model.detailWorker.enrich = tracker.Detail, tracker.Review, tracker.Enrich
 			model.detailWorker.changeDraft, model.detailWorker.changeCheck = tracker.Draft, tracker.Check
