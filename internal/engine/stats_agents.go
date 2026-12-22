@@ -55,20 +55,12 @@ func listEventSegments(dir string) []string {
 	return rotated
 }
 
-func loadAgentsPanel(ctx context.Context, cfg project.Config, snap query.Snapshot, applied query.Query, w stats.Window) (stats.AgentsPanel, error) {
-	return loadAgentsPanelWithProof(ctx, cfg, snap, applied, w, nil, nil)
-}
-
 func loadAgentsPanelWithProof(ctx context.Context, cfg project.Config, snap query.Snapshot, applied query.Query, w stats.Window, localByAlias map[string]string, proofIn *stats.ProofInput) (stats.AgentsPanel, error) {
 	samples, err := loadProjectAgents(ctx, cfg, snap, applied, w, localByAlias, proofIn)
 	if err != nil {
 		return stats.AgentsPanel{}, err
 	}
 	return stats.BuildAgents(samples), nil
-}
-
-func loadWorkspaceAgentsPanel(ctx context.Context, cfg project.Config, snaps map[string]query.Snapshot, applied query.Query, w stats.Window) (stats.AgentsPanel, error) {
-	return loadWorkspaceAgentsPanelWithProof(ctx, cfg, snaps, applied, w, nil)
 }
 
 func loadWorkspaceAgentsPanelWithProof(ctx context.Context, cfg project.Config, snaps map[string]query.Snapshot, applied query.Query, w stats.Window, proofByProject map[string]*stats.ProofInput) (stats.AgentsPanel, error) {
