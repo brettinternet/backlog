@@ -71,6 +71,19 @@ Examples:
   bl move 12 --before 7
   bl move 12 13 --after 7`
 
+const proofHelp = `Prints an item's linked changes (head, checks, tour), a ran/claimed summary,
+and every criterion and definition-of-done entry with its derived state and
+optional independent verifier mark. Writes nothing to the item.
+
+With -- COMMAND [ARG...], runs COMMAND directly (without a shell) in the
+invocation directory and adds one unstored item-level row on exit 0. A failing
+command prints nothing to stdout and exits 5 (rejected).
+
+Examples:
+  bl proof 12
+  bl proof 12 --json
+  bl proof 12 -- task ci`
+
 const acHelp = `Criteria are numbered from 1. When the numbers come from an earlier read,
 pass its version with --if-version so a changed list fails instead of
 updating the wrong criterion. --dod targets definition-of-done items, which

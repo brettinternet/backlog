@@ -14,6 +14,7 @@ import (
 	urfave "github.com/urfave/cli/v3"
 
 	"github.com/brettinternet/backlog/internal/engine"
+	"github.com/brettinternet/backlog/internal/git"
 	"github.com/brettinternet/backlog/internal/history"
 	"github.com/brettinternet/backlog/internal/itemjson"
 	"github.com/brettinternet/backlog/internal/model"
@@ -62,7 +63,7 @@ type nextData struct {
 	*engine.NextOutcome
 }
 
-func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urfave.Command {
+func readCommands(directory *string, rawArgs []string, valueFlags map[string]bool, in io.Reader, out, errOut io.Writer) []*urfave.Command {
 	load := func(ctx context.Context, cfg project.Config, archived bool, text string) (engine.ReadSnapshot, error) {
 		snapshot, err := engine.LoadReads(ctx, cfg, archived, text)
 		if err != nil {
@@ -243,6 +244,7 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 				}
 			}
 			detail := itemjson.Detail{Resource: resource, Item: itemjson.NewSummary(i), Metadata: itemjson.Metadata(i), Sections: sections, Criteria: itemjson.Criteria(i.Criteria), DoD: itemjson.Criteria(i.DoD)}
+			engine.ShowProof(ctx, cfg, i, &detail)
 			if section == "" {
 				detail.Claims, detail.ClaimsError = engine.ClaimHistory(ctx, c, resource)
 				detail.Sessions, detail.SessionsError = engine.ItemSessions(ctx, cfg, i, detail.Claims)
@@ -306,6 +308,56 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 				return success(out, "changes", result)
 			}
 			return writeChanges(out, result)
+		}},
+		{Name: "proof", Usage: "Show an item's proof of delivery", ArgsUsage: "ID [-- COMMAND [ARG...]]", Description: proofHelp, Action: func(ctx context.Context, cmd *urfave.Command) error {
+			rawAfter, hasDashDash := dashDashArgs(rawArgs, valueFlags)
+			args := cmd.Args().Slice()
+			var runArgv []string
+			if hasDashDash {
+				if len(rawAfter) == 0 {
+					return &Error{Reason: "usage", Message: "proof -- requires a command"}
+				}
+				if len(args) < len(rawAfter) {
+					return &Error{Reason: "usage", Message: "proof requires an ID before -- COMMAND"}
+				}
+				runArgv = rawAfter
+				args = args[:len(args)-len(rawAfter)]
+			}
+			if len(args) != 1 {
+				return &Error{Reason: "usage", Message: "proof requires exactly one ID"}
+			}
+			cfg, err := loadConfig(cmd, *directory)
+			if err != nil {
+				return err
+			}
+			i, err := readOne(ctx, cfg, args[0])
+			if err != nil {
+				return err
+			}
+			var run *engine.ProofRun
+			if hasDashDash {
+				quoted, err := model.QuoteCommand(runArgv)
+				if err != nil {
+					return &Error{Reason: "rejected", Message: err.Error()}
+				}
+				preHead := git.Head(cfg.Discovery)
+				if runErr := runEvidenceCommand(ctx, *directory, runArgv, quoted, errOut); runErr != nil {
+					return runErr
+				}
+				stamp := git.CheckRunStamp(ctx, cfg.Discovery, projectItemDirs(cfg), preHead)
+				run = &engine.ProofRun{Command: quoted, Commit: stamp.Commit, Reason: stamp.Reason}
+			}
+			result, err := engine.ItemProof(ctx, cfg, i)
+			if err != nil {
+				return &Error{Reason: engine.ErrorReason(err), Message: engine.ErrorMessage(err)}
+			}
+			if run != nil {
+				result.Runs = append(result.Runs, *run)
+			}
+			if cmd.Bool("json") {
+				return success(out, "proof", result)
+			}
+			return writeProof(out, result)
 		}},
 		{Name: "tour", Usage: "Store a CodeTour file (- reads stdin) for the linked change whose head is its ref, or print or remove the stored tours", ArgsUsage: "ID [FILE|-|CHANGE]", Flags: []urfave.Flag{&urfave.BoolFlag{Name: "remove", Usage: "Remove the tour stored for CHANGE, or for the only linked change with one"}}, Action: func(ctx context.Context, cmd *urfave.Command) error {
 			if n := cmd.Args().Len(); n != 1 && n != 2 {

@@ -285,9 +285,14 @@ func ItemChangesDetail(ctx context.Context, cfg project.Config, ref model.Ref) (
 }
 
 func loadItemChanges(ctx context.Context, cfg project.Config, ref model.Ref, detail bool) (ChangesResult, error) {
+	result, _, _, err := loadItemChangesWithData(ctx, cfg, ref, detail)
+	return result, err
+}
+
+func loadItemChangesWithData(ctx context.Context, cfg project.Config, ref model.Ref, detail bool) (ChangesResult, changes.Data, project.Config, error) {
 	reads, err := LoadReads(ctx, cfg, false)
 	if err != nil {
-		return ChangesResult{}, err
+		return ChangesResult{}, changes.Data{}, cfg, err
 	}
 	key := cfg.Project.ID
 	for _, item := range reads.Query.Items {
@@ -297,8 +302,9 @@ func loadItemChanges(ctx context.Context, cfg project.Config, ref model.Ref, det
 	}
 	o, ok := ChangesOptions(cfg)[key]
 	if !ok {
-		return ChangesResult{}, fmt.Errorf("no project %s", key)
+		return ChangesResult{}, changes.Data{}, cfg, fmt.Errorf("no project %s", key)
 	}
+	projCfg := projectConfigFor(cfg, key)
 	d := changes.Load(ctx, o)
 	state := &changes.State{Projects: map[string]changes.Data{key: d}}
 	linked := LinkChanges(cfg, reads.Query.Items, state)
@@ -323,7 +329,18 @@ func loadItemChanges(ctx context.Context, cfg project.Config, ref model.Ref, det
 	if result.Providers == nil {
 		result.Providers = []changes.Status{}
 	}
-	return result, nil
+	return result, d, projCfg, nil
+}
+
+func projectConfigFor(cfg project.Config, projectID string) project.Config {
+	if cfg.Workspace != nil {
+		for _, member := range cfg.Workspace.Projects {
+			if member.Project.ID == projectID {
+				return member
+			}
+		}
+	}
+	return cfg
 }
 
 // LinkedChanges loads ref's changes for history.Load.

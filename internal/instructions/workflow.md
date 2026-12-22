@@ -92,6 +92,8 @@ bl ac ID check 3 --evidence "Verified layout in browser." --if-version VERSION -
 bl ac ID check 1 --dod --if-version VERSION --json -- task ci
 ```
 
+Run `bl proof ID` (or `--json`) to read back the recorded evidence and its state against linked changes.
+
 Write plan or summary sections without an editor, and reword an entry in place:
 
 ```sh

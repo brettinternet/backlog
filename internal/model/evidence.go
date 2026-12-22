@@ -19,12 +19,27 @@ const (
 	EvidenceClaimed EvidenceKind = "claimed"
 )
 
-// EvidenceProof is the parsed form of a criterion's evidence line.
+// EvidenceState reports whether stamped evidence still describes the item's
+// linked changes (design.md D49).
+type EvidenceState string
+
+const (
+	EvidenceCurrent EvidenceState = "current"
+	EvidenceStale   EvidenceState = "stale"
+	EvidenceUnknown EvidenceState = "unknown"
+)
+
+// EvidenceProof is the parsed form of a criterion's evidence line, plus
+// derived state and independence when evaluated against linked changes and the
+// local event log.
 type EvidenceProof struct {
-	Kind    EvidenceKind `json:"kind"`
-	Commit  string       `json:"commit,omitempty"`
-	Command string       `json:"command,omitempty"`
-	Note    string       `json:"note,omitempty"`
+	Kind        EvidenceKind  `json:"kind"`
+	Commit      string        `json:"commit,omitempty"`
+	Command     string        `json:"command,omitempty"`
+	Note        string        `json:"note,omitempty"`
+	State       EvidenceState `json:"state,omitempty"`
+	Reason      string        `json:"reason,omitempty"`
+	Independent bool          `json:"independent,omitempty"`
 }
 
 // IsCommitHex reports whether s is 12 to 64 lowercase hexadecimal digits.

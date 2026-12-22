@@ -53,6 +53,7 @@ func New(cfg project.Config, version ...string) *Server {
 	mcp.AddTool(s.server, &mcp.Tool{Name: "show", Description: "Read one backlog item."}, s.show)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "history", Description: "Read one item's history: events, claims, sessions, comments, linked changes, and Git commits, oldest first, with each provider's status."}, s.history)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "changes", Description: "Read one item's linked changes: worktrees, branches, pull requests, and landed commits, furthest first, with stage, state, checks, review, URL, and each provider's status; detail adds each open pull request's merge verdict and reasons, check timing, reviewers, and review threads."}, s.changes)
+	mcp.AddTool(s.server, &mcp.Tool{Name: "proof", Description: "Read one item's proof of delivery: linked changes (head, checks, tour), criteria and definition-of-done entries with derived evidence state and optional independent verifier mark, and summary counts. Read-only; never runs commands."}, s.proof)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "tour", Description: "Store a CodeTour, from file or the inline tour object, for the item's linked change whose head equals the tour's ref, for the TUI Diff tab, or, with neither, read the tours stored for its linked changes, or with remove delete one. The format is in bl instructions tours."}, s.tour)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "create", Description: "Create a backlog item."}, s.create)
 	mcp.AddTool(s.server, &mcp.Tool{Name: "update", Description: "Update fields on one backlog item."}, s.update)
@@ -173,6 +174,10 @@ type ShowArgs struct {
 type ChangesArgs struct {
 	ID     string `json:"id"`
 	Detail bool   `json:"detail,omitempty" jsonschema:"Add each open pull request's merge verdict and reasons, check status and timing, reviewers, and review threads, as bl changes --detail does."`
+}
+
+type ProofArgs struct {
+	ID string `json:"id"`
 }
 
 type TourArgs struct {
@@ -441,6 +446,7 @@ func (s *Server) show(ctx context.Context, _ *mcp.CallToolRequest, args ShowArgs
 		}
 	}
 	detail := itemjson.NewDetail(item, resource)
+	engine.ShowProof(ctx, s.cfg, item, &detail)
 	if args.Section != "" {
 		detail.Sections = map[string]string{args.Section: detail.Sections[args.Section]}
 		return nil, detail, nil
@@ -476,6 +482,23 @@ func (s *Server) changes(ctx context.Context, _ *mcp.CallToolRequest, args Chang
 		load = engine.ItemChangesDetail
 	}
 	result, err := load(ctx, s.cfg, item.Ref)
+	if err != nil {
+		return failed[any](reason(err), engine.ErrorMessage(err))
+	}
+	return nil, result, nil
+}
+func (s *Server) proof(ctx context.Context, _ *mcp.CallToolRequest, args ProofArgs) (*mcp.CallToolResult, any, error) {
+	if args.ID == "" {
+		return failed[any]("usage", "id is required")
+	}
+	item, err := readItem(ctx, s.cfg, args.ID)
+	if err == nil {
+		err = engine.HiddenPull(ctx, s.cfg, item)
+	}
+	if err != nil {
+		return failed[any](reason(err), err.Error())
+	}
+	result, err := engine.ItemProof(ctx, s.cfg, item)
 	if err != nil {
 		return failed[any](reason(err), engine.ErrorMessage(err))
 	}

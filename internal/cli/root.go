@@ -374,7 +374,7 @@ func Run(ctx context.Context, args []string, build BuildInfo, in io.Reader, out,
 	}
 	valueFlags := map[string]bool{}
 	// Help lists item commands in this order, then each category by name.
-	root.Commands = append(readCommands(&directory, in, out, errOut), writeCommands(&directory, args, valueFlags, in, out, errOut)...)
+	root.Commands = append(readCommands(&directory, args, valueFlags, in, out, errOut), writeCommands(&directory, args, valueFlags, in, out, errOut)...)
 	root.Commands = append(root.Commands,
 		&urfave.Command{Name: "tui", Usage: "Open the TUI (the default on a terminal)", ArgsUsage: "[QUERY]", Flags: []urfave.Flag{
 			&urfave.StringFlag{Name: "view", Aliases: []string{"V"}, Usage: "Start on the tab `NAME`"},
@@ -522,7 +522,7 @@ func terminal(stream any) bool {
 // acceptsArguments takes the full command path, since names like check repeat.
 func acceptsArguments(command string) bool {
 	switch command {
-	case "help", "claim", "release", "transfer", "heartbeat", "events", "action", "resume", "instructions", "tui", "ls", "stats", "show", "history", "changes", "tour", "next", "new", "set", "move", "start", "done", "note", "comment", "handoff", "ac", "edit", "archive", "unarchive", "renumber",
+	case "help", "claim", "release", "transfer", "heartbeat", "events", "action", "resume", "instructions", "tui", "ls", "stats", "show", "history", "changes", "proof", "tour", "next", "new", "set", "move", "start", "done", "note", "comment", "handoff", "ac", "edit", "archive", "unarchive", "renumber",
 		"adapter check", "hooks rerun", "hooks run", "hooks action", "import backlog-md", "auth status", "auth login", "auth logout":
 		return true
 	}
