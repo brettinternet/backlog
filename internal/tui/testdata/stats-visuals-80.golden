@@ -79,8 +79,11 @@
 
  Agents · this host (studio)                              58 closed · 9 unknown 
 
-   Sessions per item   p50 1   p85 3   one session 71%
-   Handed over         6 of 49
+   Sessions per item       p50 1   p85 3   one session 71%
+   Handed over             6 of 49
+   Verified independently  14 of 38 (37%)
+   Concurrency             peak 4   p50 2   p85 3
+   Human gate wait         p50  2h   p85  1d
 
    Agent       Closed   Claim to done
    claude          27   p50 38m   p85  2h

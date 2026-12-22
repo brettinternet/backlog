@@ -207,18 +207,19 @@ func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, sin
 		return stats.Report{}, snap.Warnings, source.Refuse("usage", errs[0].Error())
 	}
 	prepareTextMatches(&snap, applied)
-	if panels.Agents == nil {
-		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
-			return loadAgentsPanel(pctx, cfg, snap.Query, applied, w)
-		}
-	}
 	var flowIn stats.FlowInputs
+	var proofIn *stats.ProofInput
 	if panels.Flow == nil {
 		timelines := loadProjectTimelines(ctx, cfg, timelineOptions{now: now})
 		criteriaSources := projectCriteriaSources(cfg, nil, snap.Query.Items)
 		candidates := proofCandidates(snap.Query, applied, w, timelines, criteriaSources)
-		proofIn, _ := loadProjectProofInput(ctx, cfg, criteriaSources, candidates, nil, nil, proofOptions{})
+		proofIn, _ = loadProjectProofInput(ctx, cfg, criteriaSources, candidates, nil, nil, proofOptions{})
 		flowIn = stats.FlowInputs{Timelines: timelines, Proof: proofIn}
+	}
+	if panels.Agents == nil {
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadAgentsPanelWithProof(pctx, cfg, snap.Query, applied, w, nil, proofIn)
+		}
 	}
 	report, err := ComputeStatsWithInputs(ctx, snap.Query, applied, w, now, flowIn, panels)
 	if err != nil {
@@ -343,13 +344,16 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 
 	parts := make([]stats.FlowSamples, 0, len(loaded))
 	snaps := make(map[string]query.Snapshot, len(loaded))
+	proofByProject := make(map[string]*stats.ProofInput, len(loaded))
 	for i := range loaded {
 		prepareTextMatches(&loaded[i].snap, applied)
-		snaps[cfg.Workspace.Projects[i].Project.ID] = loaded[i].snap.Query
+		pid := cfg.Workspace.Projects[i].Project.ID
+		snaps[pid] = loaded[i].snap.Query
 		var proofIn *stats.ProofInput
 		if panels.Flow == nil {
 			candidates := proofCandidates(loaded[i].snap.Query, applied, w, loaded[i].timelines, loaded[i].criteriaSources)
 			proofIn, _ = loadProjectProofInput(ctx, cfg.Workspace.Projects[i], loaded[i].criteriaSources, candidates, nil, nil, proofOptions{})
+			proofByProject[pid] = proofIn
 		}
 		samples, err := stats.ComputeFlowWithInputs(ctx, loaded[i].snap.Query, applied, w, now, stats.FlowInputs{
 			Timelines: loaded[i].timelines,
@@ -383,7 +387,7 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 	}
 	if panels.Agents == nil {
 		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
-			return loadWorkspaceAgentsPanel(pctx, cfg, snaps, applied, w)
+			return loadWorkspaceAgentsPanelWithProof(pctx, cfg, snaps, applied, w, proofByProject)
 		}
 	}
 	populateSecondaryPanels(ctx, &report, panels)

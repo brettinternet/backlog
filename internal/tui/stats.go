@@ -1169,7 +1169,10 @@ func renderAgentsPanel(a stats.AgentsPanel, width int, wide bool, t theme) []str
 	}
 	lines := []string{header}
 	var meta []string
-	const labelW = 20
+	labelW := 20
+	if a.Independent != nil && a.Independent.Of > 0 {
+		labelW = 24
+	}
 	if a.Sessions != nil {
 		parts := []string{}
 		if a.Sessions.P50 != nil {
@@ -1183,6 +1186,21 @@ func renderAgentsPanel(a stats.AgentsPanel, width int, wide bool, t theme) []str
 	}
 	if a.HandedOver != nil {
 		meta = append(meta, "   "+t.muted.render(cell("Handed over", labelW))+fmt.Sprintf("%s of %s", formatInt(a.HandedOver.Count), formatInt(a.HandedOver.Of)))
+	}
+	if a.Independent != nil && a.Independent.Of > 0 {
+		pct := float64(a.Independent.Count) * 100 / float64(a.Independent.Of)
+		meta = append(meta, "   "+t.muted.render(cell("Verified independently", labelW))+fmt.Sprintf("%s of %s (%.0f%%)", formatInt(a.Independent.Count), formatInt(a.Independent.Of), pct))
+	}
+	if a.Concurrency != nil && a.Concurrency.N > 0 {
+		parts := []string{
+			t.muted.render("peak") + " " + formatInt(a.Concurrency.Peak),
+			t.muted.render("p50") + " " + formatInt(a.Concurrency.P50),
+			t.muted.render("p85") + " " + formatInt(a.Concurrency.P85),
+		}
+		meta = append(meta, "   "+t.muted.render(cell("Concurrency", labelW))+strings.Join(parts, "   "))
+	}
+	if a.HumanWait != nil && a.HumanWait.N > 0 {
+		meta = append(meta, "   "+t.muted.render(cell("Human gate wait", labelW))+formatDistLine(*a.HumanWait, false, t))
 	}
 	if len(meta) > 0 {
 		lines = append(lines, "")

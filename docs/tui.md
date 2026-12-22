@@ -232,11 +232,15 @@ flagged `me`, rendering the top-6 codebase `Areas` bar block, honoring
 Mon–Sun calendar heatmap (`· ░ ▒ ▓ █`, legible under `NO_COLOR` and omitted
 cleanly on narrow terminals) on windows `>= 12w`, reporting `partial` while
 loading or on truncation, and reporting `unavailable` without a Git repository.
-The Agents panel reads this host's event log on that worker (caching immutable
-rotated `.jsonl` segments by file identity in the disposable XDG cache)
-without starting Worklease, naming the host in its header and reporting sessions
-per item, handed-over count, and closed and claim-to-done metrics per agent kind
-(`partial` without coordination, `unavailable` without an event log). Duration
+The Agents panel reads this host's event log once per request on that worker
+(caching immutable rotated `.jsonl` segments by file identity in the disposable
+XDG cache) without starting Worklease or Git, naming the host in its header and
+reporting sessions per item, handed-over count, independently verified share
+(`Verified independently`, reusing cached proof state and D49
+independent-session rules), concurrent active claims (`Concurrency`), human-gate
+wait (`Human gate wait` from D47 `human-step` readiness intervals), and closed
+and claim-to-done metrics per agent kind (`partial` without coordination or
+while proof state loads, `unavailable` without an event log). Duration
 lines (`Lead time`, `Cycle time`, `First review`, `Merge`) show inline Unicode
 sparklines (`▁..█`, `·` for empty buckets). Panels render side by side at 100
 columns or wider—adding a `Trend` sparkline column on person and agent tables

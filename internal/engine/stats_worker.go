@@ -474,12 +474,8 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 			return actPanel, nil
 		}
 	}
-	if panels.Agents == nil {
-		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
-			return loadAgentsPanelWithAliases(pctx, cfg, base, applied, win, localByAlias)
-		}
-	}
 	var flowIn stats.FlowInputs
+	var proofIn *stats.ProofInput
 	var refresh []project.Config
 	var refreshProof []proofRefreshTask
 	if panels.Flow == nil {
@@ -489,11 +485,17 @@ func (w *StatsWorker) computeSingle(ctx context.Context, snap *Snapshot, scopePr
 		}
 		criteriaSources := projectCriteriaSources(cfg, nil, base.Items)
 		candidates := proofCandidates(base, applied, win, timelines, criteriaSources)
-		proofIn, needsProof := w.proofForProject(cfg, criteriaSources, candidates)
+		var needsProof bool
+		proofIn, needsProof = w.proofForProject(cfg, criteriaSources, candidates)
 		if needsProof {
 			refreshProof = []proofRefreshTask{{cfg: cfg, candidates: candidates, state: state}}
 		}
 		flowIn = stats.FlowInputs{Timelines: timelines, Proof: proofIn}
+	}
+	if panels.Agents == nil {
+		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
+			return loadAgentsPanelWithProof(pctx, cfg, base, applied, win, localByAlias, proofIn)
+		}
 	}
 	report, err := ComputeStatsWithInputs(ctx, base, applied, win, now, flowIn, panels)
 	return report, refresh, refreshActivity, refreshProof, err
@@ -567,6 +569,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 
 	parts := make([]stats.FlowSamples, 0, len(w.cfg.Workspace.Projects))
 	projects := make([]stats.ProjectRef, 0, len(w.cfg.Workspace.Projects))
+	proofByProject := make(map[string]*stats.ProofInput, len(w.cfg.Workspace.Projects))
 	var refresh []project.Config
 	var refreshProof []proofRefreshTask
 	for _, p := range w.cfg.Workspace.Projects {
@@ -591,6 +594,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 			if needsProof {
 				refreshProof = append(refreshProof, proofRefreshTask{cfg: p, candidates: candidates, state: state})
 			}
+			proofByProject[p.Project.ID] = proofIn
 			flowIn = stats.FlowInputs{Timelines: timelines, Proof: proofIn}
 		}
 		samples, err := stats.ComputeFlowWithInputs(ctx, *ps, applied, win, now, flowIn)
@@ -635,7 +639,7 @@ func (w *StatsWorker) computeWorkspace(ctx context.Context, snap *Snapshot, stat
 			snaps[pid] = *ps
 		}
 		panels.Agents = func(pctx context.Context) (stats.AgentsPanel, error) {
-			return loadWorkspaceAgentsPanel(pctx, w.cfg, snaps, applied, win)
+			return loadWorkspaceAgentsPanelWithProof(pctx, w.cfg, snaps, applied, win, proofByProject)
 		}
 	}
 	populateSecondaryPanels(ctx, &report, panels)

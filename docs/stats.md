@@ -109,9 +109,12 @@ From this host's event log ([events.md](events.md)), for matched items closed in
 | Sessions per item | Distinct `session.id` values on the item's events: `p50`, `p85`, and the share of items with exactly one. |
 | Claim to done | The item's first `claim.acquired` to its transition into a done category, per agent kind of the session that finished it. Sessions named `tui:` (D39) group as `person`, and sessions with no agent kind group as `other`. An item claimed before the window (no `claim.acquired` in the window, or a `claim.released`/`claim.transferred` before its first `claim.acquired`) has `unknown` claim time. |
 | Handed over | Items a session acquired and a different session finished, with no `claim.transferred` between them: the count and its share of items with events. |
+| Verified independently (`independent`) | Share (`{count, of}`) of matched items closed locally in the window on criteria sources whose cached proof state is all-`current` where a session distinct from the item's implementing/claiming sessions wrote the current evidence on every checked non-`Human:` entry (D49). Reuses Flow's cached proof input without starting Git or Worklease; omitted when `of == 0` or while proof state is still loading (marking Agents `partial` when loading). Never publishes session IDs or hostnames beyond the `host` header. |
+| Concurrency (`concurrency`) | Concurrent active claims (`{peak, p50, p85, n}`) sampled at each `claim.acquired` event across matched items in the window. Active claim intervals reconstruct from `claim.acquired`, `claim.released`, `claim.transferred`, and `done`/`canceled` transitions; an unclosed claim (e.g. a crashed session) closes at the earliest of `done`/`canceled`, a later `claim.acquired` on the same item, or a 2-hour inactivity cap after the holder session's last event on that item. Workspace reports merge timestamped intervals across projects before computing `peak`, `p50`, and `p85`. Omitted when coordination is disabled or `n == 0`. |
+| Human gate wait (`humanWait`) | Distribution (`Dist`, integer seconds) of elapsed time from an `item.readiness` transition into `waiting` with reason `human-step` (D47) until the item leaves `human-step` (transitions to `ready`, another readiness without `human-step`, or enters `done`/`canceled`) inside the window. Workspace reports merge raw samples across projects. Omitted when `n == 0`. |
 | Closed per kind | Items closed per agent kind (total and per-bucket `byBucket`), sorted by closed count descending. |
 
-"Closed in the window" comes from the event that moved the item into a `done` category. Items the population says closed in the window with no local events count as `unknown` when a timeline is available, and are otherwise invisible to this panel. Without coordination, the panel reports `partial` (`claim metrics unavailable`), omits `handedOver` and `claimToDone`, and still reports sessions per item and closed per kind. With no event log at all, the panel is `unavailable`. One pass over the event log (`hooks.Log.VisitSince`) runs per request on a worker and starts no Worklease process.
+"Closed in the window" comes from the event that moved the item into a `done` category. Items the population says closed in the window with no local events count as `unknown` when a timeline is available, and are otherwise invisible to this panel. Without coordination, the panel reports `partial` (`claim metrics unavailable`), omits `handedOver`, `concurrency`, and `claimToDone`, and still reports sessions per item, independent verification, human-gate wait, and closed per kind. While cached proof state is still loading, the panel reports `partial` (`deriving proof state`) and omits `independent`. With no event log at all, the panel is `unavailable`. One pass over the event log (`hooks.Log.VisitSince`) runs per request on a worker and starts no Worklease or Git process.
 
 ## Inputs
 
@@ -211,8 +214,11 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
 
  Agents · this host (studio)                                                 58 closed · 9 unknown
 
-   Sessions per item   p50 1   p85 3   one session 71%
-   Handed over         6 of 49
+   Sessions per item       p50 1   p85 3   one session 71%
+   Handed over             6 of 49
+   Verified independently  14 of 38 (37%)
+   Concurrency             peak 4   p50 2   p85 3
+   Human gate wait         p50  2h   p85  1d
 
    Agent       Closed  Trend   Claim to done
    claude          27  ▄▅▆█    p50 38m   p85  2h
@@ -287,6 +293,9 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
     "status": "ok", "host": "studio", "closed": 58, "unknown": 9,
     "sessions": {"p50": 1, "p85": 3, "single": 0.71},
     "handedOver": {"count": 6, "of": 49},
+    "independent": {"count": 14, "of": 38},
+    "concurrency": {"peak": 4, "p50": 2, "p85": 3, "n": 38},
+    "humanWait": {"p50": 7200, "p85": 86400, "n": 7, "unknown": 0},
     "kinds": [{"agent": "claude", "closed": 27, "claimToDone": {"p50": 2280, "p85": 7200, "n": 27, "unknown": 0}, "byBucket": [4, 6, 7, 10]}]
   }
 }
@@ -296,4 +305,4 @@ A panel that isn't `ok` carries `reason`. An `unavailable` panel carries only `s
 
 ## Not included
 
-Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
+Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
