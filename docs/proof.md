@@ -61,6 +61,8 @@ Each stamped line is compared with the item's linked changes (D43) when it is re
 
 The item-file rule is what lets a backlog live on the same branch as the code: committing the item that holds the evidence, by hand or through `git.autoCommit`, moves the head without changing what was verified, and must not turn that evidence stale.
 
+A rebase gives the change new commits, so evidence stamped before it names a commit the change no longer has and reads `unknown` (`not-in-change`). That is accurate: the code now sits on a different base and hasn't been checked there. Rebase first, record on the rebased tip, and merge that tip unchanged (`git merge --no-ff`, or `wt merge --no-rebase`). A branch whose base gains commits while it is open, as it does when item files are committed to the default branch, needs that rebase at delivery, so delivery is where evidence gets recorded for the last time.
+
 An item with no linked change has nothing to be current against. Its evidence shows its kind only.
 
 `bl show --json` adds `proof` to each entry (`kind`, `commit`, `command`, `note`, `state`, `reason`), beside its unchanged `evidence` text. The TUI detail view marks each entry with its kind and state.
@@ -145,7 +147,7 @@ evidence:
 | --- | --- |
 | Signed attestations or provenance | The failure being guarded against is an optimistic author, not a forged record. A recorded command can be read and run again. |
 | Running the command in a clean export of the commit | That is CI. The proof shows the forge's checks at the head instead (D43). |
-| Storing command output, screenshots, or recordings | Link them through `refs`. |
+| Storing command output, screenshots, or recordings | Name the path in the note or link it through `refs`. Keep artifacts in an ignored directory: an untracked file makes the tree dirty, and the next entry is recorded without a commit. |
 | Who verified, in the evidence line | The event log already records the session behind each write (D40); `bl proof` surfaces only the derived `independent` signal. |
 | `evidence:` query terms and stats | No current need. |
 | New forge writes | `gh` and `glab` post the block (D46). |
