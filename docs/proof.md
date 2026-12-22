@@ -149,5 +149,5 @@ evidence:
 | Running the command in a clean export of the commit | That is CI. The proof shows the forge's checks at the head instead (D43). |
 | Storing command output, screenshots, or recordings | Name the path in the note or link it through `refs`. Keep artifacts in an ignored directory: an untracked file makes the tree dirty, and the next entry is recorded without a commit. |
 | Who verified, in the evidence line | The event log already records the session behind each write (D40); `bl proof` surfaces only the derived `independent` signal. |
-| `evidence:` query terms and stats | No current need. |
+| `evidence:` query terms | No current need. |
 | New forge writes | `gh` and `glab` post the block (D46). |

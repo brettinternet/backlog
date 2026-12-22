@@ -112,7 +112,9 @@ and write tools return `item`, each an item summary:
 {"item":{"source":"tasks","id":"BL-2","title":"Add sign-in page","status":"in-progress","category":"active","priority":"high","version":"VERSION"}}
 ```
 
-`stats` returns `window`, `flow`, `reviews`, `activity`, `agents`, and, with
+`stats` returns `window`, `flow` (including `flow.proof` with `observed` entry
+kinds/share and cached `proved` state share/unknown on sources with criteria),
+`reviews`, `activity`, `agents`, and, with
 `workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)),
 including the demand-gated per-forge `reviews` panel (`openHealth`, merged
 `size`, `changesRequested` rework share, `bot` volume totals, and per-author

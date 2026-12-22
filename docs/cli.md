@@ -96,6 +96,15 @@ spaces.
   terms as written. `data.flow.query` names the applied query.
 - Archived items are loaded with the snapshot and count only in closed-side
   metrics, never in `open`, `age`, or `created`.
+- `flow.proof` (on projects with criteria-capable sources) reports, for items
+  closed in the window on those sources, `observed` checked non-`Human:`
+  criteria and definition-of-done entries per bucket by kind (`ran`, `claimed`,
+  `missing`) with the window `ran` `share`, and `proved` items per bucket whose
+  every such entry is `current` (`current`, `of`, `unknown`, `share`, `status`,
+  and `reason` when `partial`). Items with no linked change or underivable
+  state count in `unknown` and stay out of `of` and `share`. State is derived
+  with the `bl proof` deriver and cached by head commit and item version so
+  aggregation starts no Git process.
 - `--workspace NAME` computes each project in its own context, sums counts,
   merges distributions from the underlying samples, and adds top-level
   `projects` (`[{id, root?}]`).
@@ -170,7 +179,11 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4},
     "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
     "pastP85": 3,
-    "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9}
+    "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9},
+    "proof": {
+      "observed": {"ran": [6, 9, 11, 14], "claimed": [3, 2, 2, 1], "missing": [3, 2, 1, 0], "share": 0.7407},
+      "proved": {"status": "ok", "current": [0, 4, 9, 14], "of": [4, 10, 12, 14], "unknown": [1, 1, 1, 0], "share": 0.675}
+    }
   },
   "reviews": {"status": "unavailable", "reason": "no forge configured"},
   "activity": {

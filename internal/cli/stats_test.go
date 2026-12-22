@@ -605,3 +605,106 @@ func TestStatsCLIActivityMailmapBinaryAndText(t *testing.T) {
 		}
 	}
 }
+
+// Catches bl stats --json and text output regressing on Flow proof metrics
+// (observed kinds/share and derived proved share/unknown).
+func TestStatsCLIFlowProofJSONAndText(t *testing.T) {
+	testkit.Isolate(t)
+	root := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	day := 24 * time.Hour
+
+	gitRun := func(at time.Time, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		env := append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if !at.IsZero() {
+			ts := at.Format(time.RFC3339)
+			env = append(env, "GIT_AUTHOR_DATE="+ts, "GIT_COMMITTER_DATE="+ts)
+		}
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	gitRun(time.Time{}, "init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(root, "items"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "version: 1\nsources: [{id: tasks, type: native, path: items, prefix: BL}]\n" +
+		"statuses: [{key: todo, name: To Do, category: todo}, {key: active, name: In Progress, category: active}, {key: done, name: Done, category: done}]\n"
+	if err := os.WriteFile(filepath.Join(root, "backlog.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(now.Add(-5*day), "add", "-A")
+	gitRun(now.Add(-5*day), "commit", "-m", "init")
+
+	gitRun(now.Add(-2*day), "checkout", "-b", "bl-1-proof")
+	if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("package app\n// bl-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(now.Add(-2*day), "add", "app.go")
+	gitRun(now.Add(-2*day), "commit", "-m", "BL-1 work")
+	head := gitRun(now.Add(-2*day), "rev-parse", "HEAD")
+	gitRun(now.Add(-2*day), "checkout", "main")
+
+	write := func(id, ev1, ev2 string) {
+		body := fmt.Sprintf("---\nid: %s\ntitle: %s\nstatus: done\ncreated: %s\nupdated: %s\n---\n\n## Acceptance Criteria\n\n- [x] First\n  Evidence: %s\n- [x] Second\n  Evidence: %s\n- [x] Human: sign off\n- [ ] Unchecked\n",
+			id, id, now.Add(-4*day).Format(time.RFC3339), now.Add(-1*day).Format(time.RFC3339), ev1, ev2)
+		if err := os.WriteFile(filepath.Join(root, "items", id+".md"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// BL-1: linked branch, 2 ran current -> proved (1/1).
+	write("BL-1", fmt.Sprintf("ran %s: go test ./...", head[:12]), fmt.Sprintf("ran %s: task ci", head[:12]))
+	// BL-2: no linked branch, 1 claimed + 1 missing -> unknown (1 unknown, never unproved).
+	write("BL-2", "manual check", "")
+	gitRun(now.Add(-1*day), "add", "items/")
+	gitRun(now.Add(-1*day), "commit", "-m", "close BL-1 and BL-2")
+
+	code, out, stderr := run("-C", root, "stats", "--since", "4w", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("stats --json failed: %d %s", code, stderr)
+	}
+	var env struct {
+		Data stats.Report `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	p := env.Data.Flow.Proof
+	if p == nil {
+		t.Fatalf("expected data.flow.proof in JSON:\n%s", out)
+	}
+	if !slices.Equal(p.Observed.Ran, []int{0, 0, 0, 2}) || !slices.Equal(p.Observed.Claimed, []int{0, 0, 0, 1}) || !slices.Equal(p.Observed.Missing, []int{0, 0, 0, 1}) {
+		t.Errorf("observed = %+v, want ran:[0 0 0 2] claimed:[0 0 0 1] missing:[0 0 0 1]", p.Observed)
+	}
+	if p.Observed.Share == nil || *p.Observed.Share != 0.5 {
+		t.Errorf("observed.share = %v, want 0.5", p.Observed.Share)
+	}
+	if p.Proved.Status != stats.StatusOK || !slices.Equal(p.Proved.Current, []int{0, 0, 0, 1}) || !slices.Equal(p.Proved.Of, []int{0, 0, 0, 1}) || !slices.Equal(p.Proved.Unknown, []int{0, 0, 0, 1}) {
+		t.Errorf("proved = %+v, want ok current:[0 0 0 1] of:[0 0 0 1] unknown:[0 0 0 1]", p.Proved)
+	}
+	if p.Proved.Share == nil || *p.Proved.Share != 1.0 {
+		t.Errorf("proved.share = %v, want 1.0", p.Proved.Share)
+	}
+
+	codeT, outT, errT := run("-C", root, "stats", "--since", "4w")
+	if codeT != 0 || errT != "" {
+		t.Fatalf("stats text failed: %d %s", codeT, errT)
+	}
+	if !strings.Contains(outT, "Proof") || !strings.Contains(outT, "ran 50% (2/4)") || !strings.Contains(outT, "proved 100% (1 unknown)") {
+		t.Errorf("stats text missing Proof line:\n%s", outT)
+	}
+}

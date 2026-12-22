@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -595,6 +596,9 @@ func writeStats(out io.Writer, r stats.Report) error {
 			fmt.Fprintf(&b, "  %-12s  %d %s at %d closed a week\n", "Clears in", fc.Weeks, unit, fc.Rate)
 		}
 	}
+	if r.Flow.Proof != nil {
+		b.WriteString(formatCLIStatsProof(*r.Flow.Proof) + "\n")
+	}
 	if len(r.Flow.InStatus) > 0 {
 		nameWidth := len("TIME IN STATUS")
 		for _, st := range r.Flow.InStatus {
@@ -932,6 +936,44 @@ func writeStats(out io.Writer, r stats.Report) error {
 
 	_, err := io.WriteString(out, b.String())
 	return err
+}
+
+func formatCLIStatsProof(p stats.FlowProof) string {
+	sum := func(vs []int) int {
+		t := 0
+		for _, v := range vs {
+			t += v
+		}
+		return t
+	}
+	ran := sum(p.Observed.Ran)
+	total := ran + sum(p.Observed.Claimed) + sum(p.Observed.Missing)
+	ranStr := "ran —"
+	if total > 0 && p.Observed.Share != nil {
+		ranStr = fmt.Sprintf("ran %d%% (%d/%d)", int(math.Round(*p.Observed.Share*100)), ran, total)
+	}
+	of := sum(p.Proved.Of)
+	unknown := sum(p.Proved.Unknown)
+	var provedStr string
+	if of > 0 && p.Proved.Share != nil {
+		provedStr = fmt.Sprintf("proved %d%%", int(math.Round(*p.Proved.Share*100)))
+		if unknown > 0 {
+			provedStr += fmt.Sprintf(" (%d unknown)", unknown)
+		}
+		if p.Proved.Status == stats.StatusPartial {
+			provedStr += " partial"
+		}
+	} else {
+		switch {
+		case p.Proved.Status == stats.StatusPartial:
+			provedStr = "proved partial"
+		case unknown > 0:
+			provedStr = fmt.Sprintf("proved — (%d unknown)", unknown)
+		default:
+			provedStr = "proved —"
+		}
+	}
+	return fmt.Sprintf("  %-12s  %s  %s", "Proof", ranStr, provedStr)
 }
 
 func formatStatsDist(d stats.Dist) string {

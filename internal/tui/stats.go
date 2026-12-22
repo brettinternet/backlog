@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -155,8 +156,9 @@ func (m *Model) receiveStats(msg statsResultMsg) {
 		scope = m.scopeProject()
 	}
 	loadingFlow := report.Flow.Status == stats.StatusPartial && report.Flow.Reason == engine.StatsTimelineLoadingReason
+	loadingProof := report.Flow.Proof != nil && report.Flow.Proof.Proved.Status == stats.StatusPartial && report.Flow.Proof.Proved.Reason == engine.StatsProofLoadingReason
 	loadingActivity := report.Activity.Status == stats.StatusPartial && report.Activity.Reason == engine.StatsActivityLoadingReason
-	if !loadingFlow && !loadingActivity {
+	if !loadingFlow && !loadingProof && !loadingActivity {
 		m.statsCache[statsCacheKey{
 			generation: msg.Generation,
 			changes:    m.changes,
@@ -419,6 +421,9 @@ func renderFlowMetrics(f stats.FlowPanel, t theme) []string {
 	}
 	if f.Forecast != nil {
 		out = append(out, "   "+t.muted.render(cell("Clears in", labelW))+formatForecast(*f.Forecast))
+	}
+	if f.Proof != nil {
+		out = append(out, "   "+t.muted.render(cell("Proof", labelW))+formatFlowProof(*f.Proof, t))
 	}
 	return out
 }
@@ -935,6 +940,85 @@ func formatDistLine(d stats.Dist, includeMax bool, t theme) string {
 		parts = append(parts, t.muted.render(formatInt(d.Unknown)+" unknown"))
 	}
 	return strings.Join(parts, "   ")
+}
+
+var sparklineGlyphs = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+
+// renderSparkline renders normalized [0, 1] values as an inline Unicode block
+// sparkline, using '·' for nil (empty or underivable) buckets. It remains
+// legible under NO_COLOR and --high-contrast.
+func renderSparkline(values []*float64, style, muted paint) string {
+	if len(values) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, v := range values {
+		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+			b.WriteString(muted.render("·"))
+			continue
+		}
+		clamped := max(0.0, min(1.0, *v))
+		idx := int(math.Round(clamped * float64(len(sparklineGlyphs)-1)))
+		b.WriteString(style.render(string(sparklineGlyphs[idx])))
+	}
+	return b.String()
+}
+
+func formatFlowProof(p stats.FlowProof, t theme) string {
+	ran := sumInts(p.Observed.Ran)
+	total := ran + sumInts(p.Observed.Claimed) + sumInts(p.Observed.Missing)
+	ranStr := t.muted.render("ran") + " " + t.muted.render("—")
+	if total > 0 && p.Observed.Share != nil {
+		ranStr = t.muted.render("ran") + " " + fmt.Sprintf("%d%% (%s/%s)", int(math.Round(*p.Observed.Share*100)), formatInt(ran), formatInt(total))
+	}
+
+	unknown := sumInts(p.Proved.Unknown)
+	of := sumInts(p.Proved.Of)
+	var provedStr string
+	if of > 0 && p.Proved.Share != nil {
+		provedStr = t.muted.render("proved") + " " + fmt.Sprintf("%d%%", int(math.Round(*p.Proved.Share*100)))
+		if unknown > 0 {
+			provedStr += " " + t.muted.render(fmt.Sprintf("(%s unknown)", formatInt(unknown)))
+		}
+		if p.Proved.Status == stats.StatusPartial {
+			provedStr += " " + t.yellow.render("partial")
+		}
+	} else {
+		switch {
+		case p.Proved.Status == stats.StatusPartial:
+			provedStr = t.muted.render("proved") + " " + t.yellow.render("partial")
+		case unknown > 0:
+			provedStr = t.muted.render("proved") + " " + t.muted.render(fmt.Sprintf("— (%s unknown)", formatInt(unknown)))
+		default:
+			provedStr = t.muted.render("proved") + " " + t.muted.render("—")
+		}
+	}
+
+	buckets := max(len(p.Proved.Of), len(p.Observed.Ran))
+	vals := make([]*float64, buckets)
+	if of > 0 {
+		for i := range buckets {
+			denom := sliceAt(p.Proved.Of, i)
+			if denom > 0 {
+				s := float64(sliceAt(p.Proved.Current, i)) / float64(denom)
+				vals[i] = &s
+			}
+		}
+	} else {
+		for i := range buckets {
+			r := sliceAt(p.Observed.Ran, i)
+			denom := r + sliceAt(p.Observed.Claimed, i) + sliceAt(p.Observed.Missing, i)
+			if denom > 0 {
+				s := float64(r) / float64(denom)
+				vals[i] = &s
+			}
+		}
+	}
+	spark := renderSparkline(vals, t.accent, t.muted)
+	if spark == "" {
+		return ranStr + "   " + provedStr
+	}
+	return ranStr + "   " + provedStr + "   " + spark
 }
 
 func formatForecast(f stats.FlowForecast) string {
