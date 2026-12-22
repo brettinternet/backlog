@@ -104,14 +104,21 @@ spaces.
   failing or cancelled panel never fails the command. An `unavailable` panel
   carries only `status` and `reason`.
 - `reviews` reports per-forge pull request counts (opened, merged, closed
-  unmerged per bucket), first-review and merge time distributions measured from
-  the later of opened and last marked ready, unreviewed open non-draft pull
-  requests, per-reviewer activity and waiting requests (sorted by reviewed), and
-  per-author counts and median merge time (sorted by opened). On GitHub it runs
-  a demand-gated, incremental, single-flight read with a bounded wait, returning
-  `partial` during backfill and `stale` with cached rows after a failed refresh.
-  On GitLab it reports list-derived numbers and `partial` for reviewers with a
-  reason.
+  unmerged per bucket, plus `bot` window totals `{opened, merged, closedUnmerged}`),
+  first-review and merge time distributions measured from the later of opened
+  and last marked ready, merged pull request `size` distribution (`additions +
+  deletions` at p50/p85), review rework share (`changesRequested`: `{count, of}`
+  on merged pull requests with review-stats rows loaded, omitted when `of` is 0),
+  unreviewed open non-draft pull requests (`unreviewed`) alongside `openHealth`
+  (`unreviewed`, `approvedWaitingMerge`, `changesRequested`, `failingChecks`,
+  `draft`) derived from cached pull requests with zero extra forge requests,
+  per-reviewer activity and waiting requests (sorted by reviewed), and
+  per-author `open`, `opened`, `merged`, median `merge` time, and median merged
+  `sizeP50` (sorted by opened descending, never by lines). Bots remain listed
+  and marked `bot` in both tables. On GitHub it runs a demand-gated,
+  incremental, single-flight read with a bounded wait, returning `partial`
+  during backfill and `stale` with cached rows after a failed refresh. On GitLab
+  it reports list-derived numbers and `partial` for reviewers with a reason.
 - `activity` reads each repository's default branch with one bounded
   `git log --no-merges --numstat` in the D43 Git environment (bounded to the
   window and 20,000 commits), cached in the disposable XDG cache by repository

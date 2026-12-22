@@ -467,6 +467,9 @@ func renderReviewsPanel(w stats.Window, r stats.ReviewsPanel, width int, wide bo
 		summary := ""
 		if status == stats.StatusOK || status == "" {
 			summary = formatInt(sumInts(forge.Merged)) + " merged"
+			if forge.Bot != nil && forge.Bot.Merged > 0 {
+				summary += " (" + formatInt(forge.Bot.Merged) + " bot)"
+			}
 		}
 		lines = append(lines, panelHeaderLine("Reviews", forge.Name, status, reason, summary, width, t))
 		if status == stats.StatusUnavailable {
@@ -524,6 +527,14 @@ func renderReviewMetrics(forge stats.ForgeStats, t theme) []string {
 	if forge.Merge != nil {
 		out = append(out, "   "+t.muted.render(cell("Merge", labelW))+formatDistLine(*forge.Merge, false, t))
 	}
+	if forge.Size != nil && (forge.Size.N > 0 || forge.Size.Unknown > 0) {
+		out = append(out, "   "+t.muted.render(cell("PR size", labelW))+formatSizeDistLine(*forge.Size, t))
+	}
+	if forge.ChangesRequested != nil && forge.ChangesRequested.Of > 0 {
+		pct := float64(forge.ChangesRequested.Count) * 100 / float64(forge.ChangesRequested.Of)
+		val := fmt.Sprintf("%s of %s (%.0f%%)", formatInt(forge.ChangesRequested.Count), formatInt(forge.ChangesRequested.Of), pct)
+		out = append(out, "   "+t.muted.render(cell("Changes req", labelW))+val)
+	}
 	if forge.Unreviewed != nil {
 		val := formatInt(forge.Unreviewed.Count) + " open"
 		if forge.Unreviewed.Oldest != nil && forge.Unreviewed.Count > 0 {
@@ -531,10 +542,60 @@ func renderReviewMetrics(forge stats.ForgeStats, t theme) []string {
 		}
 		out = append(out, "   "+t.muted.render(cell("Unreviewed", labelW))+val)
 	}
+	if summary := formatOpenHealthSummary(forge.OpenHealth, forge.Unreviewed == nil); summary != "" {
+		out = append(out, "   "+t.muted.render(cell("Open PRs", labelW))+summary)
+	}
 	if len(forge.ClosedUnmerged) > 0 {
-		out = append(out, "   "+t.muted.render(cell("Closed unmerged", labelW))+formatInt(sumInts(forge.ClosedUnmerged)))
+		val := formatInt(sumInts(forge.ClosedUnmerged))
+		if forge.Bot != nil && forge.Bot.ClosedUnmerged > 0 {
+			val += " (" + formatInt(forge.Bot.ClosedUnmerged) + " bot)"
+		}
+		out = append(out, "   "+t.muted.render(cell("Closed unmerged", labelW))+val)
 	}
 	return out
+}
+
+func formatSizeDistLine(d stats.Dist, t theme) string {
+	if d.N == 0 {
+		if d.Unknown > 0 {
+			return t.muted.render(fmt.Sprintf("—  %s unknown", formatInt(d.Unknown)))
+		}
+		return t.muted.render("—")
+	}
+	parts := []string{}
+	if d.P50 != nil {
+		parts = append(parts, t.muted.render("p50")+" "+formatInt(int(*d.P50)))
+	}
+	if d.P85 != nil {
+		parts = append(parts, t.muted.render("p85")+" "+formatInt(int(*d.P85))+" "+t.muted.render("lines"))
+	}
+	if d.Unknown > 0 {
+		parts = append(parts, t.muted.render(formatInt(d.Unknown)+" unknown"))
+	}
+	return strings.Join(parts, "   ")
+}
+
+func formatOpenHealthSummary(h *stats.OpenPRHealth, includeUnreviewed bool) string {
+	if h == nil {
+		return ""
+	}
+	var parts []string
+	if includeUnreviewed && h.Unreviewed > 0 {
+		parts = append(parts, formatInt(h.Unreviewed)+" unreviewed")
+	}
+	if h.ApprovedWaitingMerge > 0 {
+		parts = append(parts, formatInt(h.ApprovedWaitingMerge)+" approved")
+	}
+	if h.ChangesRequested > 0 {
+		parts = append(parts, formatInt(h.ChangesRequested)+" changes")
+	}
+	if h.FailingChecks > 0 {
+		parts = append(parts, formatInt(h.FailingChecks)+" failing")
+	}
+	if h.Draft > 0 {
+		parts = append(parts, formatInt(h.Draft)+" draft")
+	}
+	return strings.Join(parts, " · ")
 }
 
 func renderReviewerTable(reviewers []stats.ReviewerStats, width int, t theme) []string {
@@ -589,14 +650,18 @@ func renderAuthorTable(authors []stats.AuthorStats, t theme) []string {
 	}
 	const nameW = 16
 	out := make([]string, 0, len(authors)+1)
-	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Opened", 6)+"  "+padLeft("Merged", 6)+"  "+padLeft("Merge", 6)))
+	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Open", 4)+"  "+padLeft("Opened", 6)+"  "+padLeft("Merged", 6)+"  "+padLeft("Merge", 6)+"  "+padLeft("Size", 7)))
 	for _, a := range authors {
 		name := formatPersonLabel(a.Login, a.Me, a.Bot, nameW, t)
 		mg := "—"
 		if a.Merge != nil {
 			mg = stats.FormatDuration(*a.Merge)
 		}
-		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Opened), 6)+"  "+padLeft(formatInt(a.Merged), 6)+"  "+padLeft(mg, 6))
+		sz := "—"
+		if a.SizeP50 != nil {
+			sz = formatInt(int(*a.SizeP50))
+		}
+		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Open), 4)+"  "+padLeft(formatInt(a.Opened), 6)+"  "+padLeft(formatInt(a.Merged), 6)+"  "+padLeft(mg, 6)+"  "+padLeft(sz, 7))
 	}
 	return out
 }

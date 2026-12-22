@@ -60,15 +60,19 @@ One block per forge. "Start" for a pull request is the later of when it was open
 | Metric | Definition |
 | --- | --- |
 | Opened, merged, closed unmerged | Pull requests by `created`, `merged`, and `closed` time per bucket. |
+| Bot volume (`bot`) | Window totals (`opened`, `merged`, `closedUnmerged`) for pull requests authored by a bot (`Bot == true`). Surfaced on summary and closed-unmerged lines when non-zero; bots stay listed and marked `bot` in the Reviewer and Author tables. |
 | First review | Start to the first submitted review by anyone but the author, for pull requests first reviewed in the window. |
 | Merge | Start to merged, for pull requests merged in the window. |
+| PR size (`size`) | Nearest-rank `p50` and `p85` of `additions + deletions` across pull requests merged in the window. A merged pull request present only in `.review-stats.json` (absent from `.pulls.json`) counts in `unknown`; a genuine 0-line pull request from `.pulls.json` counts as 0. |
+| Changes req (`changesRequested`) | Share (`{count, of}`) of pull requests merged in the window with review-stats rows loaded that received at least one non-pending `CHANGES_REQUESTED` review from someone other than the author. Omitted when `of` is 0. |
 | Unreviewed | Open, non-draft pull requests with no review from a person other than the author: the count and the oldest's age since its start. A bot's review doesn't clear it. |
+| Open PRs (`openHealth`) | Currently open pull requests from cached `PullRequest` state: `unreviewed` (matching `unreviewed.count`), `approvedWaitingMerge` (`review == "approved"`, non-draft), `changesRequested` (`review == "changes"` / `"changes_requested"`, non-draft), `failingChecks` (`checks == "failing"`, non-draft), and `draft` (`draft == true`). Zero counts are omitted in text/TUI. |
 | Reviewer: reviewed | Distinct pull requests by others on which the person submitted a review in the window. |
 | Reviewer: approved, changes | Reviews submitted in the window with that state. |
 | Reviewer: comments | Review comments (each review's comment count) plus conversation comments, on others' pull requests, in the window. |
 | Reviewer: first review | Median of start to that reviewer's first review on each pull request. |
 | Reviewer: waiting on them | Open pull requests that currently request their review: the count and the oldest's age since its start. A team request lists the team. |
-| Author: opened, merged, merge | Pull requests the person opened and merged in the window, and their median start-to-merge time. |
+| Author: open, opened, merged, merge, size | Currently open pull requests (draft and non-draft), pull requests opened and merged in the window, median start-to-merge time, and median merged size (`sizeP50`, lines changed). Lines are a size signal and never a sort key. |
 
 Reviewers sort by pull requests reviewed, authors by pull requests opened. Bots are listed and marked `bot`. The viewer's row is marked `me` (D11). Pending reviews are ignored. Nothing a person does on their own pull request counts as review.
 
@@ -155,9 +159,11 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
 
    Week to     Opened              Merged               First review     p50  5h   p85  2d
    Nov 30      ██████        12    █████         10     Merge            p50  1d   p85  4d
-   Dec  7      ████           8    ████▌          9     Unreviewed       5 open · oldest 6d
-   Dec 14      ███████▌      15    ██████        12     Closed unmerged  3
-   Dec 21      ███▌           7    ████████      16
+   Dec  7      ████           8    ████▌          9     PR size          p50 142   p85 680 lines
+   Dec 14      ███████▌      15    ██████        12     Changes req      9 of 47 (19%)
+   Dec 21      ███▌           7    ████████      16     Unreviewed       5 open · oldest 6d
+                                                        Open PRs         2 approved · 1 changes · 3 failing · 4 draft
+                                                        Closed unmerged  22 (21 bot)
 
    Reviewer          Reviewed  Approved  Changes  Comments  First review  Waiting on them
    review-bot  bot         52         0        0       140            2m
@@ -165,10 +171,11 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
    bob  me                 18        15        2        31            9h           7 · 6d
    carol                    4         4        0         3            2d           5 · 4d
 
-   Author            Opened  Merged  Merge
-   bob  me               22      24     1d
-   dana                  14      15     2d
-   alice                  6       8     4h
+   Author            Open  Opened  Merged   Merge     Size
+   bob  me              2      22      24      1d      184
+   dependabot  bot      1      18       3      4h       12
+   dana                 3      14      15      2d      420
+   alice                0       6       8      4h       96
 
  Activity · main                                                                       186 commits
 
@@ -218,13 +225,17 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
     "status": "partial", "reason": "read 120 of 340 pull requests",
     "forges": [{
       "name": "github acme/app",
-      "opened": [12, 8, 15, 7], "merged": [10, 9, 12, 16], "closedUnmerged": [1, 0, 2, 0],
+      "opened": [12, 8, 15, 7], "merged": [10, 9, 12, 16], "closedUnmerged": [8, 4, 7, 3],
       "firstReview": {"p50": 18000, "p85": 172800, "n": 44, "unknown": 0},
       "merge": {"p50": 86400, "p85": 345600, "n": 47, "unknown": 0},
+      "size": {"p50": 142, "p85": 680, "n": 47, "unknown": 0},
+      "changesRequested": {"count": 9, "of": 47},
       "unreviewed": {"count": 5, "oldest": 518400},
+      "openHealth": {"unreviewed": 5, "approvedWaitingMerge": 2, "changesRequested": 1, "failingChecks": 3, "draft": 4},
+      "bot": {"opened": 24, "merged": 3, "closedUnmerged": 21},
       "reviewers": [{"login": "alice", "reviewed": 41, "approved": 33, "changesRequested": 6,
                      "comments": 87, "firstReview": 10800, "waiting": {"count": 2, "oldest": 86400}}],
-      "authors": [{"login": "bob", "me": true, "opened": 22, "merged": 24, "merge": 86400}]
+      "authors": [{"login": "bob", "me": true, "open": 2, "opened": 22, "merged": 24, "merge": 86400, "sizeP50": 184}]
     }]
   },
   "activity": {
@@ -246,4 +257,4 @@ A panel that isn't `ok` carries `reason`. An `unavailable` panel carries only `s
 
 ## Not included
 
-Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: proof trends (`BL-244`), Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Reviews depth (`BL-250`), Activity depth including excluding generated paths from line counts (`BL-251`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
+Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: proof trends (`BL-244`), Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Activity depth including excluding generated paths from line counts (`BL-251`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.

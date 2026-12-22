@@ -200,8 +200,11 @@ changing what list, board, or tree see. Native and Backlog.md status timelines
 read from Git on the worker (never the update loop) and cache by HEAD commit;
 Flow shows `partial` while the first read runs or when a read hits its one-year,
 20,000-commit, or deadline bound. The Reviews panel renders immediately from
-cached inputs on the first frame and runs its demand-gated forge backfill in the
-background only while a stats layout is showing, updating live as pages arrive.
+cached inputs on the first frame (showing PR size, review rework share, open PR
+health, bot volume on summary and closed-unmerged lines, and Author `Open` and
+`Size` columns while keeping bots listed and marked `bot` in tables) and runs
+its demand-gated forge backfill in the background only while a stats layout is
+showing, updating live as pages arrive.
 The Activity panel reads each repository's default branch on the worker with
 one bounded, incremental, head-cached `git log --no-merges --numstat` (never on
 the update loop and never delaying the first frame), naming the branch in its
