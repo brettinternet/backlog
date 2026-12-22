@@ -47,7 +47,7 @@ by the configured source IDs and types for `source:` filters.
 | `create` | `title`, and optional `status`, `type`, `priority`, `description`, `criteria`, `assignees`, `labels`, `milestone`, `due`, `parent`, `blocked_by`, `refs`, `source`, `sprint` | `bl new` |
 | `update` | `id`, `version`, and `fields`, `operation: archive\|unarchive`, `operation: replace_section` with `section` and `text`, or `operation: move` with `before` or `after`; `session`, `run`, `agent`, `agentSession` | `bl set`, `bl archive`, `bl edit --section`, `bl move` |
 | `append` | `id`, `version`, `kind` (`note`\|`comment`\|`handoff`), `text`, `author`; `session`, `agent`, `agentSession` | `bl note`, `bl comment`, `bl handoff` |
-| `criteria` | `id`, `version`, `operation` (`check`\|`uncheck`\|`add`\|`set`\|`remove`), `index`, `text`, `evidence`, `list` (`criteria`\|`dod`) | `bl ac` |
+| `criteria` | `id`, `version`, `operation` (`check`\|`uncheck`\|`add`\|`set`\|`remove`), `index`, `text`, `evidence`, `commit`, `list` (`criteria`\|`dod`) | `bl ac` (no command run) |
 | `action` | `name`, `id`, `confirm`, `dryRun` | `bl action` |
 | `events` | `since`, `query`, `limit` (0 or omitted: 100) | `bl events --since` (no follow) |
 | `history` | `id`, `limit` (0 or omitted: all), `cursor` | `bl history` |
@@ -59,7 +59,7 @@ by the configured source IDs and types for `source:` filters.
 
 ```json
 {"name":"update","arguments":{"id":"12","version":"VERSION","fields":{"status":"in-progress","labels+":["bug"]}}}
-{"name":"criteria","arguments":{"id":"12","version":"VERSION","operation":"check","index":1,"evidence":"go test ./... passed"}}
+{"name":"criteria","arguments":{"id":"12","version":"VERSION","operation":"check","index":1,"evidence":"tour step 4","commit":"3ff4dea0c1b2"}}
 ```
 
 - `version` is optional on writes; a stale one returns `conflict` and writes
@@ -73,7 +73,10 @@ by the configured source IDs and types for `source:` filters.
   `tourRequest`; under `require`, done is refused until each matching change
   has a tour for its head.
 - `criteria` changes acceptance criteria unless `list` is `dod`. `set` rewords
-  the entry at `index` to `text`, keeping its check state and evidence.
+  the entry at `index` to `text`, keeping its check state and evidence. `commit`
+  (12 to 64 lowercase hex, canonicalized to 12 characters) writes
+  `claimed COMMIT: EVIDENCE` on `check` when `evidence` is also given, and fails
+  with `usage` otherwise; MCP never runs commands ([proof.md](proof.md#recording)).
 - Editable sections: `description`, `criteria`, `dod`, `plan`, `notes`,
   `summary`.
 - `operation: "move"` places the item just before or after another item of
@@ -143,7 +146,8 @@ validator and 1 MiB limit, and giving both is refused. With neither it returns
 for `change`, or for the only linked change with one, and returns `item`,
 `change`, and `removed`, like `bl tour ID --remove --json`.
 
-`show` returns `item`, `metadata`, `sections`, `criteria`, `dod`, and, with
+`show` returns `item`, `metadata`, `sections`, `criteria`, `dod` (each entry
+including `proof` when `evidence` is nonempty), and, with
 coordination, `resource`, `claims`, and `claimsError`, plus `sessions` with
 their live [`contact`](cli.md#contact), like `bl show --json`. Passing `section`
 returns only that section in `sections` and skips claim and session lookups,

@@ -255,6 +255,7 @@ type CriteriaArgs struct {
 	Index     int    `json:"index,omitempty"`
 	Text      string `json:"text,omitempty"`
 	Evidence  string `json:"evidence,omitempty"`
+	Commit    string `json:"commit,omitempty" jsonschema:"12 to 64 lowercase hex commit ID recorded as claimed COMMIT: EVIDENCE"`
 	List      string `json:"list,omitempty" jsonschema:"criteria (default) or dod"`
 }
 
@@ -828,11 +829,20 @@ func (s *Server) criteria(ctx context.Context, _ *mcp.CallToolRequest, args Crit
 	if op != model.AddCriterion && args.Index < 1 {
 		return failed[any]("usage", "criterion index must be positive")
 	}
+	if args.Commit != "" {
+		if op != model.CheckCriterion || args.Evidence == "" {
+			return failed[any]("usage", "commit requires check and evidence")
+		}
+		if !model.IsCommitHex(args.Commit) {
+			return failed[any]("usage", "commit must be 12 to 64 lowercase hex digits")
+		}
+	}
 	if args.Evidence != "" {
 		if op != model.CheckCriterion || strings.TrimSpace(args.Evidence) == "" || strings.ContainsAny(args.Evidence, "\r\n") {
 			return failed[any]("usage", "evidence requires check and single-line text")
 		}
-		m.Evidence = &args.Evidence
+		v := model.FormatClaimedEvidence(args.Commit, args.Evidence)
+		m.Evidence = &v
 	}
 	updated, err := engine.ApplyWrite(ctx, s.cfg, model.Mutation{Op: model.Batch, Ref: item.Ref, ExpectedVersion: version, Changes: []model.Mutation{m}})
 	if err != nil {

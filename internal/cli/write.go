@@ -16,6 +16,7 @@ import (
 	"github.com/brettinternet/backlog/internal/editor"
 	"github.com/brettinternet/backlog/internal/engine"
 	"github.com/brettinternet/backlog/internal/format"
+	"github.com/brettinternet/backlog/internal/git"
 	"github.com/brettinternet/backlog/internal/itemjson"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
@@ -31,7 +32,8 @@ type writeOutcome struct {
 	Transition *engine.TransitionResult `json:"transition,omitempty"`
 	// TourRequest asks for tours of the item's changes under tours.mode
 	// suggest (design.md D43).
-	TourRequest string `json:"tourRequest,omitempty"`
+	TourRequest string     `json:"tourRequest,omitempty"`
+	Stamp       *git.Stamp `json:"stamp,omitempty"`
 }
 
 // handoffData reports a recorded handoff: its event and, under
@@ -64,7 +66,7 @@ func writeUsage(message string) error { return &Error{Reason: "usage", Message: 
 
 // WriteOptionNames reports the actual flags on CLI write commands for adapter parity checks.
 func WriteOptionNames() map[string][]string {
-	commands := writeCommands(new(string), strings.NewReader(""), io.Discard, io.Discard)
+	commands := writeCommands(new(string), nil, nil, strings.NewReader(""), io.Discard, io.Discard)
 	out := make(map[string][]string, len(commands))
 	for _, command := range commands {
 		for _, flag := range command.Flags {
@@ -76,7 +78,7 @@ func WriteOptionNames() map[string][]string {
 
 var sectionNames = map[string]string{"description": "Description", "criteria": "Acceptance criteria", "dod": "Definition of done", "plan": "Plan", "notes": "Notes", "summary": "Summary"}
 
-func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urfave.Command {
+func writeCommands(directory *string, rawArgs []string, valueFlags map[string]bool, in io.Reader, out, errOut io.Writer) []*urfave.Command {
 	flag := func() []urfave.Flag {
 		return []urfave.Flag{&urfave.StringFlag{Name: "if-version", Usage: "Fail unless the item is still at `VERSION`"}}
 	}
@@ -87,7 +89,7 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		data, err := io.ReadAll(in)
 		return string(data), err
 	}
-	batch := func(ctx context.Context, cmd *urfave.Command, cfg project.Config, ids []string, changes []model.Mutation) error {
+	batchWithStamp := func(ctx context.Context, cmd *urfave.Command, cfg project.Config, ids []string, changes []model.Mutation, stamp *git.Stamp) error {
 		if len(ids) == 0 {
 			return writeUsage(cmd.Name + " requires an ID")
 		}
@@ -149,6 +151,7 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 			} else {
 				summary := itemjson.NewSummary(item)
 				outcome.Item = &summary
+				outcome.Stamp = stamp
 				if cmd.Name == "done" {
 					outcome.TourRequest = engine.TourSuggestion(ctx, cfg, item.Ref)
 				}
@@ -171,6 +174,7 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 					if r.TourRequest != "" {
 						fmt.Fprintln(errOut, "bl: "+r.TourRequest)
 					}
+					warnStampOmitted(errOut, r.Stamp)
 				} else if len(data.Outcomes) > 1 {
 					// A single failure is reported once, on stderr.
 					if err := writeLine(out, r.ID+": "+r.Error.Message); err != nil {
@@ -188,6 +192,9 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 			return success(out, cmd.Name, data)
 		}
 		return nil
+	}
+	batch := func(ctx context.Context, cmd *urfave.Command, cfg project.Config, ids []string, changes []model.Mutation) error {
+		return batchWithStamp(ctx, cmd, cfg, ids, changes, nil)
 	}
 	commands := []*urfave.Command{}
 	// Criteria are prose, so a comma must not split one --ac into several.
@@ -502,8 +509,20 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		}
 		return writeLine(out, line)
 	}})
-	commands = append(commands, &urfave.Command{Name: "ac", Usage: "Check, uncheck, add, reword, or remove acceptance criteria or definition of done", ArgsUsage: "ID (check|uncheck N... | add TEXT | set N TEXT | rm N)", Description: acHelp, Flags: append([]urfave.Flag{&urfave.StringFlag{Name: "evidence", Aliases: []string{"e"}, Usage: "Record `TEXT` as evidence when checking one criterion"}, &urfave.BoolFlag{Name: "dod", Usage: "Change definition-of-done items instead of acceptance criteria"}}, flag()...), Action: func(ctx context.Context, cmd *urfave.Command) error {
+	commands = append(commands, &urfave.Command{Name: "ac", Usage: "Check, uncheck, add, reword, or remove acceptance criteria or definition of done", ArgsUsage: "ID (check|uncheck N... [-- COMMAND [ARG...]] | add TEXT | set N TEXT | rm N)", Description: acHelp, Flags: append([]urfave.Flag{&urfave.StringFlag{Name: "evidence", Aliases: []string{"e"}, Usage: "Record `TEXT` as evidence (or note with -- COMMAND) when checking"}, &urfave.BoolFlag{Name: "dod", Usage: "Change definition-of-done items instead of acceptance criteria"}}, flag()...), Action: func(ctx context.Context, cmd *urfave.Command) error {
+		rawAfter, hasDashDash := dashDashArgs(rawArgs, valueFlags)
 		args := cmd.Args().Slice()
+		var runArgv []string
+		if hasDashDash {
+			if len(rawAfter) == 0 {
+				return writeUsage("ac -- requires a command")
+			}
+			if len(args) < len(rawAfter) {
+				return writeUsage("ac requires ID, check, index, and -- COMMAND")
+			}
+			runArgv = rawAfter
+			args = args[:len(args)-len(rawAfter)]
+		}
 		if len(args) < 3 {
 			return writeUsage("ac requires ID, check|uncheck|add|set|rm, and text or index")
 		}
@@ -512,8 +531,20 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 		if !ok {
 			return writeUsage("ac operation must be check, uncheck, add, set, or rm")
 		}
-		if cmd.IsSet("evidence") && (op != model.CheckCriterion || len(args) != 3 || strings.TrimSpace(cmd.String("evidence")) == "" || strings.ContainsAny(cmd.String("evidence"), "\r\n")) {
-			return writeUsage("--evidence requires check with exactly one index and nonempty single-line text")
+		if hasDashDash && op != model.CheckCriterion {
+			return writeUsage("-- COMMAND requires ac check")
+		}
+		if cmd.IsSet("evidence") {
+			ev := cmd.String("evidence")
+			if op != model.CheckCriterion || strings.TrimSpace(ev) == "" || strings.ContainsAny(ev, "\r\n") {
+				return writeUsage("--evidence requires check with nonempty single-line text")
+			}
+			if !hasDashDash && len(args) != 3 {
+				return writeUsage("--evidence requires check with exactly one index and nonempty single-line text")
+			}
+		}
+		if cmd.IsSet("if-version") && cmd.String("if-version") == "" {
+			return writeUsage("--if-version requires exactly one ID and a nonempty version")
 		}
 		section := "Acceptance criteria"
 		if cmd.Bool("dod") {
@@ -545,17 +576,62 @@ func writeCommands(directory *string, in io.Reader, out, errOut io.Writer) []*ur
 				if err != nil || n < 1 {
 					return writeUsage("criterion indices must be positive integers")
 				}
-				m := model.Mutation{Op: op, Section: section, Index: n}
-				if cmd.IsSet("evidence") {
-					v := cmd.String("evidence")
-					m.Evidence = &v
-				}
-				changes = append(changes, m)
+				changes = append(changes, model.Mutation{Op: op, Section: section, Index: n})
 			}
 		}
 		cfg, err := loadConfig(cmd, *directory)
 		if err != nil {
 			return err
+		}
+		if hasDashDash {
+			quoted, err := model.QuoteCommand(runArgv)
+			if err != nil {
+				return &Error{Reason: "rejected", Message: err.Error()}
+			}
+			id := args[0]
+			if resolved, err := itemID(ctx, cfg, id); err == nil {
+				id = resolved
+			}
+			item, err := writeItem(ctx, cfg, id)
+			if err != nil {
+				return writeError(err)
+			}
+			if cmd.IsSet("if-version") && cmd.String("if-version") != item.Version {
+				return &Error{Reason: "conflict", Message: "expected version does not match current content"}
+			}
+			checkMut := model.Mutation{Op: model.Batch, Ref: item.Ref, Changes: changes}
+			if len(changes) == 1 {
+				checkMut = changes[0]
+				checkMut.Ref = item.Ref
+			}
+			if err := engine.ValidateWrite(ctx, cfg, checkMut); err != nil {
+				return writeError(err)
+			}
+			entries := item.Criteria
+			if cmd.Bool("dod") {
+				entries = item.DoD
+			}
+			for _, m := range changes {
+				if m.Index < 1 || m.Index > len(entries) {
+					return &Error{Reason: "rejected", Message: fmt.Sprintf("criterion index %d out of range (1..%d)", m.Index, len(entries))}
+				}
+			}
+			preHead := git.Head(cfg.Discovery)
+			if runErr := runEvidenceCommand(ctx, *directory, runArgv, quoted, errOut); runErr != nil {
+				return runErr
+			}
+			stamp := git.CheckRunStamp(ctx, cfg.Discovery, projectItemDirs(cfg), preHead)
+			ev := model.FormatRanEvidence(stamp.Commit, quoted, cmd.String("evidence"))
+			for i := range changes {
+				changes[i].Evidence = &ev
+			}
+			return batchWithStamp(ctx, cmd, cfg, args[:1], changes, &stamp)
+		}
+		if op == model.CheckCriterion && cmd.IsSet("evidence") {
+			stamp := git.CheckStamp(ctx, cfg.Discovery, projectItemDirs(cfg))
+			ev := model.FormatClaimedEvidence(stamp.Commit, cmd.String("evidence"))
+			changes[0].Evidence = &ev
+			return batchWithStamp(ctx, cmd, cfg, args[:1], changes, &stamp)
 		}
 		return batch(ctx, cmd, cfg, args[:1], changes)
 	}})

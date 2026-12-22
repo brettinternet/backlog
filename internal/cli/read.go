@@ -242,7 +242,7 @@ func readCommands(directory *string, in io.Reader, out, errOut io.Writer) []*urf
 					return writeError(e)
 				}
 			}
-			detail := itemjson.Detail{Resource: resource, Item: itemjson.NewSummary(i), Metadata: itemjson.Metadata(i), Sections: sections, Criteria: i.Criteria, DoD: i.DoD}
+			detail := itemjson.Detail{Resource: resource, Item: itemjson.NewSummary(i), Metadata: itemjson.Metadata(i), Sections: sections, Criteria: itemjson.Criteria(i.Criteria), DoD: itemjson.Criteria(i.DoD)}
 			if section == "" {
 				detail.Claims, detail.ClaimsError = engine.ClaimHistory(ctx, c, resource)
 				detail.Sessions, detail.SessionsError = engine.ItemSessions(ctx, cfg, i, detail.Claims)
