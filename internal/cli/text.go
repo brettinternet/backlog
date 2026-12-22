@@ -543,13 +543,24 @@ func writeStats(out io.Writer, r stats.Report) error {
 					closedTotal += c
 				}
 				summary += fmt.Sprintf(" · %d closed", closedTotal)
+				if r.Flow.Previous != nil {
+					if d := formatStatsDelta(int64(closedTotal), int64(r.Flow.Previous.Closed)); d != "" {
+						summary += " " + d
+					}
+				}
 			}
 		}
 		panelHeader(flowTitle, summary)
 	}
-	writeDist := func(label string, d stats.Dist, includeMax bool) {
+	writeDist := func(label string, d stats.Dist, includeMax bool, prevP50 *int64) {
 		if d.N > 0 {
-			line := fmt.Sprintf("  %-12s  p50 %s  p85 %s", label, stats.FormatDuration(*d.P50), stats.FormatDuration(*d.P85))
+			p50Part := "p50 " + stats.FormatDuration(*d.P50)
+			if prevP50 != nil {
+				if delta := formatStatsDelta(*d.P50, *prevP50); delta != "" {
+					p50Part += " " + delta
+				}
+			}
+			line := fmt.Sprintf("  %-12s  %s  p85 %s", label, p50Part, stats.FormatDuration(*d.P85))
 			if includeMax && d.Max != nil {
 				line += "  oldest " + stats.FormatDuration(*d.Max)
 			}
@@ -573,7 +584,7 @@ func writeStats(out io.Writer, r stats.Report) error {
 				fmt.Fprintf(&b, "  %s  %d\n", pad(p.category(model.StatusCategory(st.Category), label), label, nameWidth), st.Count)
 			}
 		}
-		writeDist("Age of open", r.Flow.Open.Age, true)
+		writeDist("Age of open", r.Flow.Open.Age, true, nil)
 		if r.Flow.Open.Readiness != nil {
 			rd := *r.Flow.Open.Readiness
 			if rd.Ready+rd.Active+rd.Blocked+rd.HumanGated+rd.Waiting+rd.Unknown > 0 {
@@ -615,10 +626,18 @@ func writeStats(out io.Writer, r stats.Report) error {
 		}
 	}
 	if r.Flow.Lead != nil {
-		writeDist("Lead time", *r.Flow.Lead, false)
+		var prevP50 *int64
+		if r.Flow.Previous != nil {
+			prevP50 = r.Flow.Previous.LeadP50
+		}
+		writeDist("Lead time", *r.Flow.Lead, false, prevP50)
 	}
 	if r.Flow.Cycle != nil {
-		writeDist("Cycle time", *r.Flow.Cycle, false)
+		var prevP50 *int64
+		if r.Flow.Previous != nil {
+			prevP50 = r.Flow.Previous.CycleP50
+		}
+		writeDist("Cycle time", *r.Flow.Cycle, false, prevP50)
 	}
 	if r.Flow.PastP85 != nil {
 		fmt.Fprintf(&b, "  %-12s  %d active\n", "Past p85", *r.Flow.PastP85)
@@ -660,6 +679,12 @@ func writeStats(out io.Writer, r stats.Report) error {
 	if r.Flow.Proof != nil {
 		b.WriteString(formatCLIStatsProof(*r.Flow.Proof) + "\n")
 	}
+	if len(r.Flow.OpenSeries) > 0 {
+		fmt.Fprintf(&b, "  %-12s  %s\n", "Open trend", formatStatsTrend(r.Flow.OpenSeries))
+	}
+	if len(r.Flow.ActiveSeries) > 0 {
+		fmt.Fprintf(&b, "  %-12s  %s\n", "WIP trend", formatStatsTrend(r.Flow.ActiveSeries))
+	}
 	if len(r.Flow.InStatus) > 0 {
 		nameWidth := len("TIME IN STATUS")
 		for _, st := range r.Flow.InStatus {
@@ -679,10 +704,7 @@ func writeStats(out io.Writer, r stats.Report) error {
 		}
 	}
 	if len(r.Flow.Created) > 0 && len(r.Window.Buckets) == len(r.Flow.Created) {
-		col := "DAY"
-		if r.Window.Bucket == stats.BucketWeek {
-			col = "WEEK TO"
-		}
+		col := statsBucketColHeader(r.Window.Bucket)
 		hasClosed := len(r.Flow.Closed) == len(r.Window.Buckets)
 		hasCanceled := false
 		if len(r.Flow.Canceled) == len(r.Window.Buckets) {
@@ -785,8 +807,13 @@ func writeStats(out io.Writer, r stats.Report) error {
 					mergedTotal += n
 				}
 				right = fmt.Sprintf("%d merged", mergedTotal)
+				if forge.Previous != nil {
+					if d := formatStatsDelta(int64(mergedTotal), int64(forge.Previous.Merged)); d != "" {
+						right += " " + d
+					}
+				}
 				if forge.Bot != nil && forge.Bot.Merged > 0 {
-					right = fmt.Sprintf("%d merged (%d bot)", mergedTotal, forge.Bot.Merged)
+					right += fmt.Sprintf(" (%d bot)", forge.Bot.Merged)
 				}
 			}
 			panelHeader("Reviews · "+forge.Name, right)
@@ -794,10 +821,7 @@ func writeStats(out io.Writer, r stats.Report) error {
 				continue
 			}
 			if len(r.Window.Buckets) > 0 && len(r.Window.Buckets) == len(forge.Opened) {
-				col := "DAY"
-				if r.Window.Bucket == stats.BucketWeek {
-					col = "WEEK TO"
-				}
+				col := statsBucketColHeader(r.Window.Bucket)
 				fmt.Fprintf(&b, "  %-10s  %6s  %6s  %6s\n", col, "OPENED", "MERGED", "CLOSED")
 				for i, label := range r.Window.Buckets {
 					m, c := 0, 0
@@ -811,14 +835,26 @@ func writeStats(out io.Writer, r stats.Report) error {
 				}
 			}
 			if forge.FirstReview != nil && forge.FirstReview.N > 0 {
-				line := fmt.Sprintf("  First review     p50 %s  p85 %s", stats.FormatDuration(*forge.FirstReview.P50), stats.FormatDuration(*forge.FirstReview.P85))
+				p50Part := "p50 " + stats.FormatDuration(*forge.FirstReview.P50)
+				if forge.Previous != nil && forge.Previous.FirstReviewP50 != nil {
+					if d := formatStatsDelta(*forge.FirstReview.P50, *forge.Previous.FirstReviewP50); d != "" {
+						p50Part += " " + d
+					}
+				}
+				line := fmt.Sprintf("  First review     %s  p85 %s", p50Part, stats.FormatDuration(*forge.FirstReview.P85))
 				if forge.FirstReview.Unknown > 0 {
 					line += fmt.Sprintf("  %d unknown", forge.FirstReview.Unknown)
 				}
 				b.WriteString(line + "\n")
 			}
 			if forge.Merge != nil && forge.Merge.N > 0 {
-				line := fmt.Sprintf("  Merge            p50 %s  p85 %s", stats.FormatDuration(*forge.Merge.P50), stats.FormatDuration(*forge.Merge.P85))
+				p50Part := "p50 " + stats.FormatDuration(*forge.Merge.P50)
+				if forge.Previous != nil && forge.Previous.MergeP50 != nil {
+					if d := formatStatsDelta(*forge.Merge.P50, *forge.Previous.MergeP50); d != "" {
+						p50Part += " " + d
+					}
+				}
+				line := fmt.Sprintf("  Merge            %s  p85 %s", p50Part, stats.FormatDuration(*forge.Merge.P85))
 				if forge.Merge.Unknown > 0 {
 					line += fmt.Sprintf("  %d unknown", forge.Merge.Unknown)
 				}
@@ -943,13 +979,15 @@ func writeStats(out io.Writer, r stats.Report) error {
 					total += n
 				}
 				right = fmt.Sprintf("%d commits", total)
+				if repo.Previous != nil {
+					if d := formatStatsDelta(int64(total), int64(repo.Previous.Commits)); d != "" {
+						right += " " + d
+					}
+				}
 			}
 			panelHeader(title, right)
 			if len(r.Window.Buckets) > 0 && len(r.Window.Buckets) == len(repo.Commits) {
-				col := "DAY"
-				if r.Window.Bucket == stats.BucketWeek {
-					col = "WEEK TO"
-				}
+				col := statsBucketColHeader(r.Window.Bucket)
 				fmt.Fprintf(&b, "  %-10s  %7s  %7s  %7s\n", col, "COMMITS", "ADDED", "REMOVED")
 				for i, label := range r.Window.Buckets {
 					add, rem := 0, 0
@@ -1104,6 +1142,59 @@ func formatStatsDist(d stats.Dist) string {
 		line += fmt.Sprintf("  %d unknown", d.Unknown)
 	}
 	return line
+}
+
+func statsBucketColHeader(bucket string) string {
+	switch bucket {
+	case stats.BucketWeek:
+		return "WEEK TO"
+	case stats.BucketFourWeek:
+		return "4W TO"
+	default:
+		return "DAY"
+	}
+}
+
+func formatStatsDelta(cur, prev int64) string {
+	if prev <= 0 {
+		return ""
+	}
+	pct := int64(math.Round(float64(cur-prev) * 100 / float64(prev)))
+	if pct > 0 {
+		return fmt.Sprintf("(+%d%%)", pct)
+	}
+	return fmt.Sprintf("(%d%%)", pct)
+}
+
+func formatStatsTrend(series []int) string {
+	if len(series) == 0 {
+		return ""
+	}
+	blocks := []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+	minVal, maxVal := series[0], series[0]
+	for _, v := range series[1:] {
+		if v < minVal {
+			minVal = v
+		}
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	var spark strings.Builder
+	for _, v := range series {
+		var idx int
+		switch {
+		case maxVal == 0:
+			idx = 0
+		case minVal == maxVal:
+			idx = 3
+		default:
+			idx = ((v-minVal)*7 + (maxVal-minVal)/2) / (maxVal - minVal)
+			idx = max(0, min(7, idx))
+		}
+		spark.WriteRune(blocks[idx])
+	}
+	return fmt.Sprintf("%d → %d   %s", series[0], series[len(series)-1], spark.String())
 }
 
 func openHealthText(h *stats.OpenPRHealth, includeUnreviewed bool) string {

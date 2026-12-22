@@ -86,10 +86,25 @@ Computes read-only backlog stats over a time window ([stats.md](stats.md)).
 QUERY uses the [query language](query.md); multiple arguments are joined with
 spaces.
 
-- `--since` takes a positive duration (`7d`, `4w`, `12w`; default `4w`). Windows
-  of 14 days or less use calendar-day buckets; longer windows use seven-day
-  buckets ending today, extending back to the start of the oldest whole bucket
-  (`--since 30d` reports five weeks).
+- `--since` takes a positive duration (`7d`, `4w`, `12w`, `26w`, `1y`, `6mo`;
+  default `4w`). `y` is 52 weeks (364 days) and `mo` is 30 days, while
+  `bl events --since` keeps `m` as minutes. Windows of 14 days or less use
+  calendar-day buckets (`day`); windows of 15 to 112 days (`<= 16w`) use
+  seven-day buckets (`week`); longer windows use whole 28-day buckets (`4w`,
+  so `26w` reports 7 buckets and `1y` reports 13 buckets), ending today and
+  extending back to the start of the oldest whole bucket (`--since 30d` reports
+  five weeks). On `4w` buckets, Flow's `forecast` normalizes 28-day closed
+  counts to weekly rates.
+- Flow reports `openSeries` (open matched items at each bucket's `End`) and
+  `activeSeries` (active-category matched items on full timelines), aligned to
+  `window.buckets` and summed across workspace projects, rendered as `Open
+  trend` / `WIP trend` lines in text output.
+- When already-cached inputs cover the immediately preceding equal-length window
+  without exceeding bounds or truncation, `flow.previous` (`{closed, leadP50?,
+  cycleP50?}`), `reviews.forges[].previous` (`{merged, firstReviewP50?,
+  mergeP50?}`), and `activity.repos[].previous` (`{commits}`) report previous
+  figures and text output renders concise inline deltas (omitted when previous
+  is 0 or unavailable).
 - Flow ignores top-level workflow-state terms (`status:`, `category:`,
   `is:open`, `is:closed`, `is:ready`, `is:blocked`, `is:waiting`, `is:unknown`,
   `is:claimed`, `is:pending`, `claimed:`, negated or not) and applies all other
@@ -160,12 +175,16 @@ spaces.
   Git), mailmap-resolved `authors` keyed by email, shown by name, with
   `activeDays` (distinct local calendar days), `share` (`commits / total`), and
   per-bucket commit counts (`byBucket`), sorted by commits descending (never by
-  lines), with the viewer's `user.email` flagged `me`, and `areas` (top 6
+  lines), with the viewer's `user.email` flagged `me`, `areas` (top 6
   directories at depth ≤ 2, normalizing `--numstat` rename paths, sorted by
-  commits descending then path ascending). Truncated reads report `partial`;
-  projects without a Git repository or default branch report `unavailable`.
-- `agents` reads this host's event log once per request (`hooks.Log.VisitSince`,
-  starting no Worklease process) for matched items that transitioned into a
+  commits descending then path ascending), and `daily` per-day commit counts
+  aligned to local calendar dates from `window.since` to `window.until`.
+  Truncated reads report `partial`; projects without a Git repository or
+  default branch report `unavailable`.
+- `agents` reads this host's event log (`*.jsonl` segments, caching immutable
+  rotated segments by platform file identity, size, and schema in the disposable
+  XDG cache so repeated `26w`/`1y` reads parse only `current.jsonl`, starting
+  no Worklease process) for matched items that transitioned into a
   `done` category in the window: `host`, `closed`, `unknown`, `sessions`
   (`p50`, `p85`, `single`), `handedOver` (`count`, `of`; `claim.transferred`
   does not count as handed over), and `kinds` (`agent`, `closed`, `claimToDone`,

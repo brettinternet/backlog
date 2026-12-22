@@ -150,10 +150,10 @@ func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, stats.FlowInput
 	return snap, inputs
 }
 
-func benchmarkStats(b *testing.B, count int) {
+func benchmarkStats(b *testing.B, count int, dur time.Duration) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	snap, inputs := statsFixtureSnapshot(count, now)
-	w, err := stats.NewWindow(now, 12*7*24*time.Hour)
+	w, err := stats.NewWindow(now, dur)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -186,14 +186,20 @@ func benchmarkStats(b *testing.B, count int) {
 // loaded at 10k items over a 12-week window against the design.md §11 budget
 // (<= 30 ms).
 func BenchmarkStats10k(b *testing.B) {
-	benchmarkStats(b, 10000)
+	benchmarkStats(b, 10000, 12*7*24*time.Hour)
 }
 
 // BenchmarkStats50k measures cached stats aggregation with timelines and proof
 // loaded at 50k items over a 12-week window against the design.md §11 budget
 // (<= 80 ms).
 func BenchmarkStats50k(b *testing.B) {
-	benchmarkStats(b, 50000)
+	benchmarkStats(b, 50000, 12*7*24*time.Hour)
+}
+
+// BenchmarkStats50k1y measures cached stats aggregation with timelines loaded at
+// 50k items over a 1-year (13x4w) window.
+func BenchmarkStats50k1y(b *testing.B) {
+	benchmarkStats(b, 50000, 364*24*time.Hour)
 }
 
 func runGitBench(b *testing.B, dir string, at time.Time, args ...string) {

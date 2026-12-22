@@ -286,13 +286,14 @@ func snapshotToActivityInput(repo activityRepo, snap cache.ActivitySnapshot) sta
 		reason = snap.Reason
 	}
 	return stats.RepoActivityInput{
-		Name:        repo.name,
-		Branch:      repo.branch,
-		ViewerEmail: repo.viewerEmail,
-		Status:      status,
-		Reason:      reason,
-		Commits:     commits,
-		Exclude:     repo.exclude,
+		Name:         repo.name,
+		Branch:       repo.branch,
+		ViewerEmail:  repo.viewerEmail,
+		Status:       status,
+		Reason:       reason,
+		Commits:      commits,
+		Exclude:      repo.exclude,
+		CoveredSince: snap.Since,
 	}
 }
 

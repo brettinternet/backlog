@@ -47,6 +47,8 @@ type FlowSamples struct {
 	OpenByStatus       []StatusCount
 	OpenReadiness      FlowReadiness
 	OpenByPriority     [5]int
+	OpenSeries         []int
+	ActiveSeries       []int
 	AgeSamples         []int64
 	AgeUnknown         int
 	Created            []int
@@ -75,6 +77,10 @@ type FlowSamples struct {
 	ClosedByLabel      map[string]int
 	ReopenedCount      int
 	ReopenedOf         int
+	PrevCovered        bool
+	PrevClosed         int
+	PrevLeadSamples    []int64
+	PrevCycleSamples   []int64
 }
 
 const maxClosedLabels = 6
@@ -202,6 +208,8 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 	var reasons []string
 	proofPartial := false
 	var proofReasons []string
+	prev := w.Previous()
+	prevCovered := hasTimelines && len(prev.Bounds) > 0
 	if hasTimelines {
 		for _, st := range timelines {
 			if st.Full {
@@ -209,9 +217,13 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 			}
 			if st.Partial {
 				partial = true
+				prevCovered = false
 				if st.Reason != "" && !slices.Contains(reasons, st.Reason) {
 					reasons = append(reasons, st.Reason)
 				}
+			}
+			if !st.CoveredSince.IsZero() && prev.Since.Before(st.CoveredSince) {
+				prevCovered = false
 			}
 		}
 		if hasCriteriaSources && proofIn.Partial {
@@ -227,14 +239,20 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 	var undeclaredInStatus map[string]*StatusDistSamples
 	var noFullTimelineSources map[string]bool
 	created := make([]int, len(w.Bounds))
-	var closed, canceled []int
+	var closed, canceled, openSeries, activeSeries []int
 	var leadSamples, cycleSamples, activeAges []int64
 	var leadByBucket, cycleByBucket [][]int64
 	var proofRan, proofClaimed, proofMissing []int
 	var proofCurrent, proofOf, proofUnknown []int
+	var prevClosed int
+	var prevLeadSamples, prevCycleSamples []int64
 	if hasTimelines {
 		closed = make([]int, len(w.Bounds))
 		canceled = make([]int, len(w.Bounds))
+		openSeries = make([]int, len(w.Bounds))
+		if hasFullTimeline {
+			activeSeries = make([]int, len(w.Bounds))
+		}
 		leadSamples = make([]int64, 0, min(len(snap.Items), 1024))
 		cycleSamples = make([]int64, 0, min(len(snap.Items), 1024))
 		leadByBucket = make([][]int64, len(w.Bounds))
@@ -481,6 +499,20 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 				noFullTimelineSources[item.Ref.Source] = true
 			}
 			closedAt := item.Closed
+			if !item.Created.IsZero() {
+				closedUnknown := closedAt.IsZero() && (archived || !isOpenCategory(item.Category))
+				if !closedUnknown {
+					for b, bound := range w.Bounds {
+						if item.Created.After(bound.End) {
+							continue
+						}
+						if !closedAt.IsZero() && !closedAt.After(bound.End) {
+							continue
+						}
+						openSeries[b]++
+					}
+				}
+			}
 			if !closedAt.IsZero() && (archived || !isOpenCategory(item.Category)) {
 				if bucket := w.BucketIndex(closedAt); bucket >= 0 {
 					closed[bucket]++
@@ -512,6 +544,14 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 					}
 					recordClosedItem(item, hasCycle, cycleSec)
 					recordProof(item, bucket)
+				} else if prevCovered && prev.BucketIndex(closedAt) >= 0 {
+					prevClosed++
+					if !item.Created.IsZero() && !closedAt.Before(item.Created) {
+						prevLeadSamples = append(prevLeadSamples, int64(closedAt.Sub(item.Created)/time.Second))
+					}
+					if !item.Started.IsZero() && !closedAt.Before(item.Started) {
+						prevCycleSamples = append(prevCycleSamples, int64(closedAt.Sub(item.Started)/time.Second))
+					}
 				}
 			} else if item.Category == model.Done || item.Category == model.Canceled {
 				leadUnknown++
@@ -609,6 +649,40 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		if reopened {
 			reopenedCount++
 		}
+		if nTr == 0 {
+			if !srcTL.Partial && !archived && isOpenCategory(item.Category) {
+				isAct := item.Category == model.Active
+				for b, bound := range w.Bounds {
+					if !item.Created.IsZero() && item.Created.After(bound.End) {
+						continue
+					}
+					openSeries[b]++
+					if isAct && activeSeries != nil {
+						activeSeries[b]++
+					}
+				}
+			}
+		} else {
+			trIdx := 0
+			for b, bound := range w.Bounds {
+				if !item.Created.IsZero() && item.Created.After(bound.End) {
+					continue
+				}
+				for trIdx < nTr && !getTr(trIdx).Time.After(bound.End) {
+					trIdx++
+				}
+				if trIdx == 0 {
+					continue
+				}
+				cat := categoryOf(getTr(trIdx-1).Status, item)
+				if isOpenCategory(cat) {
+					openSeries[b]++
+					if cat == model.Active && activeSeries != nil {
+						activeSeries[b]++
+					}
+				}
+			}
+		}
 		if !firstClosedAt.IsZero() {
 			if bucket := w.BucketIndex(firstClosedAt); bucket >= 0 {
 				closed[bucket]++
@@ -635,6 +709,14 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 				}
 				recordClosedItem(item, hasCycle, cycleSec)
 				recordProof(item, bucket)
+			} else if prevCovered && prev.BucketIndex(firstClosedAt) >= 0 {
+				prevClosed++
+				if !item.Created.IsZero() && !firstClosedAt.Before(item.Created) {
+					prevLeadSamples = append(prevLeadSamples, int64(firstClosedAt.Sub(item.Created)/time.Second))
+				}
+				if !firstActiveAt.IsZero() && !firstClosedAt.Before(firstActiveAt) {
+					prevCycleSamples = append(prevCycleSamples, int64(firstClosedAt.Sub(firstActiveAt)/time.Second))
+				}
 			}
 		} else if item.Category == model.Done || item.Category == model.Canceled {
 			leadUnknown++
@@ -709,6 +791,8 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		OpenByStatus:       byStatus,
 		OpenReadiness:      openReadiness,
 		OpenByPriority:     openByPriority,
+		OpenSeries:         openSeries,
+		ActiveSeries:       activeSeries,
 		AgeSamples:         ages,
 		AgeUnknown:         ageUnknown,
 		Created:            created,
@@ -737,6 +821,10 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		ClosedByLabel:      closedByLabel,
 		ReopenedCount:      reopenedCount,
 		ReopenedOf:         reopenedOf,
+		PrevCovered:        prevCovered,
+		PrevClosed:         prevClosed,
+		PrevLeadSamples:    prevLeadSamples,
+		PrevCycleSamples:   prevCycleSamples,
 	}, nil
 }
 
@@ -859,8 +947,27 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 	cycle.ByBucket = ComputeBucketP50(samples.CycleByBucket)
 	panel.Closed = closed
 	panel.Canceled = canceled
+	panel.OpenSeries = samples.OpenSeries
+	if samples.HasFullTimeline {
+		panel.ActiveSeries = samples.ActiveSeries
+	}
 	panel.Lead = &lead
 	panel.Cycle = &cycle
+
+	if samples.PrevCovered {
+		fp := &FlowPrevious{Closed: samples.PrevClosed}
+		if len(samples.PrevLeadSamples) > 0 {
+			slices.Sort(samples.PrevLeadSamples)
+			p50 := NearestRank(samples.PrevLeadSamples, 50)
+			fp.LeadP50 = &p50
+		}
+		if len(samples.PrevCycleSamples) > 0 {
+			slices.Sort(samples.PrevCycleSamples)
+			p50 := NearestRank(samples.PrevCycleSamples, 50)
+			fp.CycleP50 = &p50
+		}
+		panel.Previous = fp
+	}
 
 	if samples.HasFullTimeline {
 		for _, entry := range samples.InStatus {
@@ -929,10 +1036,15 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 		panel.PastP85 = &past
 	}
 
-	if samples.BucketKind == BucketWeek && len(closed) >= 4 {
+	if (samples.BucketKind == BucketWeek || samples.BucketKind == BucketFourWeek) && len(closed) >= 4 {
 		rates := make([]int64, len(closed))
 		for i, c := range closed {
-			rates[i] = int64(c)
+			if samples.BucketKind == BucketFourWeek {
+				// Normalize 28-day bucket count to a weekly rate (round half up).
+				rates[i] = int64((c + 2) / 4)
+			} else {
+				rates[i] = int64(c)
+			}
 		}
 		slices.Sort(rates)
 		rate := int(NearestRank(rates, 50))
@@ -1044,11 +1156,18 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 	var mergedAssignees map[string]*FlowAssigneeSamples
 
 	totalAges, totalLead, totalCycle, totalActive := 0, 0, 0, 0
+	totalPrevLead, totalPrevCycle := 0, 0
+	allPrevCovered := len(parts) > 0
 	for _, p := range parts {
 		totalAges += len(p.AgeSamples)
 		totalLead += len(p.LeadSamples)
 		totalCycle += len(p.CycleSamples)
 		totalActive += len(p.ActiveAges)
+		totalPrevLead += len(p.PrevLeadSamples)
+		totalPrevCycle += len(p.PrevCycleSamples)
+		if !p.PrevCovered {
+			allPrevCovered = false
+		}
 		if p.BucketKind != "" && merged.BucketKind == "" {
 			merged.BucketKind = p.BucketKind
 		}
@@ -1084,6 +1203,10 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 	if merged.HasTimelines {
 		merged.Closed = make([]int, bucketCount)
 		merged.Canceled = make([]int, bucketCount)
+		merged.OpenSeries = make([]int, bucketCount)
+		if merged.HasFullTimeline {
+			merged.ActiveSeries = make([]int, bucketCount)
+		}
 		merged.LeadSamples = make([]int64, 0, totalLead)
 		merged.LeadByBucket = make([][]int64, bucketCount)
 		merged.CycleSamples = make([]int64, 0, totalCycle)
@@ -1096,6 +1219,11 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 			merged.ProofCurrent = make([]int, bucketCount)
 			merged.ProofOf = make([]int, bucketCount)
 			merged.ProofUnknown = make([]int, bucketCount)
+		}
+		if allPrevCovered {
+			merged.PrevCovered = true
+			merged.PrevLeadSamples = make([]int64, 0, totalPrevLead)
+			merged.PrevCycleSamples = make([]int64, 0, totalPrevCycle)
 		}
 	}
 
@@ -1201,6 +1329,17 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 				for i := 0; i < len(p.ProofUnknown) && i < len(merged.ProofUnknown); i++ {
 					merged.ProofUnknown[i] += p.ProofUnknown[i]
 				}
+			}
+			for i := 0; i < len(p.OpenSeries) && i < len(merged.OpenSeries); i++ {
+				merged.OpenSeries[i] += p.OpenSeries[i]
+			}
+			for i := 0; i < len(p.ActiveSeries) && i < len(merged.ActiveSeries); i++ {
+				merged.ActiveSeries[i] += p.ActiveSeries[i]
+			}
+			if merged.PrevCovered {
+				merged.PrevClosed += p.PrevClosed
+				merged.PrevLeadSamples = append(merged.PrevLeadSamples, p.PrevLeadSamples...)
+				merged.PrevCycleSamples = append(merged.PrevCycleSamples, p.PrevCycleSamples...)
 			}
 			for _, is := range p.InStatus {
 				if is.Configured {

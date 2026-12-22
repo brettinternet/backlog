@@ -21,12 +21,13 @@ All three return one report: a window and four panels. A panel reports its own s
 
 ## Window and buckets
 
-- `--since` takes a duration (`7d`, `4w`, `12w`). The default is `4w`. The TUI cycles `7d`, `4w`, and `12w`.
+- `--since` takes a duration (`7d`, `4w`, `12w`, `26w`, `1y`, `6mo`). The default is `4w`. The TUI cycles `7d`, `4w`, `12w`, `26w`, and `1y`. `ParseStatsWindow` accepts `y` (52 weeks / 364 days) and `mo` (30 days) while `hooks.ParseSince` keeps `m` as minutes everywhere (`bl events --since 30m` is unaffected).
 - The window ends at the end of today in the clock's time zone.
-- A window of 14 days or less has one bucket per calendar day. A longer window has seven-day buckets, the last ending today, so every bucket is whole and comparable. A bucket is labeled by its last day.
+- A window of 14 days or less has one bucket per calendar day (`day`). Windows of 15 to 112 days (`<= 16w`) use seven-day buckets (`week`). Windows longer than 112 days use whole 28-day buckets (`4w`), the last ending today, so every bucket is whole and comparable (`26w` reports 7 four-week buckets; `1y` reports 13 four-week buckets / 364 days). A bucket is labeled by its last day.
 - A window that isn't a whole number of buckets extends back to the start of its oldest bucket: `--since 30d` reports five weeks.
 - Percentiles use the nearest-rank method. Every distribution reports `p50`, `p85`, the sample count `n`, and `unknown`, the items it had to leave out.
 - Durations are integer seconds in JSON. Text and the TUI show the largest unit that keeps two significant figures: `38m`, `5h`, `3d`, `6w`.
+- **Period-over-period comparison:** when already-cached inputs cover the immediately preceding equal-length window (`[since - span, since)`) without exceeding bounds or truncation, Flow (`previous: {closed, leadP50?, cycleP50?}`), Reviews (`forges[].previous: {merged, firstReviewP50?, mergeP50?}`), and Activity (`repos[].previous: {commits}`) report previous figures and TUI/CLI render concise inline deltas (e.g. `58 closed (+14%)`, `p50 5h (-22%)`), omitted when the previous value is 0 or unavailable. No metric history is stored.
 
 ## Population
 
@@ -46,6 +47,7 @@ Reviews and Activity cover a repository in the window, not the query, and their 
 | Open by status | Open items now, per status in workflow order. Keys a status `includes` (D36) count under their entry. |
 | Readiness (`open.readiness`) | Partition of open matched items summing to `open.count`: `humanGated` (unchecked D47 `Human:` step), `blocked`, `active` (in an `active` category, not human-gated/blocked), `ready`, `waiting` (excluding `humanGated`), and `unknown`, plus `overdue` (parseable `YYYY-MM-DD` `due` strictly before today in the clock's time zone, omitted when 0). Rendered in the TUI as a proportional glyph bar (`█` ready, `▓` active, `▒` blocked/human, `░` waiting/unknown) with non-zero counts. |
 | Priority (`open.byPriority`) | Open matched items by priority in canonical order (`urgent`, `high`, `medium`, `low`, `none`), omitting zero-count priorities and omitted altogether when all open items are `none`. |
+| Open / WIP trend (`openSeries`, `activeSeries`) | Open matched items (and active-category items on full timelines) at each bucket's `End`, aligned to `window.buckets` and summed across workspace projects. Remote/partial-timeline sources derive `openSeries` from `created`/`closed` and omit `activeSeries`. Rendered as compact sparklines (`Open trend`, `WIP trend`) in TUI/CLI. |
 | Age of open | Now minus `created`, over open items: `p50`, `p85`, and the oldest. |
 | Created | Items whose `created` falls in each bucket. |
 | Closed | Items that first entered a `done` or `canceled` category in each bucket. Canceled is also reported separately; TUI shows net flow (`+created / -closed · net N`) and canceled count (when > 0) under the bucket chart. |
@@ -53,7 +55,7 @@ Reviews and Activity cover a repository in the window, not the query, and their 
 | Cycle time | First entry into an `active` category to closed, for items closed in the window. An item with no observed active status is `unknown`, never zero. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by closed time). |
 | Time in status | For each status, how long items that left it in the window had spent there. Only for sources with a full timeline. |
 | Past p85 | Active items whose time since first becoming active already exceeds the cycle-time `p85`. |
-| Clears in | Open matched items divided by the median and by the 15th-percentile weekly closed count, each rounded up to whole weeks. Omitted with fewer than four week buckets. When the 15th-percentile rate is zero, only the median figure is shown. |
+| Clears in | Open matched items divided by the median and by the 15th-percentile weekly closed count (for `4w` buckets, each 28-day count is normalized to a weekly rate via `(c + 2) / 4`), each rounded up to whole weeks. Omitted with fewer than four week/4w buckets. When the 15th-percentile rate is zero, only the median figure is shown. |
 | Reopened (`reopened`) | For sources with a full timeline, matched items transitioning from `done` back to an open category inside the window (including working-tree overlay), out of full-timeline matched items closed in the window (`{count, of}`). Omitted when no full timeline is present. |
 | Closed mix (`closedByType`, `closedByLabel`) | Items closed in the window by `type` (sorted by count descending then type ascending, omitted when all untyped) and top 6 `labels` (sorted by count descending then label ascending, omitted when unlabeled). |
 | Assignees (`assignees`) | Per-assignee workload (`open`, `active`, `blocked` including `waiting`/`human-step`, `closed`, and median `cycle` time in seconds), marking `me` per source (D11), counting multi-assignee items under each assignee, and appending `unassigned` when the population has both assigned and unassigned items. Sorted by `open` descending, then `active` descending, then `name` ascending — never `closed` descending (D48). Hidden in TUI and CLI text when every matched item is unassigned or when the applied query filters to a single assignee (e.g. `assignee:me`). |
@@ -91,6 +93,7 @@ One block per repository, for the default branch (as `defaultBranch` in `interna
 | Metric | Definition |
 | --- | --- |
 | Commits | Non-merge commits by author time per bucket. |
+| Daily (`daily`) & Heatmap | Per-day commit counts aligned to local dates from `window.since` to `window.until`. On windows `>= 12w` with viewports wide enough to fit (`>= 70` cols for `12w`, `>= 100` cols for `26w`/`1y`), the TUI renders a 7-row Mon–Sun calendar heatmap using 5 monotonic fill glyphs (`· ░ ▒ ▓ █`) with month labels and no color dependence, dropping cleanly on narrower terminals. |
 | Added, removed | Lines from `--numstat`. Binary files and paths matching `stats.activity.exclude` (slash-normalized glob patterns including `**` wildcards, configured in user, project, or local settings and applied during aggregation without re-running Git) add to neither line count while commits still count. |
 | Per author | Commits (total and per-bucket `byBucket`), active days (distinct local calendar days in the window's time zone), commit share (`commits / total`), added, and removed per mailmap-resolved author, keyed by email and shown by name. Sorted by commits descending. |
 | Areas | Top six directories at depth ≤ 2 (`.` for root files, `docs` for depth-1, `internal/tui` for deeper paths, normalizing `--numstat` rename notation to the destination path): distinct non-merge commits touching the area and non-excluded added/removed lines. Sorted by commits descending, then path ascending. |
@@ -123,7 +126,7 @@ Nothing is written to item files, every cache is disposable (D22), and no input 
 | Review stats | One paged forge query over pull requests updated in the window: reviews, conversation comments, review requests, last ready-for-review time | The window and `changes.MaxPulls` | Beside `.pulls.json`, by pull request number and update time |
 | Activity | `git log --no-merges --numstat` of the default branch | The window, 20,000 commits | Repository and head commit |
 | Proof state | Derived on the stats worker with `bl proof`'s deriver from the linked changes the projection already holds; evidence kinds parse from the snapshot with no read | D43 change bounds | Disposable cache by repository, head commit, and item version |
-| Agents | One pass over the event log for the window (`hooks.Log.VisitSince`) | The window | None |
+| Agents | Per-segment scan over the event log (`*.jsonl`) for the window | The window | Disposable XDG per-segment cache keyed by file identity, size, and schema for rotated segments; active tip `current.jsonl` is parsed directly |
 
 Rules for the reads:
 
@@ -144,7 +147,7 @@ Budgets are in [design.md §11](design.md#11-performance): the aggregate over ca
 
 ## Layout
 
-The layout replaces the list body (`I` toggles it on any tab, or declare `layout: stats` with optional `since` in `views`; `ctrl-s` saves both). Panels stack in one scrolling pane; `j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, and `G` scroll it, `=` cycles the window (`7d`, `4w`, `12w`), and keys that need a selected item are disabled. The status bar keeps the query on the left and shows the window on the right (`stats · 4w`). A panel that isn't `ok` shows its status and reason at the right of its header line, and an `unavailable` panel renders as its header line alone.
+The layout replaces the list body (`I` toggles it on any tab, or declare `layout: stats` with optional `since` in `views`; `ctrl-s` saves both). Panels stack in one scrolling pane; `j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, and `G` scroll it, `=` cycles the window (`7d`, `4w`, `12w`, `26w`, `1y`), and keys that need a selected item are disabled. The status bar keeps the query on the left and shows the window on the right (`stats · 4w`). A panel that isn't `ok` shows its status and reason at the right of its header line, and an `unavailable` panel renders as its header line alone.
 
 At 100 columns or wider, a panel puts its bucket chart beside its figures as below, adds a `Trend` sparkline column (`▁..█`, `·` for zero/empty buckets) on person and agent tables, and draws shared-scale log-normalized whisker bars (`─` track, `█` at `p50`, `┤` at `p85`, single `█` when `p50 == p85`) beside `Time in status`. Narrower, panels stack and drop the `Trend` column and whisker bars so numbers never wrap; inline duration sparklines stay at the end of `Lead time`, `Cycle time`, `First review`, and `Merge` lines. All bars, sparklines, and whiskers use Unicode glyphs with no legends, so nothing depends on color.
 

@@ -19,13 +19,15 @@ const (
 	StatusStale       = "stale"
 	StatusUnavailable = "unavailable"
 
-	BucketDay  = "day"
-	BucketWeek = "week"
+	BucketDay      = "day"
+	BucketWeek     = "week"
+	BucketFourWeek = "4w"
 
 	NotImplementedReason = "not-implemented"
 
-	dayBucketsMaxDays = 14
-	maxWindowDays     = 36500
+	dayBucketsMaxDays  = 14
+	weekBucketsMaxDays = 112
+	maxWindowDays      = 36500
 )
 
 // Bucket is one half-open time interval [Start, End) labeled by its last day.
@@ -45,9 +47,10 @@ type Window struct {
 }
 
 // NewWindow builds a calendar-aligned window ending at the end of now's local
-// day. Windows of 14 days or less use calendar-day buckets; longer windows use
-// seven-day buckets ending today, extending back to the start of the oldest
-// bucket so every bucket is whole (stats.md "Window and buckets").
+// day. Windows of 14 days or less use calendar-day buckets; windows of 15 to
+// 112 days use seven-day buckets; longer windows use 28-day (4w) buckets ending
+// today, extending back to the start of the oldest bucket so every bucket is
+// whole (stats.md "Window and buckets").
 func NewWindow(now time.Time, dur time.Duration) (Window, error) {
 	if dur <= 0 {
 		return Window{}, fmt.Errorf("window duration must be positive")
@@ -68,7 +71,11 @@ func NewWindow(now time.Time, dur time.Duration) (Window, error) {
 	kind := BucketDay
 	span := 1
 	count := days
-	if days > dayBucketsMaxDays {
+	if days > weekBucketsMaxDays {
+		kind = BucketFourWeek
+		span = 28
+		count = (days + 27) / 28
+	} else if days > dayBucketsMaxDays {
 		kind = BucketWeek
 		span = 7
 		count = (days + 6) / 7
@@ -89,6 +96,45 @@ func NewWindow(now time.Time, dur time.Duration) (Window, error) {
 		Buckets: labels,
 		Bounds:  bounds,
 	}, nil
+}
+
+// BucketSpanDays returns the calendar-day length of one bucket in w.
+func (w Window) BucketSpanDays() int {
+	switch w.Bucket {
+	case BucketWeek:
+		return 7
+	case BucketFourWeek:
+		return 28
+	default:
+		return 1
+	}
+}
+
+// Previous returns the immediately preceding equal-length window
+// [prevSince, w.Since) using the same bucket kind and count.
+func (w Window) Previous() Window {
+	count := len(w.Bounds)
+	if count == 0 {
+		return Window{}
+	}
+	span := w.BucketSpanDays()
+	until := w.Since
+	bounds := make([]Bucket, count)
+	labels := make([]string, count)
+	for i := range count {
+		start := until.AddDate(0, 0, -(count-i)*span)
+		end := until.AddDate(0, 0, -(count-1-i)*span)
+		label := end.AddDate(0, 0, -1).Format(time.DateOnly)
+		bounds[i] = Bucket{Start: start, End: end, Label: label}
+		labels[i] = label
+	}
+	return Window{
+		Since:   bounds[0].Start,
+		Until:   until,
+		Bucket:  w.Bucket,
+		Buckets: labels,
+		Bounds:  bounds,
+	}
 }
 
 // BucketIndex returns the index of the bucket containing t, or -1 if t lies
@@ -241,6 +287,8 @@ type FlowPanel struct {
 	Reason        string         `json:"reason,omitempty"`
 	Query         string         `json:"query"`
 	Open          *FlowOpen      `json:"open,omitempty"`
+	OpenSeries    []int          `json:"openSeries,omitempty"`
+	ActiveSeries  []int          `json:"activeSeries,omitempty"`
 	Created       []int          `json:"created,omitempty"`
 	Closed        []int          `json:"closed,omitempty"`
 	Canceled      []int          `json:"canceled,omitempty"`
@@ -254,6 +302,15 @@ type FlowPanel struct {
 	ClosedByType  []TypeCount    `json:"closedByType,omitempty"`
 	ClosedByLabel []LabelCount   `json:"closedByLabel,omitempty"`
 	Reopened      *RatioCount    `json:"reopened,omitempty"`
+	Previous      *FlowPrevious  `json:"previous,omitempty"`
+}
+
+// FlowPrevious summarizes the immediately preceding equal-length window when
+// covered by already-cached inputs (design.md D48).
+type FlowPrevious struct {
+	Closed   int    `json:"closed"`
+	LeadP50  *int64 `json:"leadP50,omitempty"`
+	CycleP50 *int64 `json:"cycleP50,omitempty"`
 }
 
 // MarshalJSON ensures an unavailable FlowPanel emits only status and reason,
@@ -408,10 +465,11 @@ type StatusTransition struct {
 
 // SourceTimeline holds committed status timelines for one source.
 type SourceTimeline struct {
-	Transitions map[string][]StatusTransition
-	Full        bool
-	Partial     bool
-	Reason      string
+	Transitions  map[string][]StatusTransition
+	Full         bool
+	Partial      bool
+	Reason       string
+	CoveredSince time.Time
 }
 
 type ReviewsPanel struct {
@@ -421,21 +479,30 @@ type ReviewsPanel struct {
 }
 
 type ForgeStats struct {
-	Name             string          `json:"name"`
-	Status           string          `json:"status,omitempty"`
-	Reason           string          `json:"reason,omitempty"`
-	Opened           []int           `json:"opened"`
-	Merged           []int           `json:"merged"`
-	ClosedUnmerged   []int           `json:"closedUnmerged"`
-	FirstReview      *Dist           `json:"firstReview,omitempty"`
-	Merge            *Dist           `json:"merge,omitempty"`
-	Size             *Dist           `json:"size,omitempty"`
-	ChangesRequested *RatioCount     `json:"changesRequested,omitempty"`
-	Unreviewed       *WaitCount      `json:"unreviewed,omitempty"`
-	OpenHealth       *OpenPRHealth   `json:"openHealth,omitempty"`
-	Bot              *BotPRCounts    `json:"bot,omitempty"`
-	Reviewers        []ReviewerStats `json:"reviewers,omitempty"`
-	Authors          []AuthorStats   `json:"authors,omitempty"`
+	Name             string           `json:"name"`
+	Status           string           `json:"status,omitempty"`
+	Reason           string           `json:"reason,omitempty"`
+	Opened           []int            `json:"opened"`
+	Merged           []int            `json:"merged"`
+	ClosedUnmerged   []int            `json:"closedUnmerged"`
+	FirstReview      *Dist            `json:"firstReview,omitempty"`
+	Merge            *Dist            `json:"merge,omitempty"`
+	Size             *Dist            `json:"size,omitempty"`
+	ChangesRequested *RatioCount      `json:"changesRequested,omitempty"`
+	Unreviewed       *WaitCount       `json:"unreviewed,omitempty"`
+	OpenHealth       *OpenPRHealth    `json:"openHealth,omitempty"`
+	Bot              *BotPRCounts     `json:"bot,omitempty"`
+	Reviewers        []ReviewerStats  `json:"reviewers,omitempty"`
+	Authors          []AuthorStats    `json:"authors,omitempty"`
+	Previous         *ReviewsPrevious `json:"previous,omitempty"`
+}
+
+// ReviewsPrevious summarizes the immediately preceding equal-length window for
+// one forge when covered by already-cached inputs (design.md D48).
+type ReviewsPrevious struct {
+	Merged         int    `json:"merged"`
+	FirstReviewP50 *int64 `json:"firstReviewP50,omitempty"`
+	MergeP50       *int64 `json:"mergeP50,omitempty"`
 }
 
 type OpenPRHealth struct {
@@ -489,13 +556,21 @@ type ActivityPanel struct {
 }
 
 type RepoStats struct {
-	Name    string        `json:"name"`
-	Branch  string        `json:"branch"`
-	Commits []int         `json:"commits"`
-	Added   []int         `json:"added"`
-	Removed []int         `json:"removed"`
-	Authors []CommitStats `json:"authors,omitempty"`
-	Areas   []AreaStats   `json:"areas,omitempty"`
+	Name     string            `json:"name"`
+	Branch   string            `json:"branch"`
+	Commits  []int             `json:"commits"`
+	Added    []int             `json:"added"`
+	Removed  []int             `json:"removed"`
+	Daily    []int             `json:"daily,omitempty"`
+	Authors  []CommitStats     `json:"authors,omitempty"`
+	Areas    []AreaStats       `json:"areas,omitempty"`
+	Previous *ActivityPrevious `json:"previous,omitempty"`
+}
+
+// ActivityPrevious summarizes the immediately preceding equal-length window for
+// one repository when covered by already-cached inputs (design.md D48).
+type ActivityPrevious struct {
+	Commits int `json:"commits"`
 }
 
 type CommitStats struct {

@@ -190,7 +190,7 @@ func readCommands(directory *string, rawArgs []string, valueFlags map[string]boo
 			return nil
 		}},
 		{Name: "stats", Usage: "Show read-only backlog stats", ArgsUsage: "[QUERY]", Description: statsHelp, Flags: []urfave.Flag{
-			&urfave.StringFlag{Name: "since", Value: stats.DefaultSince, Usage: "Time window duration (e.g. 7d, 4w, 12w)"},
+			&urfave.StringFlag{Name: "since", Value: stats.DefaultSince, Usage: "Time window duration (e.g. 7d, 4w, 12w, 26w, 1y, 6mo)"},
 		}, Action: func(ctx context.Context, cmd *urfave.Command) error {
 			cfg, err := loadBrowseConfig(cmd, *directory, false)
 			if err != nil {

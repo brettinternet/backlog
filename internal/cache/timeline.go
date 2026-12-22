@@ -13,7 +13,7 @@ import (
 	"github.com/brettinternet/backlog/internal/filelock"
 )
 
-const timelineSchema = 1
+const timelineSchema = 2
 
 // TimelineTransition records one committed status entry for an item.
 type TimelineTransition struct {
@@ -33,6 +33,7 @@ type TimelineItem struct {
 type TimelineSnapshot struct {
 	Schema  int
 	Head    string
+	Since   time.Time
 	Partial bool
 	Reason  string
 	Items   map[string]TimelineItem

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/brettinternet/backlog/internal/source"
 	"github.com/brettinternet/backlog/internal/stats"
 )
+
+var statsLongDurationRe = regexp.MustCompile(`^(?i)([+-]?\d+(?:\.\d+)?)(y|mo)$`)
 
 // StatsPanels lets callers or future panel implementations supply non-Flow
 // panels. Any nil callback yields unavailable with reason "not-implemented".
@@ -28,8 +32,9 @@ type StatsPanels struct {
 	Agents   func(context.Context) (stats.AgentsPanel, error)
 }
 
-// ParseStatsWindow resolves a --since duration string against now using
-// hooks.ParseSince (defaulting to stats.DefaultSince when empty).
+// ParseStatsWindow resolves a --since duration string against now. It accepts
+// y (52 weeks / 364 days, yielding 13 whole 4w buckets for 1y) and mo (30 days)
+// before falling through to hooks.ParseSince (keeping m as minutes everywhere).
 func ParseStatsWindow(raw string, now time.Time) (stats.Window, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -38,12 +43,30 @@ func ParseStatsWindow(raw string, now time.Time) (stats.Window, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if m := statsLongDurationRe.FindStringSubmatch(raw); m != nil {
+		num, unit := m[1], strings.ToLower(m[2])
+		if strings.HasPrefix(num, "+") || strings.HasPrefix(num, "-") || strings.Contains(num, ".") {
+			return stats.Window{}, fmt.Errorf("invalid since %q: must be a positive integer duration (e.g. 7d, 4w, 6mo, 1y)", raw)
+		}
+		var scale time.Duration
+		switch unit {
+		case "y":
+			scale = 364 * 24 * time.Hour
+		case "mo":
+			scale = 30 * 24 * time.Hour
+		}
+		n, err := strconv.ParseUint(num, 10, 64)
+		if err != nil || n == 0 || n > uint64((1<<63-1)/scale) {
+			return stats.Window{}, fmt.Errorf("invalid since %q: must be a positive integer duration (e.g. 7d, 4w, 6mo, 1y)", raw)
+		}
+		return stats.NewWindow(now, time.Duration(n)*scale)
+	}
 	since, err := hooks.ParseSince(raw, now)
 	if err != nil {
 		return stats.Window{}, fmt.Errorf("invalid since %q: %w", raw, err)
 	}
 	if !since.IsTime() {
-		return stats.Window{}, fmt.Errorf("invalid since %q: expected a positive duration (e.g. 7d, 4w, 12w)", raw)
+		return stats.Window{}, fmt.Errorf("invalid since %q: expected a positive duration (e.g. 7d, 4w, 12w, 26w, 1y)", raw)
 	}
 	dur := now.Sub(since.Time)
 	if dur <= 0 {
