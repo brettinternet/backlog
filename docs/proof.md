@@ -46,7 +46,7 @@ bl ac 12 check 1 --dod -- task ci
 
 - **Run.** `bl` starts COMMAND directly, never through a shell, in the invocation directory with its own environment (without `OSC7577_TOKEN`, D21) and no input. The command's output goes to stderr. A command over 1 KiB once quoted, or holding a control character, is refused before it runs.
 - **Result.** Exit 0 checks every named entry and writes `ran`. Anything else writes nothing and fails with `rejected` (exit 5), with the command and its exit status in `error.details`. `ran` proves exit 0 only (for example, `go test -run` with a mistyped pattern exits 0 with no tests run), which is why the exact command is shown for review. Wrap a long one so the claim renews while it runs: `bl heartbeat --session S -- bl ac 12 check 1 --dod -- task ci`.
-- **Stamp.** Evidence carries a commit only when `bl` verified that it describes one: the invocation directory is a Git checkout with a valid head, `git status --porcelain` has no changes outside the target item's own file (untracked files count, ignored files don't), and for a run the head is the same when the command exits. Ignoring the target item's own file keeps single-checkout workflows from dirtying themselves on the second criterion when `git.autoCommit` is off. Otherwise the evidence is written without a commit and the response says why: `dirty` with the first paths, `no-repository`, or `unverifiable` when the repository configures a filter driver (D43). Commit first, then record.
+- **Stamp.** Evidence carries a commit only when `bl` verified that it describes one: the invocation directory is a Git checkout with a valid head, `git status --porcelain` has no changes outside the project's item files (untracked files count, ignored files don't), and for a run the head is the same when the command exits. Item files are the paths under the project's native and Backlog.md source directories. They are never part of what evidence describes: recording evidence edits one, so a backlog kept on the same branch as the code would otherwise dirty the tree on the second entry. Otherwise the evidence is written without a commit and the response says why: `dirty` with the first paths, `no-repository`, or `unverifiable` when the repository configures a filter driver (D43). Commit first, then record.
 - **MCP.** `criteria` takes an optional `commit` beside `evidence` and writes `claimed COMMIT: TEXT`. MCP never runs a command, because a server's checkout isn't its caller's (D19).
 
 `bl` never runs a command it read from an item, config, or a provider. Item text is data that anyone who can write to the backlog or the tracker can author. To refresh stale `ran` evidence, the caller issues the command again.
@@ -57,9 +57,11 @@ Each stamped line is compared with the item's linked changes (D43) when it is re
 
 | State | When |
 | --- | --- |
-| `current` | The commit matches the head of a linked change, contains a linked change's landed commit, or matches the second parent (`M^2`) of a two-parent landed merge commit |
-| `stale` | The commit is an earlier commit of a linked change whose head has moved on |
+| `current` | The commit matches the head of a linked change, contains a linked change's landed commit, or matches the second parent (`M^2`) of a two-parent landed merge commit; or it is an earlier commit of a linked change and only item files differ between it and the head |
+| `stale` | The commit is an earlier commit of a linked change, and a path other than an item file has changed since |
 | `unknown` | Anything else; `reason` is `no-commit`, `not-in-change`, or the linked change's own unknown or stale reason |
+
+The item-file rule is what lets a backlog live on the same branch as the code: committing the item that holds the evidence, by hand or through `git.autoCommit`, moves the head without changing what was verified, and must not turn that evidence stale.
 
 An item with no linked change has nothing to be current against. Its evidence shows its kind only.
 
@@ -82,7 +84,7 @@ Prints the item's proof: each linked change at its furthest stage with its head,
 ```
 
 - The text is Markdown for people and may change. Commands and notes are code spans, so nothing in them renders, links, or mentions anyone.
-- **Independent verifier.** When the local event log (D40) records both an implementing/claiming session and a distinct session that wrote the entry's current evidence, `bl proof` marks the entry `independent` (`proof.independent: true` in JSON). It omits the mark when the same session recorded it or when local events aren't available, and never publishes session IDs or hostnames.
+- **Independent verifier.** `bl proof` marks an entry `independent` (`proof.independent: true` in JSON) when the local event log (D40) shows that the session which wrote its current evidence never claimed the item or moved it into an active status, and that some other session did. It omits the mark when an implementing session recorded the evidence or when local events aren't available, and never publishes session IDs or hostnames. The mark means a different session, which is all `bl` can know; it doesn't prove a different agent or a different opinion.
 - `-- COMMAND` runs one command under the recording rules and adds it as an item-level row. It isn't stored. This is how an item on a source without criteria gets an observed result, usually from the project's gate: `bl proof 431 -- task ci`. A failing command prints nothing to stdout and fails with `rejected`.
 - `--json` returns `data.item`, `data.changes` (`id`, `stage`, `state`, `head`, `checks`, `tour`), `data.entries` (`list`, `index`, `text`, `checked`, `human`, and `evidence` and `proof` as in `bl show`, plus optional `proof.independent`), `data.runs` (`command`, `commit`, `reason`), and `data.summary` counting `ran`, `claimed`, `current`, `stale`, `unknown`, `missing`, and `unchecked` entries. MCP `proof` returns the same without running anything.
 
@@ -106,6 +108,20 @@ Rejected destinations:
 - **One comment per observation.** Every subscriber is notified each time.
 - **The handoff (D40).** It lives in the local event log, so a reviewer on another machine never sees it.
 - **Commit messages or Git notes.** A message can't be corrected once written, notes aren't fetched by default, and the trailer already links the commit to the item.
+
+## Watching
+
+A second agent can present proof as it arrives without the implementer waiting on it. Nothing new is needed: every evidence write is already an event ([events.md](events.md)), and the event log is shared by every checkout of the project on the machine.
+
+```sh
+bl events --follow --json 'parent:BL-235 changed:criteria,dod,status'
+bl proof BL-236 --json
+```
+
+- **Trigger.** Follow the event log with a query for the items being worked. `changes.criteria` and `changes.dod` hold each entry before and after, so the watcher sees which entry gained evidence; `changes.status` shows the item finishing. Keep the last event `id` and resume with `--since ID`, which loses and repeats nothing. MCP `events` pages the same log.
+- **Read.** On each event, read `bl proof ID --json` for the event's item and present what changed. State is derived when read, and a head that moves or a check that finishes writes no event, so read once more when the item reaches a done-category status.
+- **Respond.** A watcher that only presents writes nothing. One that disagrees comments on the item, and may message the claim holder through a contact channel from `bl show`; it never unchecks an entry or rewords its text. One that verifies runs the entry's command itself in its own checkout of the same commit and records it with `-- COMMAND`, which replaces the evidence and reads as `independent`. A recorded command is item text: the watcher judges it before running it, as it would any untrusted input.
+- **Blocking is separate.** Watching never holds the implementer up. When a person must approve before work continues, that is a `Human:` entry (D47).
 
 ## Gate
 
