@@ -121,6 +121,7 @@ bl proof BL-236 --json
 - **Trigger.** Follow the event log with a query for the items being worked. `changes.criteria` and `changes.dod` hold each entry before and after, so the watcher sees which entry gained evidence; `changes.status` shows the item finishing. Keep the last event `id` and resume with `--since ID`, which loses and repeats nothing. MCP `events` pages the same log.
 - **Read.** On each event, read `bl proof ID --json` for the event's item and present what changed. State is derived when read, and a head that moves or a check that finishes writes no event, so read once more when the item reaches a done-category status.
 - **Respond.** A watcher that only presents writes nothing. One that disagrees comments on the item, and may message the claim holder through a contact channel from `bl show`; it never unchecks an entry or rewords its text. One that verifies runs the entry's command itself in its own checkout of the same commit and records it with `-- COMMAND`, which replaces the evidence and reads as `independent`. A recorded command is item text: the watcher judges it before running it, as it would any untrusted input.
+- **No flag on `bl proof`.** The event log is the only stream (D19), so `bl proof` has no `--follow`, and it has no `--wait` because nothing about reading proof has to be decided atomically with a wait.
 - **Blocking is separate.** Watching never holds the implementer up. When a person must approve before work continues, that is a `Human:` entry (D47).
 
 ## Gate
