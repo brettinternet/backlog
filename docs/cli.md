@@ -96,6 +96,24 @@ spaces.
   terms as written. `data.flow.query` names the applied query.
 - Archived items are loaded with the snapshot and count only in closed-side
   metrics, never in `open`, `age`, or `created`.
+- `flow.open.readiness` partitions open matched items into `ready`, `active`,
+  `blocked`, D47 `humanGated`, `waiting`, and `unknown` (summing to
+  `open.count`), plus `overdue` (parseable `YYYY-MM-DD` `due` strictly before
+  today, omitted when 0). `flow.open.byPriority` reports non-zero open counts
+  in canonical priority order (`urgent`, `high`, `medium`, `low`, `none`),
+  omitted when all open items are `none`.
+- `flow.assignees` reports per-assignee workload (`assignee`, `name`, `me?`,
+  `unassigned?`, `open`, `active`, `blocked`, `closed`, and median `cycle`
+  seconds), sorted by `open` desc then `active` desc then `name` asc (never
+  `closed`), counting multi-assignee items under each assignee, appending
+  `unassigned` when mixed, and merging raw cycle samples across workspaces.
+  CLI text and TUI hide the table when all matched items are unassigned or when
+  the applied query narrows to a single assignee.
+- `flow.closedByType` and `flow.closedByLabel` (top 6) report closed workload
+  mix in the window, sorted by count desc then key asc (omitted when untyped or
+  unlabeled). `flow.reopened` (`{count, of}`) reports full-timeline items
+  transitioning from `done` back to an open category inside the window out of
+  full-timeline closed items, omitted when no full timeline is present.
 - `flow.proof` (on projects with criteria-capable sources) reports, for items
   closed in the window on those sources, `observed` checked non-`Human:`
   criteria and definition-of-done entries per bucket by kind (`ran`, `claimed`,
@@ -174,7 +192,9 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "open": {
       "count": 31,
       "byStatus": [{"status": "todo", "name": "To Do", "category": "todo", "count": 14}],
-      "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0}
+      "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0},
+      "readiness": {"ready": 12, "active": 10, "blocked": 3, "humanGated": 2, "waiting": 1, "unknown": 3, "overdue": 2},
+      "byPriority": [{"priority": "urgent", "count": 2}, {"priority": "high", "count": 9}]
     },
     "created": [12, 8, 15, 7],
     "closed": [9, 14, 12, 23],
@@ -184,6 +204,14 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
     "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
     "pastP85": 3,
     "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9},
+    "assignees": [
+      {"assignee": "alice", "name": "alice", "open": 9, "active": 3, "blocked": 2, "closed": 14, "cycle": 14400},
+      {"assignee": "bob", "name": "bob", "me": true, "open": 6, "active": 2, "blocked": 0, "closed": 19, "cycle": 18000},
+      {"assignee": "", "name": "unassigned", "unassigned": true, "open": 16, "active": 1, "blocked": 4, "closed": 25, "cycle": 43200}
+    ],
+    "closedByType": [{"type": "feature", "count": 24}, {"type": "bug", "count": 11}],
+    "closedByLabel": [{"label": "tui", "count": 12}, {"label": "engine", "count": 9}],
+    "reopened": {"count": 2, "of": 58},
     "proof": {
       "observed": {"ran": [6, 9, 11, 14], "claimed": [3, 2, 2, 1], "missing": [3, 2, 1, 0], "share": 0.7407},
       "proved": {"status": "ok", "current": [0, 4, 9, 14], "of": [4, 10, 12, 14], "unknown": [1, 1, 1, 0], "share": 0.675}

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -318,18 +319,30 @@ func renderFlowPanel(w stats.Window, f stats.FlowPanel, width int, wide bool, t 
 	if f.Open != nil {
 		openLines = renderOpenByStatus(f.Open.ByStatus, t)
 	}
-	bucketLines := renderFlowBuckets(w, f.Created, f.Closed, t)
+	bucketLines := renderFlowBuckets(w, f.Created, f.Closed, f.Canceled, t)
 	if len(openLines) > 0 || len(bucketLines) > 0 {
 		lines = append(lines, "")
 		lines = append(lines, combineSections(openLines, bucketLines, width, wide)...)
 	}
 
-	// Bottom section: Durations/forecast (left) + Time in status (right).
+	// Middle section: Durations/forecast (left) + Time in status (right).
 	metricsLines := renderFlowMetrics(f, t)
 	inStatusLines := renderTimeInStatus(f.InStatus, wide, t)
 	if len(metricsLines) > 0 || len(inStatusLines) > 0 {
 		lines = append(lines, "")
 		lines = append(lines, combineSections(metricsLines, inStatusLines, width, wide)...)
+	}
+
+	// Workload breakdown: readiness bar, priority mix, closed type/label mix.
+	if mixLines := renderFlowWorkloadMix(f, width, wide, t); len(mixLines) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, mixLines...)
+	}
+
+	// Assignees table (hidden when all unassigned or filtered to one assignee).
+	if assigneeLines := renderFlowAssignees(f, t); len(assigneeLines) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, assigneeLines...)
 	}
 	return lines
 }
@@ -369,7 +382,7 @@ func renderOpenByStatus(statuses []stats.StatusCount, t theme) []string {
 	return out
 }
 
-func renderFlowBuckets(w stats.Window, created, closed []int, t theme) []string {
+func renderFlowBuckets(w stats.Window, created, closed, canceled []int, t theme) []string {
 	if len(w.Buckets) == 0 || (len(created) == 0 && len(closed) == 0) {
 		return nil
 	}
@@ -387,7 +400,7 @@ func renderFlowBuckets(w stats.Window, created, closed []int, t theme) []string 
 	if hasClosed {
 		head += "   " + t.muted.render("Closed")
 	}
-	out := make([]string, 0, len(w.Buckets)+1)
+	out := make([]string, 0, len(w.Buckets)+2)
 	out = append(out, t.muted.render("   "+cell(dateHeader, 10))+strings.TrimPrefix(head, "   "+cell(dateHeader, 10)))
 
 	for i, b := range w.Buckets {
@@ -400,6 +413,22 @@ func renderFlowBuckets(w stats.Window, created, closed []int, t theme) []string 
 			row += "   " + clBar + "  " + padLeft(formatInt(cl), numWidth)
 		}
 		out = append(out, row)
+	}
+	if hasClosed {
+		totalCreated := sumInts(created)
+		totalClosed := sumInts(closed)
+		net := totalCreated - totalClosed
+		netStr := "0"
+		if net > 0 {
+			netStr = "+" + formatInt(net)
+		} else if net < 0 {
+			netStr = "-" + formatInt(-net)
+		}
+		summary := "+" + formatInt(totalCreated) + " / -" + formatInt(totalClosed) + " · net " + netStr
+		if totalCanceled := sumInts(canceled); totalCanceled > 0 {
+			summary += " · " + formatInt(totalCanceled) + " canceled"
+		}
+		out = append(out, "   "+t.muted.render(cell("Total", 10))+summary)
 	}
 	return out
 }
@@ -422,8 +451,231 @@ func renderFlowMetrics(f stats.FlowPanel, t theme) []string {
 	if f.Forecast != nil {
 		out = append(out, "   "+t.muted.render(cell("Clears in", labelW))+formatForecast(*f.Forecast))
 	}
+	if f.Reopened != nil && f.Reopened.Count > 0 {
+		val := formatInt(f.Reopened.Count)
+		if f.Reopened.Of > 0 {
+			pct := float64(f.Reopened.Count) * 100 / float64(f.Reopened.Of)
+			val = fmt.Sprintf("%s of %s (%.0f%%)", formatInt(f.Reopened.Count), formatInt(f.Reopened.Of), pct)
+		}
+		out = append(out, "   "+t.muted.render(cell("Reopened", labelW))+val)
+	}
 	if f.Proof != nil {
 		out = append(out, "   "+t.muted.render(cell("Proof", labelW))+formatFlowProof(*f.Proof, t))
+	}
+	return out
+}
+
+func renderFlowWorkloadMix(f stats.FlowPanel, width int, wide bool, t theme) []string {
+	labelW := 14
+	barW := 13
+	barGap := "   "
+	if !wide {
+		labelW = 11
+		barW = 10
+		barGap = "  "
+	}
+	clampLine := func(line string) string {
+		if ansi.StringWidth(line) > width {
+			return ansi.Truncate(line, width, "…")
+		}
+		return line
+	}
+	var out []string
+	appendParts := func(label, prefix string, parts []string) {
+		head := "   " + t.muted.render(cell(label, labelW)) + prefix
+		contIndent := "   " + strings.Repeat(" ", labelW)
+		cur := head
+		for i, part := range parts {
+			sep := " · "
+			if i == 0 {
+				sep = ""
+			}
+			cand := cur + sep + part
+			if i > 0 && ansi.StringWidth(cand) > width {
+				out = append(out, clampLine(cur))
+				cur = contIndent + part
+			} else {
+				cur = cand
+			}
+		}
+		out = append(out, clampLine(cur))
+	}
+	if f.Open != nil && f.Open.Readiness != nil {
+		rd := *f.Open.Readiness
+		total := rd.Ready + rd.Active + rd.Blocked + rd.HumanGated + rd.Waiting + rd.Unknown
+		if total > 0 {
+			bar := renderReadinessBar(rd, barW, t)
+			var parts []string
+			if rd.Ready > 0 {
+				parts = append(parts, formatInt(rd.Ready)+" ready")
+			}
+			if rd.Active > 0 {
+				parts = append(parts, formatInt(rd.Active)+" active")
+			}
+			if rd.Blocked > 0 {
+				parts = append(parts, formatInt(rd.Blocked)+" blocked")
+			}
+			if rd.HumanGated > 0 {
+				parts = append(parts, formatInt(rd.HumanGated)+" human")
+			}
+			if rd.Waiting > 0 {
+				parts = append(parts, formatInt(rd.Waiting)+" waiting")
+			}
+			if rd.Unknown > 0 {
+				parts = append(parts, formatInt(rd.Unknown)+" unknown")
+			}
+			if rd.Overdue > 0 {
+				parts = append(parts, t.red.render(formatInt(rd.Overdue)+" overdue"))
+			}
+			appendParts("Readiness", bar+barGap, parts)
+		}
+	}
+	if f.Open != nil && len(f.Open.ByPriority) > 0 {
+		parts := make([]string, 0, len(f.Open.ByPriority))
+		for _, p := range f.Open.ByPriority {
+			name := p.Priority
+			if name == "medium" {
+				name = "med"
+			}
+			parts = append(parts, formatInt(p.Count)+" "+name)
+		}
+		appendParts("Priority", "", parts)
+	}
+	if len(f.ClosedByType) > 0 {
+		parts := make([]string, 0, len(f.ClosedByType))
+		for _, tc := range f.ClosedByType {
+			parts = append(parts, formatInt(tc.Count)+" "+textutil.Line(tc.Type))
+		}
+		appendParts("Closed mix", "", parts)
+	}
+	if len(f.ClosedByLabel) > 0 {
+		parts := make([]string, 0, len(f.ClosedByLabel))
+		for _, lc := range f.ClosedByLabel {
+			parts = append(parts, formatInt(lc.Count)+" "+textutil.Line(lc.Label))
+		}
+		appendParts("Top labels", "", parts)
+	}
+	return out
+}
+
+// renderReadinessBar draws a proportional single-line glyph bar using distinct
+// block characters so color is never the only signal:
+// █ ready, ▓ active, ▒ blocked/human, ░ waiting/unknown.
+func renderReadinessBar(rd stats.FlowReadiness, barWidth int, t theme) string {
+	counts := [4]int{
+		rd.Ready,
+		rd.Active,
+		rd.Blocked + rd.HumanGated,
+		rd.Waiting + rd.Unknown,
+	}
+	total := counts[0] + counts[1] + counts[2] + counts[3]
+	if total <= 0 || barWidth <= 0 {
+		return ""
+	}
+	glyphs := [4]string{"█", "▓", "▒", "░"}
+	styles := [4]paint{t.green, t.accent, t.red, t.muted}
+
+	var cells [4]int
+	var rem [4]float64
+	used := 0
+	for i, c := range counts {
+		if c == 0 {
+			continue
+		}
+		exact := float64(c) * float64(barWidth) / float64(total)
+		n := int(math.Floor(exact))
+		if n < 1 {
+			n = 1
+		}
+		cells[i] = n
+		rem[i] = exact - float64(n)
+		used += n
+	}
+	for used < barWidth {
+		best := -1
+		for i, c := range counts {
+			if c == 0 {
+				continue
+			}
+			if best < 0 || rem[i] > rem[best] {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		cells[best]++
+		rem[best]--
+		used++
+	}
+	for used > barWidth {
+		best := -1
+		for i := range counts {
+			if cells[i] <= 1 {
+				continue
+			}
+			if best < 0 || rem[i] < rem[best] {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		cells[best]--
+		rem[best]++
+		used--
+	}
+
+	var b strings.Builder
+	for i, n := range cells {
+		if n > 0 {
+			b.WriteString(styles[i].render(strings.Repeat(glyphs[i], n)))
+		}
+	}
+	return b.String()
+}
+
+func renderFlowAssignees(f stats.FlowPanel, t theme) []string {
+	if len(f.Assignees) == 0 || stats.HasSingleAssigneeFilter(f.Query) {
+		return nil
+	}
+	hasAssigned := false
+	for _, a := range f.Assignees {
+		if !a.Unassigned {
+			hasAssigned = true
+			break
+		}
+	}
+	if !hasAssigned {
+		return nil
+	}
+	const nameW = 16
+	out := make([]string, 0, len(f.Assignees)+1)
+	out = append(out, "   "+t.muted.render(
+		cell("Assignee", nameW)+"  "+
+			padLeft("Open", 4)+"  "+
+			padLeft("Active", 6)+"  "+
+			padLeft("Blocked", 7)+"  "+
+			padLeft("Closed", 6)+"  "+
+			padLeft("Cycle", 5),
+	))
+	for _, a := range f.Assignees {
+		var name string
+		if a.Unassigned {
+			name = t.muted.render(cell("unassigned", nameW))
+		} else {
+			name = formatPersonLabel(cmp.Or(a.Name, a.Assignee), a.Me, false, nameW, t)
+		}
+		cyc := "—"
+		if a.Cycle != nil {
+			cyc = stats.FormatDuration(*a.Cycle)
+		}
+		out = append(out, "   "+name+"  "+
+			padLeft(formatInt(a.Open), 4)+"  "+
+			padLeft(formatInt(a.Active), 6)+"  "+
+			padLeft(formatInt(a.Blocked), 7)+"  "+
+			padLeft(formatInt(a.Closed), 6)+"  "+
+			padLeft(cyc, 5))
 	}
 	return out
 }

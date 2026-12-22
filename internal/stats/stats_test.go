@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1092,5 +1093,373 @@ func TestStatsBucketTrends(t *testing.T) {
 	}
 	if !slices.Equal(byKind["person"], []int{0, 0, 0, 1}) {
 		t.Errorf("agents person byBucket = %v, want [0 0 0 1]", byKind["person"])
+	}
+}
+
+// Catches regressions in per-assignee workload sorting (open desc, active desc,
+// never closed), per-source me resolution, multi-assignee counting, unassigned
+// row inclusion rules, and raw cycle-sample merging across workspaces.
+func TestFlowAssignees(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, err := NewWindow(now, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := project.Settings{
+		Statuses: []project.StatusConfig{
+			{Key: "todo", Name: "To Do", Category: "todo"},
+			{Key: "active", Name: "In Progress", Category: "active"},
+			{Key: "done", Name: "Done", Category: "done"},
+		},
+	}
+
+	t0 := now.Add(-10 * 24 * time.Hour)
+	snap := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		Me:       map[string]string{"tasks": "bob", "linear": "lin-bob"},
+		States: map[model.Ref]query.State{
+			{Source: "tasks", ID: "BL-1"}: {Readiness: "ready"},
+			{Source: "tasks", ID: "BL-2"}: {Readiness: "blocked"},
+			{Source: "tasks", ID: "BL-3"}: {Readiness: "waiting"},
+			{Source: "tasks", ID: "BL-4"}: {Readiness: "ready"},
+		},
+		Items: []model.Item{
+			// Multi-assignee active item: counts under both alice and bob.
+			{
+				Ref:       model.Ref{Source: "tasks", ID: "BL-1"},
+				Status:    "active",
+				Category:  model.Active,
+				Assignees: []string{"alice", "bob"},
+				Names:     map[string]string{"alice": "Alice A", "bob": "Bob B"},
+				Created:   t0,
+			},
+			// alice has 2 open (1 active, 1 blocked).
+			{
+				Ref:       model.Ref{Source: "tasks", ID: "BL-2"},
+				Status:    "todo",
+				Category:  model.Todo,
+				Assignees: []string{"alice"},
+				Created:   t0,
+			},
+			// bob has 1 open (1 active, 0 blocked) from BL-1 plus 1 human-gated item -> 2 open, 1 active, 1 blocked.
+			// Wait: give carol 1 open (0 active) and 3 closed so closed desc would rank carol first if wrong.
+			{
+				Ref:       model.Ref{Source: "tasks", ID: "BL-3"},
+				Status:    "todo",
+				Category:  model.Todo,
+				Assignees: []string{"carol"},
+				Created:   t0,
+			},
+			// Unassigned open item with unchecked human step (counts as blocked).
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-4"},
+				Status:   "todo",
+				Category: model.Todo,
+				Criteria: []model.Criterion{{Text: "Human: approve release", Checked: false}},
+				Created:  t0,
+			},
+			// Closed items in window: carol closes 3, bob closes 1 (cycle 100s), unassigned closes 1 (cycle 500s).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-5"}, Status: "done", Category: model.Done, Assignees: []string{"carol"}, Created: t0},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-6"}, Status: "done", Category: model.Done, Assignees: []string{"carol"}, Created: t0},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-7"}, Status: "done", Category: model.Done, Assignees: []string{"carol"}, Created: t0},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-8"}, Status: "done", Category: model.Done, Assignees: []string{"bob"}, Created: t0},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-9"}, Status: "done", Category: model.Done, Created: t0},
+		},
+	}
+	timelines := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"BL-5": {{Time: now.Add(-48 * time.Hour), Status: "active"}, {Time: now.Add(-47 * time.Hour), Status: "done"}},
+				"BL-6": {{Time: now.Add(-36 * time.Hour), Status: "active"}, {Time: now.Add(-34 * time.Hour), Status: "done"}},
+				"BL-7": {{Time: now.Add(-24 * time.Hour), Status: "active"}, {Time: now.Add(-21 * time.Hour), Status: "done"}},
+				"BL-8": {{Time: now.Add(-10 * time.Hour), Status: "active"}, {Time: now.Add(-10*time.Hour + 100*time.Second), Status: "done"}},
+				"BL-9": {{Time: now.Add(-10 * time.Hour), Status: "active"}, {Time: now.Add(-10*time.Hour + 500*time.Second), Status: "done"}},
+			},
+		},
+	}
+
+	samples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, timelines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+
+	// Open count is 4, while row open counts sum to 2+1+1+1=5 due to multi-assignee BL-1.
+	if flow.Open.Count != 4 {
+		t.Fatalf("open.count = %d, want 4", flow.Open.Count)
+	}
+	// Expected order: alice (2 open, 1 active), bob (1 open, 1 active, me), carol (1 open, 0 active, 3 closed), unassigned (last).
+	if len(flow.Assignees) != 4 {
+		t.Fatalf("assignees len = %d, want 4: %+v", len(flow.Assignees), flow.Assignees)
+	}
+	if flow.Assignees[0].Assignee != "alice" || flow.Assignees[0].Name != "Alice A" || flow.Assignees[0].Open != 2 || flow.Assignees[0].Active != 1 || flow.Assignees[0].Blocked != 1 || flow.Assignees[0].Me {
+		t.Errorf("row[0] = %+v, want alice(Alice A) open=2 active=1 blocked=1", flow.Assignees[0])
+	}
+	if flow.Assignees[1].Assignee != "bob" || !flow.Assignees[1].Me || flow.Assignees[1].Open != 1 || flow.Assignees[1].Active != 1 || flow.Assignees[1].Closed != 1 || flow.Assignees[1].Cycle == nil || *flow.Assignees[1].Cycle != 100 {
+		t.Errorf("row[1] = %+v, want bob me=true open=1 active=1 closed=1 cycle=100", flow.Assignees[1])
+	}
+	if flow.Assignees[2].Assignee != "carol" || flow.Assignees[2].Open != 1 || flow.Assignees[2].Active != 0 || flow.Assignees[2].Blocked != 1 || flow.Assignees[2].Closed != 3 {
+		t.Errorf("row[2] = %+v, want carol open=1 active=0 blocked=1 closed=3", flow.Assignees[2])
+	}
+	u := flow.Assignees[3]
+	if !u.Unassigned || u.Assignee != "" || u.Name != "unassigned" || u.Open != 1 || u.Blocked != 1 || u.Closed != 1 || u.Cycle == nil || *u.Cycle != 500 {
+		t.Errorf("row[3] = %+v, want unassigned open=1 blocked=1 closed=1 cycle=500", u)
+	}
+
+	// All-unassigned population omits assignees entirely.
+	onlyUnassignedSnap := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		Items:    []model.Item{{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "todo", Category: model.Todo, Created: t0}},
+	}
+	uSamples, err := ComputeFlow(context.Background(), onlyUnassignedSnap, query.Query{}, w, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uFlow := BuildFlow(uSamples); len(uFlow.Assignees) != 0 {
+		t.Errorf("all-unassigned assignees = %+v, want omitted", uFlow.Assignees)
+	}
+
+	// Workspace MergeFlow merges raw cycle samples per assignee before taking p50:
+	// Project A bob samples [100] (p50=100), Project B bob samples [500, 600, 700] (p50=600).
+	// Merged samples [100, 500, 600, 700] -> nearest-rank p50 = 500 (not average of 100 and 600).
+	merged := MergeFlow("", len(w.Bounds),
+		FlowSamples{
+			HasTimelines: true,
+			Assignees:    []FlowAssigneeSamples{{Assignee: "bob", Name: "bob", Me: true, Open: 1, Closed: 1, CycleSamples: []int64{100}}},
+		},
+		FlowSamples{
+			HasTimelines: true,
+			Assignees:    []FlowAssigneeSamples{{Assignee: "bob", Name: "Bob B", Open: 2, Closed: 3, CycleSamples: []int64{500, 600, 700}}},
+		},
+	)
+	if len(merged.Assignees) != 1 || merged.Assignees[0].Cycle == nil || *merged.Assignees[0].Cycle != 500 || !merged.Assignees[0].Me || merged.Assignees[0].Name != "Bob B" {
+		t.Errorf("merged assignees = %+v, want bob(Bob B) me=true cycle=500", merged.Assignees)
+	}
+
+	// Single-assignee query filter detection for TUI/CLI hiding rule.
+	for _, tc := range []struct {
+		q    string
+		want bool
+	}{
+		{"", false},
+		{"label:bug", false},
+		{"assignee:me", true},
+		{"assignee:alice label:bug", true},
+		{"is:mine", true},
+		{"assignee:alice,bob", false},
+		{"-assignee:alice", false},
+	} {
+		if got := HasSingleAssigneeFilter(tc.q); got != tc.want {
+			t.Errorf("HasSingleAssigneeFilter(%q) = %v, want %v", tc.q, got, tc.want)
+		}
+	}
+}
+
+// Catches regressions in open readiness partitioning (summing to open.count,
+// separating D47 humanGated from waiting, overdue due-date comparison),
+// canonical priority order, closedByType, and top-6 closedByLabel across merges.
+func TestFlowWorkloadMix(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, err := NewWindow(now, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := project.Settings{
+		Statuses: []project.StatusConfig{
+			{Key: "draft", Name: "Draft", Category: "backlog"},
+			{Key: "todo", Name: "To Do", Category: "todo"},
+			{Key: "active", Name: "In Progress", Category: "active"},
+			{Key: "done", Name: "Done", Category: "done"},
+		},
+	}
+	t0 := now.Add(-5 * 24 * time.Hour)
+	snap := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		States: map[model.Ref]query.State{
+			{Source: "tasks", ID: "BL-1"}: {Readiness: "waiting"}, // humanGated takes precedence over waiting/active
+			{Source: "tasks", ID: "BL-2"}: {Readiness: "blocked"},
+			{Source: "tasks", ID: "BL-3"}: {Readiness: "ready"}, // active category takes precedence over ready
+			{Source: "tasks", ID: "BL-4"}: {Readiness: "ready"},
+			{Source: "tasks", ID: "BL-5"}: {Readiness: "waiting"},
+			{Source: "tasks", ID: "BL-6"}: {Readiness: "unknown"},
+		},
+		Items: []model.Item{
+			// 6 open items, one in each readiness bucket.
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "active", Category: model.Active, Priority: model.Urgent, Due: "2026-12-20", Criteria: []model.Criterion{{Text: "Human: sign off", Checked: false}}, Created: t0},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-2"}, Status: "todo", Category: model.Todo, Priority: model.High, Due: "2026-12-01", Created: t0},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "active", Category: model.Active, Priority: model.Medium, Due: "2026-12-21", Created: t0}, // today is NOT overdue
+			{Ref: model.Ref{Source: "tasks", ID: "BL-4"}, Status: "todo", Category: model.Todo, Priority: model.Low, Due: "2026-12-25", Created: t0},        // future is NOT overdue
+			{Ref: model.Ref{Source: "tasks", ID: "BL-5"}, Status: "todo", Category: model.Todo, Priority: "", Due: "not-a-date", Created: t0},               // unparseable ignored
+			{Ref: model.Ref{Source: "tasks", ID: "BL-6"}, Status: "draft", Category: model.Backlog, Priority: model.High, Created: t0},
+			// Closed items in window with types and 7 distinct labels (top 6 kept).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-10"}, Status: "done", Category: model.Done, Type: "feature", Labels: []string{"l1", "l2", "l3", "l4", "l5", "l6", "l7"}, Created: t0, Closed: now.Add(-24 * time.Hour)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-11"}, Status: "done", Category: model.Done, Type: "feature", Labels: []string{"l2", "l3", "l4", "l5", "l6", "l7"}, Created: t0, Closed: now.Add(-24 * time.Hour)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-12"}, Status: "done", Category: model.Done, Type: "bug", Labels: []string{"l7"}, Created: t0, Closed: now.Add(-24 * time.Hour)},
+		},
+	}
+
+	samples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, map[string]SourceTimeline{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+
+	if flow.Open == nil || flow.Open.Readiness == nil {
+		t.Fatalf("missing open.readiness: %+v", flow.Open)
+	}
+	rd := *flow.Open.Readiness
+	sum := rd.Ready + rd.Active + rd.Blocked + rd.HumanGated + rd.Waiting + rd.Unknown
+	if sum != flow.Open.Count || sum != 6 {
+		t.Fatalf("readiness sum = %d, open.count = %d, want 6 (%+v)", sum, flow.Open.Count, rd)
+	}
+	wantRD := FlowReadiness{Ready: 1, Active: 1, Blocked: 1, HumanGated: 1, Waiting: 1, Unknown: 1, Overdue: 2}
+	if rd != wantRD {
+		t.Errorf("readiness = %+v, want %+v", rd, wantRD)
+	}
+
+	wantPrio := []PriorityCount{
+		{Priority: "urgent", Count: 1},
+		{Priority: "high", Count: 2},
+		{Priority: "medium", Count: 1},
+		{Priority: "low", Count: 1},
+		{Priority: "none", Count: 1},
+	}
+	if !slices.Equal(flow.Open.ByPriority, wantPrio) {
+		t.Errorf("byPriority = %+v, want %+v", flow.Open.ByPriority, wantPrio)
+	}
+
+	wantTypes := []TypeCount{{Type: "feature", Count: 2}, {Type: "bug", Count: 1}}
+	if !slices.Equal(flow.ClosedByType, wantTypes) {
+		t.Errorf("closedByType = %+v, want %+v", flow.ClosedByType, wantTypes)
+	}
+
+	// l7=3, l2..l6=2 (alphabetical tiebreak), l1=1 dropped as 7th.
+	wantLabels := []LabelCount{
+		{Label: "l7", Count: 3},
+		{Label: "l2", Count: 2},
+		{Label: "l3", Count: 2},
+		{Label: "l4", Count: 2},
+		{Label: "l5", Count: 2},
+		{Label: "l6", Count: 2},
+	}
+	if !slices.Equal(flow.ClosedByLabel, wantLabels) {
+		t.Errorf("closedByLabel = %+v, want %+v", flow.ClosedByLabel, wantLabels)
+	}
+
+	// All-none priorities and no overdue omit byPriority and overdue in JSON.
+	noneSnap := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		Items:    []model.Item{{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "todo", Category: model.Todo, Created: t0}},
+	}
+	noneSamples, err := ComputeFlow(context.Background(), noneSnap, query.Query{}, w, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noneFlow := BuildFlow(noneSamples)
+	if len(noneFlow.Open.ByPriority) != 0 {
+		t.Errorf("all-none byPriority = %+v, want omitted", noneFlow.Open.ByPriority)
+	}
+	raw, err := json.Marshal(noneFlow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"overdue"`) || strings.Contains(string(raw), `"byPriority"`) {
+		t.Errorf("JSON unexpectedly contains overdue/byPriority: %s", raw)
+	}
+}
+
+// Catches regressions in reopened-item counting on full-timeline sources
+// (including working-tree overlay, deduplicating multiple reopens on one item,
+// ignoring canceled->open and out-of-window reopens) and omission without full
+// timelines.
+func TestFlowReopened(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, err := NewWindow(now, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := project.Settings{
+		Statuses: []project.StatusConfig{
+			{Key: "todo", Name: "To Do", Category: "todo"},
+			{Key: "active", Name: "In Progress", Category: "active"},
+			{Key: "done", Name: "Done", Category: "done"},
+			{Key: "canceled", Name: "Canceled", Category: "canceled"},
+		},
+	}
+	t0 := now.Add(-10 * 24 * time.Hour)
+	snap := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		Items: []model.Item{
+			// BL-1: done -> todo -> done -> active inside window (counted once, also closed in window).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "active", Category: model.Active, Created: t0, Updated: now.Add(-1 * time.Hour)},
+			// BL-2: committed done inside window, working-tree overlay moved back to todo inside window (reopened).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-2"}, Status: "todo", Category: model.Todo, Created: t0, Updated: now.Add(-2 * time.Hour)},
+			// BL-3: canceled -> todo inside window (NOT reopened, canceled is not done).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "todo", Category: model.Todo, Created: t0, Updated: now.Add(-2 * time.Hour)},
+			// BL-4: done -> todo BEFORE window (NOT counted).
+			{Ref: model.Ref{Source: "tasks", ID: "BL-4"}, Status: "todo", Category: model.Todo, Created: now.Add(-60 * 24 * time.Hour), Updated: now.Add(-40 * 24 * time.Hour)},
+			// BL-5: closed cleanly in window on full-timeline source.
+			{Ref: model.Ref{Source: "tasks", ID: "BL-5"}, Status: "done", Category: model.Done, Created: t0, Updated: now.Add(-3 * time.Hour)},
+			// LIN-1: closed in window on non-full-timeline source (must not enter reopened.of).
+			{Ref: model.Ref{Source: "linear", ID: "LIN-1"}, Status: "done", Category: model.Done, Created: t0, Closed: now.Add(-3 * time.Hour)},
+		},
+	}
+	timelines := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"BL-1": {
+					{Time: now.Add(-8 * 24 * time.Hour), Status: "done"},
+					{Time: now.Add(-6 * 24 * time.Hour), Status: "todo"},
+					{Time: now.Add(-4 * 24 * time.Hour), Status: "done"},
+					{Time: now.Add(-1 * time.Hour), Status: "active"},
+				},
+				"BL-2": {
+					{Time: now.Add(-5 * 24 * time.Hour), Status: "done"},
+				},
+				"BL-3": {
+					{Time: now.Add(-5 * 24 * time.Hour), Status: "canceled"},
+					{Time: now.Add(-2 * time.Hour), Status: "todo"},
+				},
+				"BL-4": {
+					{Time: now.Add(-50 * 24 * time.Hour), Status: "done"},
+					{Time: now.Add(-40 * 24 * time.Hour), Status: "todo"},
+				},
+				"BL-5": {
+					{Time: now.Add(-5 * 24 * time.Hour), Status: "active"},
+					{Time: now.Add(-3 * time.Hour), Status: "done"},
+				},
+			},
+		},
+		"linear": {Full: false},
+	}
+
+	samples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, timelines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+	// Full-timeline items closed in window: BL-1, BL-2, BL-3 (canceled counts as closed), BL-5 -> of = 4.
+	// Reopened items in window: BL-1, BL-2 -> count = 2.
+	if flow.Reopened == nil || flow.Reopened.Count != 2 || flow.Reopened.Of != 4 {
+		t.Fatalf("reopened = %+v, want {Count:2 Of:4}", flow.Reopened)
+	}
+
+	// Without any full timeline, reopened must be omitted.
+	noFullSamples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, map[string]SourceTimeline{"linear": {Full: false}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noFullFlow := BuildFlow(noFullSamples); noFullFlow.Reopened != nil {
+		t.Errorf("reopened without full timeline = %+v, want nil", noFullFlow.Reopened)
 	}
 }

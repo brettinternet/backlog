@@ -574,6 +574,45 @@ func writeStats(out io.Writer, r stats.Report) error {
 			}
 		}
 		writeDist("Age of open", r.Flow.Open.Age, true)
+		if r.Flow.Open.Readiness != nil {
+			rd := *r.Flow.Open.Readiness
+			if rd.Ready+rd.Active+rd.Blocked+rd.HumanGated+rd.Waiting+rd.Unknown > 0 {
+				var parts []string
+				if rd.Ready > 0 {
+					parts = append(parts, fmt.Sprintf("%d ready", rd.Ready))
+				}
+				if rd.Active > 0 {
+					parts = append(parts, fmt.Sprintf("%d active", rd.Active))
+				}
+				if rd.Blocked > 0 {
+					parts = append(parts, fmt.Sprintf("%d blocked", rd.Blocked))
+				}
+				if rd.HumanGated > 0 {
+					parts = append(parts, fmt.Sprintf("%d human", rd.HumanGated))
+				}
+				if rd.Waiting > 0 {
+					parts = append(parts, fmt.Sprintf("%d waiting", rd.Waiting))
+				}
+				if rd.Unknown > 0 {
+					parts = append(parts, fmt.Sprintf("%d unknown", rd.Unknown))
+				}
+				if rd.Overdue > 0 {
+					parts = append(parts, fmt.Sprintf("%d overdue", rd.Overdue))
+				}
+				fmt.Fprintf(&b, "  %-12s  %s\n", "Readiness", strings.Join(parts, " · "))
+			}
+		}
+		if len(r.Flow.Open.ByPriority) > 0 {
+			parts := make([]string, 0, len(r.Flow.Open.ByPriority))
+			for _, pr := range r.Flow.Open.ByPriority {
+				name := pr.Priority
+				if name == "medium" {
+					name = "med"
+				}
+				parts = append(parts, fmt.Sprintf("%d %s", pr.Count, name))
+			}
+			fmt.Fprintf(&b, "  %-12s  %s\n", "Priority", strings.Join(parts, " · "))
+		}
 	}
 	if r.Flow.Lead != nil {
 		writeDist("Lead time", *r.Flow.Lead, false)
@@ -595,6 +634,28 @@ func writeStats(out io.Writer, r stats.Report) error {
 			}
 			fmt.Fprintf(&b, "  %-12s  %d %s at %d closed a week\n", "Clears in", fc.Weeks, unit, fc.Rate)
 		}
+	}
+	if r.Flow.Reopened != nil && r.Flow.Reopened.Count > 0 {
+		if r.Flow.Reopened.Of > 0 {
+			pct := float64(r.Flow.Reopened.Count) * 100 / float64(r.Flow.Reopened.Of)
+			fmt.Fprintf(&b, "  %-12s  %d of %d (%.0f%%)\n", "Reopened", r.Flow.Reopened.Count, r.Flow.Reopened.Of, pct)
+		} else {
+			fmt.Fprintf(&b, "  %-12s  %d\n", "Reopened", r.Flow.Reopened.Count)
+		}
+	}
+	if len(r.Flow.ClosedByType) > 0 {
+		parts := make([]string, 0, len(r.Flow.ClosedByType))
+		for _, tc := range r.Flow.ClosedByType {
+			parts = append(parts, fmt.Sprintf("%d %s", tc.Count, textutil.Line(tc.Type)))
+		}
+		fmt.Fprintf(&b, "  %-12s  %s\n", "Closed mix", strings.Join(parts, " · "))
+	}
+	if len(r.Flow.ClosedByLabel) > 0 {
+		parts := make([]string, 0, len(r.Flow.ClosedByLabel))
+		for _, lc := range r.Flow.ClosedByLabel {
+			parts = append(parts, fmt.Sprintf("%d %s", lc.Count, textutil.Line(lc.Label)))
+		}
+		fmt.Fprintf(&b, "  %-12s  %s\n", "Top labels", strings.Join(parts, " · "))
 	}
 	if r.Flow.Proof != nil {
 		b.WriteString(formatCLIStatsProof(*r.Flow.Proof) + "\n")
@@ -646,6 +707,61 @@ func writeStats(out io.Writer, r stats.Report) error {
 			fmt.Fprintf(&b, "  %-10s  %s\n", col, "CREATED")
 			for i, label := range r.Window.Buckets {
 				fmt.Fprintf(&b, "  %-10s  %d\n", label, r.Flow.Created[i])
+			}
+		}
+		if hasClosed {
+			totalCreated, totalClosed, totalCanceled := 0, 0, 0
+			for _, c := range r.Flow.Created {
+				totalCreated += c
+			}
+			for _, c := range r.Flow.Closed {
+				totalClosed += c
+			}
+			for _, c := range r.Flow.Canceled {
+				totalCanceled += c
+			}
+			net := totalCreated - totalClosed
+			netStr := "0"
+			if net > 0 {
+				netStr = fmt.Sprintf("+%d", net)
+			} else if net < 0 {
+				netStr = fmt.Sprintf("%d", net)
+			}
+			line := fmt.Sprintf("  %-12s  +%d / -%d · net %s", "Net flow", totalCreated, totalClosed, netStr)
+			if totalCanceled > 0 {
+				line += fmt.Sprintf(" · %d canceled", totalCanceled)
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	if len(r.Flow.Assignees) > 0 && !stats.HasSingleAssigneeFilter(r.Flow.Query) {
+		hasAssigned := false
+		for _, a := range r.Flow.Assignees {
+			if !a.Unassigned {
+				hasAssigned = true
+				break
+			}
+		}
+		if hasAssigned {
+			nameWidth := len("ASSIGNEE")
+			labels := make([]string, len(r.Flow.Assignees))
+			for i, a := range r.Flow.Assignees {
+				lbl := textutil.Line(cmp.Or(a.Name, a.Assignee))
+				if a.Unassigned {
+					lbl = "unassigned"
+				} else if a.Me {
+					lbl += "  me"
+				}
+				labels[i] = lbl
+				nameWidth = max(nameWidth, ansi.StringWidth(lbl))
+			}
+			fmt.Fprintf(&b, "  %-*s  %4s  %6s  %7s  %6s  %5s\n", nameWidth, "ASSIGNEE", "OPEN", "ACTIVE", "BLOCKED", "CLOSED", "CYCLE")
+			for i, a := range r.Flow.Assignees {
+				cyc := "—"
+				if a.Cycle != nil {
+					cyc = stats.FormatDuration(*a.Cycle)
+				}
+				fmt.Fprintf(&b, "  %s  %4d  %6d  %7d  %6d  %5s\n", pad(labels[i], labels[i], nameWidth), a.Open, a.Active, a.Blocked, a.Closed, cyc)
 			}
 		}
 	}

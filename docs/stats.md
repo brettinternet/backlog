@@ -44,14 +44,19 @@ Reviews and Activity cover a repository in the window, not the query, and their 
 | Metric | Definition |
 | --- | --- |
 | Open by status | Open items now, per status in workflow order. Keys a status `includes` (D36) count under their entry. |
+| Readiness (`open.readiness`) | Partition of open matched items summing to `open.count`: `humanGated` (unchecked D47 `Human:` step), `blocked`, `active` (in an `active` category, not human-gated/blocked), `ready`, `waiting` (excluding `humanGated`), and `unknown`, plus `overdue` (parseable `YYYY-MM-DD` `due` strictly before today in the clock's time zone, omitted when 0). Rendered in the TUI as a proportional glyph bar (`█` ready, `▓` active, `▒` blocked/human, `░` waiting/unknown) with non-zero counts. |
+| Priority (`open.byPriority`) | Open matched items by priority in canonical order (`urgent`, `high`, `medium`, `low`, `none`), omitting zero-count priorities and omitted altogether when all open items are `none`. |
 | Age of open | Now minus `created`, over open items: `p50`, `p85`, and the oldest. |
 | Created | Items whose `created` falls in each bucket. |
-| Closed | Items that first entered a `done` or `canceled` category in each bucket. Canceled is also reported separately. |
+| Closed | Items that first entered a `done` or `canceled` category in each bucket. Canceled is also reported separately; TUI shows net flow (`+created / -closed · net N`) and canceled count (when > 0) under the bucket chart. |
 | Lead time | `created` to closed, for items closed in the window. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by closed time, `null` for empty buckets, omitted when empty or single-bucket; workspace merges combine underlying per-bucket samples first). |
 | Cycle time | First entry into an `active` category to closed, for items closed in the window. An item with no observed active status is `unknown`, never zero. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by closed time). |
 | Time in status | For each status, how long items that left it in the window had spent there. Only for sources with a full timeline. |
 | Past p85 | Active items whose time since first becoming active already exceeds the cycle-time `p85`. |
 | Clears in | Open matched items divided by the median and by the 15th-percentile weekly closed count, each rounded up to whole weeks. Omitted with fewer than four week buckets. When the 15th-percentile rate is zero, only the median figure is shown. |
+| Reopened (`reopened`) | For sources with a full timeline, matched items transitioning from `done` back to an open category inside the window (including working-tree overlay), out of full-timeline matched items closed in the window (`{count, of}`). Omitted when no full timeline is present. |
+| Closed mix (`closedByType`, `closedByLabel`) | Items closed in the window by `type` (sorted by count descending then type ascending, omitted when all untyped) and top 6 `labels` (sorted by count descending then label ascending, omitted when unlabeled). |
+| Assignees (`assignees`) | Per-assignee workload (`open`, `active`, `blocked` including `waiting`/`human-step`, `closed`, and median `cycle` time in seconds), marking `me` per source (D11), counting multi-assignee items under each assignee, and appending `unassigned` when the population has both assigned and unassigned items. Sorted by `open` descending, then `active` descending, then `name` ascending — never `closed` descending (D48). Hidden in TUI and CLI text when every matched item is unassigned or when the applied query filters to a single assignee (e.g. `assignee:me`). |
 | Proof | For items closed in the window on sources with criteria, checked non-`Human:` criteria and definition-of-done entries per bucket by evidence kind (`ran`, `claimed`, `missing`) and the window `ran` share (`Observed`), plus per-bucket items whose every such entry is `current` as a share of items whose state could be derived (`Proved`). Items with no linked change or underivable state count in `unknown` and stay out of the share, never as unproved. |
 
 `Observed` reads directly from item and `archive/` files so it remains accurate over any window. `Proved` depends on linked changes: over longer windows (`12w`/`26w`/`1y`), deleted local branches or pull requests past `changes.MaxPulls` (1,000) without landed-commit links fall into `unknown` and stay out of the share rather than reading as unproved.
@@ -153,13 +158,20 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
    To Do         14  ███████        Dec  7      ████           8    ███████       14
    In Progress    6  ███            Dec 14      ███████▌      15    ██████        12
    In Review      7  ███▌           Dec 21      ███▌           7    ███████████▌  23
+                                    Total       +42 / -58 · net -16 · 1 canceled
 
    Age of open    p50  6d   p85 34d   oldest 16w         Time in status    p50    p85
    Lead time      p50  3d   p85 11d   █▇▅▄               To Do              2d     9d   ────────█┤
    Cycle time     p50  5h   p85  2d   4 unknown   █▆▄▃   In Progress        4h     1d   ──────█─┤
    Past p85       3 active                               In Review          1d     4d   ───────█┤
    Clears in      3 to 4 weeks at 12 to 9 closed a week
+   Reopened       2 of 58 (3%)
    Proof          ran 74% (40/54)   proved 68% (3 unknown)   ▁▄▆█
+
+   Readiness      █████▓▓▓▓▒▒░░   12 ready · 10 active · 3 blocked · 2 human · 1 waiting · 3 unknown · 2 overdue
+   Priority       2 urgent · 9 high · 14 med · 6 low
+   Closed mix     24 feature · 11 bug · 3 chore
+   Top labels     12 tui · 9 engine · 5 docs
 
  Reviews · github acme/app                                               partial · read 120 of 340
 
@@ -206,7 +218,7 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
  assignee:me is:open                                                                    stats · 4w
 ```
 
-Reading it: the tab is Mine, so Flow drops `is:open` and reports `assignee:me` in every state. Review requests are piling up on `bob` (seven waiting, the oldest six days) while `review-bot` responds in minutes, and the forge read is still backfilling.
+Reading it: the tab is Mine, so Flow drops `is:open` and reports `assignee:me` in every state (omitting the Assignees table because the query already narrows to one assignee; unfiltered tabs show `Assignee / Open / Active / Blocked / Closed / Cycle` sorted by open then active). Review requests are piling up on `bob` (seven waiting, the oldest six days) while `review-bot` responds in minutes, and the forge read is still backfilling.
 
 ## JSON
 
@@ -220,13 +232,23 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
     "status": "ok", "query": "assignee:me",
     "open": {"count": 31,
              "byStatus": [{"status": "todo", "name": "To Do", "category": "todo", "count": 14}],
-             "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0}},
+             "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0},
+             "readiness": {"ready": 12, "active": 10, "blocked": 3, "humanGated": 2, "waiting": 1, "unknown": 3, "overdue": 2},
+             "byPriority": [{"priority": "urgent", "count": 2}, {"priority": "high", "count": 9}]},
     "created": [12, 8, 15, 7], "closed": [9, 14, 12, 23], "canceled": [0, 1, 0, 0],
     "lead": {"p50": 259200, "p85": 950400, "n": 58, "unknown": 0, "byBucket": [432000, 345600, 259200, 172800]},
     "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4, "byBucket": [43200, 28800, 18000, 10800]},
     "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
     "pastP85": 3,
     "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9},
+    "assignees": [
+      {"assignee": "alice", "name": "alice", "open": 9, "active": 3, "blocked": 2, "closed": 14, "cycle": 14400},
+      {"assignee": "bob", "name": "bob", "me": true, "open": 6, "active": 2, "blocked": 0, "closed": 19, "cycle": 18000},
+      {"assignee": "", "name": "unassigned", "unassigned": true, "open": 16, "active": 1, "blocked": 4, "closed": 25, "cycle": 43200}
+    ],
+    "closedByType": [{"type": "feature", "count": 24}, {"type": "bug", "count": 11}],
+    "closedByLabel": [{"label": "tui", "count": 12}, {"label": "engine", "count": 9}],
+    "reopened": {"count": 2, "of": 58},
     "proof": {
       "observed": {"ran": [6, 9, 11, 14], "claimed": [3, 2, 2, 1], "missing": [3, 2, 1, 0], "share": 0.7407},
       "proved": {"status": "ok", "current": [0, 4, 9, 14], "of": [4, 10, 12, 14], "unknown": [1, 1, 1, 0], "share": 0.675}
@@ -271,4 +293,4 @@ A panel that isn't `ok` carries `reason`. An `unavailable` panel carries only `s
 
 ## Not included
 
-Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: Flow workload and assignees (`BL-247`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
+Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.

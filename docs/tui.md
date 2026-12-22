@@ -199,7 +199,13 @@ per-snapshot caching, loading archived items only while stats is showing without
 changing what list, board, or tree see. Native and Backlog.md status timelines
 read from Git on the worker (never the update loop) and cache by HEAD commit;
 Flow shows `partial` while the first read runs or when a read hits its one-year,
-20,000-commit, or deadline bound. On projects with criteria-capable sources,
+20,000-commit, or deadline bound. Flow renders net flow (`+created / -closed ·
+net N`) and canceled count (when > 0) under the bucket chart, a proportional
+`Readiness` glyph bar (`█` ready, `▓` active, `▒` blocked/human, `░`
+waiting/unknown) with non-zero counts and overdue count, populated `Priority`,
+`Closed mix`, `Top labels`, and `Reopened` lines, and an `Assignees` workload
+table sorted by `open` then `active` (hidden when all items are unassigned or
+when the applied query filters to a single assignee). On projects with criteria-capable sources,
 Flow also shows one `Proof` line with the observed `ran` share, derived
 `proved` share (with `unknown` count), and an inline per-bucket trend sparkline
 (`▁▂▃▄▅▆▇█`, `·` for empty/underivable buckets, plotting `proved%` when any
