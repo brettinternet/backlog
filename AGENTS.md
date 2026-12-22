@@ -33,7 +33,7 @@
 - **Local provider override:** inherited `backlog-md` status-as-claim guidance, Backlog.md CLI/MCP writes, Worklease `backlog-md:` keys, and queue/launcher paths that derive them are disabled in this repository. This overrides generic skills referring to `@backlog/`. Only the native wrapper and claimed loop above may launch work; incompatible supervisors must stay stopped. Do not restart a legacy continuation after cutover. Shared-skill migration is separate BL-46 work.
 - Commit backlog changes separately in the primary checkout with `docs(backlog): …`. Other sessions change `backlog/` at the same time, so commit only your own task files, by path: `git add FILES` then `git commit -m MESSAGE -- FILES`. A commit limited to paths leaves out whatever another session has staged. If Git reports that `index.lock` exists, another session is using the index: retry after a few seconds, and never delete the lock.
 - A task labelled `human` needs the owner: credentials, publishing, pushing, or other repositories. Don't start one without explicit instruction.
-- Never skip, delete, or weaken a test to make the gate pass. Stop and escalate instead.
+- Never skip, delete, or weaken a test to make the gate pass. Stop and escalate instead. Record the `No test was deleted, skipped, or weakened` DoD entry by running `task check:tests-kept` (`ac ID check N --dod -- task check:tests-kept`); when a test was removed on purpose, record `--evidence` with the reason instead, which reads as `claimed`.
 
 ## Git and GitHub
 

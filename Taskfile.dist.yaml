@@ -50,6 +50,14 @@ tasks:
       - task: cli:check
       - task: changelog:check
 
+  check:tests-kept:
+    desc: Fail if committed changes since merge-base with main dropped or skipped Go tests
+    cmd: mise exec -- python3 scripts/check-tests-kept {{.CLI_ARGS}}
+
+  check:tests-kept:test:
+    desc: Verify the tests-kept check script
+    cmd: mise exec -- python3 -B -m unittest discover -s scripts -p 'test_check_tests_kept.py'
+
   check:staged:
     desc: Run pre-commit checks on staged files
     aliases: [check-staged]
@@ -76,6 +84,7 @@ tasks:
     deps:
       - task: backlog:test
       - task: release:test
+      - task: check:tests-kept:test
 
   race:
     desc: Run tests with the race detector

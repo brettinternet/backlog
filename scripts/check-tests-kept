@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Check that committed changes since merge-base do not drop or skip Go tests."""
+
+import argparse
+from collections import Counter
+import difflib
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+_GO_NON_CODE_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|`[^`]*`"
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+)
+
+_TEST_FUNC_RE = re.compile(r"\bfunc\s+((?:Test|Benchmark|Fuzz)\w*)\s*\(")
+_SKIP_CALL_RE = re.compile(r"(?<![\w.])(t|b|f|tb)\s*\.\s*(Skip(?:f|Now)?)\s*\(")
+
+
+def strip_go_non_code(source: str) -> str:
+    """Replace Go comments and string/rune literals with spaces, preserving newlines."""
+    return _GO_NON_CODE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), source)
+
+
+def extract_test_funcs(source: str) -> Counter[str]:
+    code = strip_go_non_code(source)
+    return Counter(_TEST_FUNC_RE.findall(code))
+
+
+def extract_skip_calls(source: str) -> list[tuple[int, str]]:
+    """Return (1-based line number, 'recv.Method') for each Skip/Skipf/SkipNow call."""
+    code = strip_go_non_code(source)
+    return [
+        (code.count("\n", 0, match.start()) + 1, f"{match.group(1)}.{match.group(2)}")
+        for match in _SKIP_CALL_RE.finditer(code)
+    ]
+
+
+def added_skip_calls(old_source: str, new_source: str) -> list[tuple[int, str]]:
+    old_calls = extract_skip_calls(old_source)
+    new_calls = extract_skip_calls(new_source)
+    delta = Counter(call for _, call in new_calls) - Counter(call for _, call in old_calls)
+    if not delta:
+        return []
+
+    changed_lines: set[int] = set()
+    if old_source:
+        matcher = difflib.SequenceMatcher(None, old_source.splitlines(), new_source.splitlines())
+        for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+            if tag in ("insert", "replace"):
+                changed_lines.update(range(j1 + 1, j2 + 1))
+    else:
+        changed_lines.update(lineno for lineno, _ in new_calls)
+
+    added: list[tuple[int, str]] = []
+    for call_name, count in sorted(delta.items()):
+        matching = [lineno for lineno, call in new_calls if call == call_name]
+        preferred = [lineno for lineno in matching if lineno in changed_lines]
+        fallback = [lineno for lineno in matching if lineno not in changed_lines]
+        chosen = preferred[:count] if len(preferred) >= count else (preferred + fallback)[-count:]
+        for lineno in sorted(chosen):
+            added.append((lineno, call_name))
+    return sorted(added)
+
+
+def _git_bytes(cwd: Path | None, *args: str) -> bytes:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return proc.stdout
+
+
+def _git(cwd: Path | None, *args: str) -> str:
+    return _git_bytes(cwd, *args).decode("utf-8", errors="replace").strip()
+
+
+def _git_show(root: Path, rev: str, path: str) -> str:
+    proc = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=root, capture_output=True)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def parse_name_status_z(raw: bytes) -> list[tuple[str, str, str | None]]:
+    """Parse `git diff --name-status -M -z` output into (status, path, new_path)."""
+    if not raw:
+        return []
+    parts = raw.decode("utf-8", errors="surrogateescape").split("\0")
+    if parts and parts[-1] == "":
+        parts.pop()
+    entries: list[tuple[str, str, str | None]] = []
+    i = 0
+    while i < len(parts):
+        status = parts[i]
+        i += 1
+        if status.startswith(("R", "C")):
+            old_path, new_path = parts[i], parts[i + 1]
+            i += 2
+            entries.append((status[0], old_path, new_path))
+        else:
+            path = parts[i]
+            i += 1
+            entries.append((status[0], path, None))
+    return entries
+
+
+def check_repo(base_ref: str = "main", cwd: Path | None = None) -> list[str]:
+    root = Path(_git(cwd, "rev-parse", "--show-toplevel"))
+    base_commit = _git(root, "merge-base", base_ref, "HEAD")
+    head_commit = _git(root, "rev-parse", "HEAD")
+    if base_commit == head_commit:
+        return []
+
+    raw = _git_bytes(root, "diff", "--name-status", "-M", "-z", base_commit, head_commit)
+    entries = parse_name_status_z(raw)
+
+    base_funcs: Counter[str] = Counter()
+    head_funcs: Counter[str] = Counter()
+    skip_findings: list[str] = []
+
+    for status, path, new_path in entries:
+        if status == "A":
+            if not path.endswith("_test.go"):
+                continue
+            new_src = _git_show(root, head_commit, path)
+            head_funcs += extract_test_funcs(new_src)
+            for lineno, call in added_skip_calls("", new_src):
+                skip_findings.append(f"added skip: {path}:{lineno}: {call}")
+        elif status == "D":
+            if not path.endswith("_test.go"):
+                continue
+            old_src = _git_show(root, base_commit, path)
+            base_funcs += extract_test_funcs(old_src)
+        elif status in ("M", "T"):
+            if not path.endswith("_test.go"):
+                continue
+            old_src = _git_show(root, base_commit, path)
+            new_src = _git_show(root, head_commit, path)
+            base_funcs += extract_test_funcs(old_src)
+            head_funcs += extract_test_funcs(new_src)
+            for lineno, call in added_skip_calls(old_src, new_src):
+                skip_findings.append(f"added skip: {path}:{lineno}: {call}")
+        elif status == "R" and new_path is not None:
+            old_src = _git_show(root, base_commit, path) if path.endswith("_test.go") else ""
+            new_src = _git_show(root, head_commit, new_path) if new_path.endswith("_test.go") else ""
+            if path.endswith("_test.go"):
+                base_funcs += extract_test_funcs(old_src)
+            if new_path.endswith("_test.go"):
+                head_funcs += extract_test_funcs(new_src)
+                for lineno, call in added_skip_calls(old_src, new_src):
+                    skip_findings.append(f"added skip: {new_path}:{lineno}: {call}")
+
+    findings: list[str] = []
+    dropped = base_funcs - head_funcs
+    for name in sorted(dropped):
+        findings.append(f"dropped test: {name} (-{dropped[name]})")
+    findings.extend(skip_findings)
+    return findings
+
+
+def build_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(
+        prog="check-tests-kept",
+        description=(
+            "Compare committed *_test.go files from git merge-base with --base to HEAD. "
+            "Fails if any Go Test*, Benchmark*, or Fuzz* function count decreased or if any "
+            "t/b/f/tb Skip, Skipf, or SkipNow call was added in code."
+        ),
+        epilog=(
+            "Note: this check only detects dropped test functions and added skip calls; "
+            "it cannot detect weakened assertions."
+        ),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    parser.add_argument(
+        "--base",
+        default="main",
+        metavar="REF",
+        help="Git ref to compute merge-base against HEAD (default: main)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        findings = check_repo(base_ref=args.base)
+    except RuntimeError as exc:
+        print(f"check-tests-kept: {exc}", file=sys.stderr)
+        return 2
+    for line in findings:
+        print(line)
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
