@@ -217,9 +217,14 @@ metadata and only that section key. A missing section is `""`.
 - Native reads return stored edges only; inverse edges aren't computed.
 - Nonempty criteria and DoD also appear as `criteria` and `dod` arrays of
   `{text, checked, evidence?, proof?}`. When `evidence` is nonempty, `proof`
-  reports `{kind, commit?, command?, note?}` parsed from `evidence` (omitted
-  when `evidence` is empty; [proof.md](proof.md#evidence)). The Markdown
-  sections include evidence lines.
+  reports `{kind, commit?, command?, note?, state?, reason?}` parsed from
+  `evidence` (omitted when `evidence` is empty; [proof.md](proof.md#evidence)).
+  When at least one entry has a commit stamp and the item has a linked change
+  from local Git or cached forge pull requests (never triggering remote forge
+  network requests), `state` (`current`, `stale`, or `unknown`) and `reason`
+  (`no-commit`, `not-in-change`, or the change's unknown/stale reason) are
+  derived; items with no linked change omit `state`. The Markdown sections
+  include evidence lines.
 - With coordination enabled, `data.resource` is the item's claim key, and
   `data.claims` lists the item's past and current claims from Worklease
   history, oldest first: `{claimId, session, agent, acquiredAt, endedAt?,
@@ -281,6 +286,31 @@ check runs of each open pull request also carry their node `id`,
 `log`, the failed job's log excerpt, or `logUnavailable` with why there is
 none. Text output prints the
 verdict, then one reason per line. Without it, output is unchanged.
+
+### `bl proof ID [-- COMMAND [ARG...]]`
+
+Prints an item's proof of delivery in Markdown: each linked change at its
+furthest stage (head, checks, and tour), a compact `ran`/`claimed` summary, and
+every acceptance criterion and definition-of-done entry in order with its kind,
+derived state, optional `independent` mark, and GFM-safe evidence code spans
+([proof.md](proof.md#bl-proof-id----command)). On a source without criteria, it
+renders the linked changes and any run without an entry table. Read-only: it
+leaves the item version unchanged and writes nothing.
+
+With `-- COMMAND [ARG...]`, `bl` runs `COMMAND` directly without a shell in the
+invocation directory under the same recording and stamping rules as
+`bl ac -- COMMAND`, adding one unstored item-level row on exit 0. A failing
+command prints nothing to stdout and exits 5 (`rejected`) with `command` and
+`exitStatus` in `error.details`.
+
+`--json` returns `data.item`, `data.changes` (`id`, `stage`, `state`, `reason?`,
+`head?`, `checks?`, `tour?`), `data.entries` (`list`, `index`, `text`,
+`checked`, `human`, `evidence?`, `proof?` including `state`, `reason`, and
+optional `independent: true` when the local event log shows a non-empty
+recording session that never claimed or activated the item while another session
+did; session IDs and hostnames are never published), `data.runs` (`command`,
+`commit?`, `reason?`), and `data.summary` (`ran`, `claimed`, `current`,
+`stale`, `unknown`, `missing`, `unchecked`).
 
 ### `bl tour ID [FILE|-]`
 

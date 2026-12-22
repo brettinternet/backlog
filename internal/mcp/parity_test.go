@@ -421,6 +421,30 @@ func TestEventsMatchCLI(t *testing.T) {
 	if code, out := run("changes", "1"); code != 0 || !strings.Contains(out, `"tour":{"ref":"`+parityHead+`","steps":1,"stale":false}`) {
 		t.Fatalf("bl changes with a tour: %d %s", code, out)
 	}
+	// bl proof and the MCP proof tool return the exact same item, changes,
+	// entries, runs (empty), and summary without running anything.
+	code, out = run("proof", "1")
+	var cliProof struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &cliProof) != nil {
+		t.Fatalf("bl proof: %d %s", code, out)
+	}
+	for _, key := range []string{`"item":`, `"changes":`, `"entries":`, `"runs":[]`, `"summary":`} {
+		if !strings.Contains(string(cliProof.Data), key) {
+			t.Fatalf("bl proof missing %s: %s", key, cliProof.Data)
+		}
+	}
+	result, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "proof", Arguments: map[string]any{"id": "1"}})
+	if err != nil || result.IsError {
+		t.Fatalf("mcp proof: %v %+v", err, result)
+	}
+	cliData, mcpData = nil, nil
+	_ = json.Unmarshal(cliProof.Data, &cliData)
+	_ = json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &mcpData)
+	if !reflect.DeepEqual(cliData, mcpData) {
+		t.Fatalf("proof differs\nMCP %v\nCLI %v", mcpData, cliData)
+	}
 	stale := strings.Repeat("0", 40)
 	if code, out := run("tour", "1", tourFile(stale)); code == 0 || !strings.Contains(out, "is the head of no change linked to BL-1") {
 		t.Fatalf("bl tour with another ref: %d %s", code, out)

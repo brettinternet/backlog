@@ -23,6 +23,10 @@ func recordClaimEvent(ctx context.Context, item model.Item, kind string, result 
 }
 
 func recordClaimEventWithID(ctx context.Context, item model.Item, kind, claimID string, result *model.ClaimResult) {
+	recordClaimEventWithChanges(ctx, item, kind, claimID, nil, result)
+}
+
+func recordClaimEventWithChanges(ctx context.Context, item model.Item, kind, claimID string, changes map[string]hooks.Change, result *model.ClaimResult) {
 	cfg, ok := ctx.Value(claimEventsKey{}).(project.Config)
 	if !ok || cfg.Paths.StateDir == "" {
 		return
@@ -36,6 +40,9 @@ func recordClaimEventWithID(ctx context.Context, item model.Item, kind, claimID 
 		versions = []string{claimID}
 	}
 	e := makeEvent(ctx, cfg, item, kind, origin, versions)
+	if len(changes) > 0 {
+		e.Changes = changes
+	}
 	err := hooks.New(cfg.Paths.StateDir, cfg.Project.ID).Update(ctx, func(tx *hooks.Transaction) error { _, err := tx.Append(e); return err })
 	if err != nil {
 		result.EventError = err.Error()

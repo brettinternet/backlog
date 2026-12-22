@@ -52,6 +52,7 @@ by the configured source IDs and types for `source:` filters.
 | `events` | `since`, `query`, `limit` (0 or omitted: 100) | `bl events --since` (no follow) |
 | `history` | `id`, `limit` (0 or omitted: all), `cursor` | `bl history` |
 | `changes` | `id`, `detail` | `bl changes`, `bl changes --detail` |
+| `proof` | `id` | `bl proof` (never runs commands) |
 | `tour` | `id`, and `file` or `tour` to store, or `remove` and optional `change` | `bl tour`, `bl tour --remove` |
 | `claim`, `release` | `id`, `session`, `run`, `agent`, `agentSession` | `bl claim`, `bl release` |
 | `transfer` | `id`, `session`, `toSession`, `toAgent`, `run`, `agent`, `agentSession` | `bl transfer` |
@@ -136,6 +137,12 @@ check timing, reviewers, review threads with their hunk and comments, and,
 for the first five failing check runs, their `steps`, `annotations`, and `log`
 excerpt or `logUnavailable`, like `bl changes --detail --json`.
 
+`proof` returns `item`, `changes`, `entries` (with derived `proof.state`,
+`proof.reason`, and optional `proof.independent`), `runs` (always empty), and
+`summary` (`ran`, `claimed`, `current`, `stale`, `unknown`, `missing`,
+`unchecked`), like `bl proof ID --json`. Read-only; never runs commands
+([proof.md](proof.md#bl-proof-id----command)).
+
 `tour` stores a tour for the item's linked change whose head is its `ref` and
 returns `item`, `change`, `ref`, and `steps`, like `bl tour --json`;
 `bl instructions tours` describes the format. Pass a `file` path, or, when the
@@ -147,8 +154,9 @@ for `change`, or for the only linked change with one, and returns `item`,
 `change`, and `removed`, like `bl tour ID --remove --json`.
 
 `show` returns `item`, `metadata`, `sections`, `criteria`, `dod` (each entry
-including `proof` when `evidence` is nonempty), and, with
-coordination, `resource`, `claims`, and `claimsError`, plus `sessions` with
+including `proof` with derived `state` and `reason` from local Git and cached
+forge data when `evidence` is nonempty, never triggering remote forge requests),
+and, with coordination, `resource`, `claims`, and `claimsError`, plus `sessions` with
 their live [`contact`](cli.md#contact), like `bl show --json`. Passing `section`
 returns only that section in `sections` and skips claim and session lookups,
 like `bl show --section --json`. Edge targets in `metadata`
