@@ -43,14 +43,18 @@ Use the smallest check that covers your change.
 ## Repository backlog
 
 This repository's own tasks are native `backlog/BL-N.md` files. Agents follow
-the claim protocol in AGENTS.md:
+the claim protocol in AGENTS.md. Commit in the worktree first, then record
+evidence with `-- COMMAND` through the wrapper (never bare `bl` from `PATH`; a
+worktree-stamped head stays `current` after a local `--no-ff` merge via `M^2`),
+and read back with `proof`:
 
 ```sh
 task backlog:cli -- instructions workflow
 task backlog:cli -- next --claim --start --session SESSION --json
 task backlog:cli -- heartbeat --session SESSION   # every ≤ 7 min
-task backlog:cli -- heartbeat --session SESSION -- task -d "$PWD" ci   # renews while ci runs
-task backlog:cli -- ac BL-12 check 1 --evidence 'COMMAND: RESULT' --if-version VERSION
+task backlog:cli -- ac BL-12 check 1 --if-version VERSION -- go test ./internal/cli
+task backlog:cli -- heartbeat --session SESSION -- task backlog:cli -- ac BL-12 check 1 --dod -- task ci
+task backlog:cli -- proof BL-12
 task backlog:cli -- done BL-12 --session SESSION
 ```
 
@@ -60,10 +64,11 @@ uncertain result, reuse it to recover the pending request instead of picking new
 work.
 
 The wrapper builds committed primary `main`, never dirty files or the current
-worktree, into `<git-common-dir>/backlog-cli/<key>/bl` under a build lock. The
-key hashes the tree without `backlog/`, so task commits reuse the build. CLI
-changes reach the shared backlog only after merging. `task backlog:test` checks
-this.
+worktree, into `<git-common-dir>/backlog-cli/<key>/bl` under a build lock, and
+executes `bl` with the caller's checkout as the invocation directory while `bl`
+resolves the backlog from the primary checkout. The key hashes the tree without
+`backlog/`, so task commits reuse the build. CLI changes reach the shared
+backlog only after merging. `task backlog:test` checks this.
 
 Backlog.md is an import format here, not a dev dependency: its CLI, MCP,
 status-as-claim, and `backlog-md:` launchers are disabled. Don't resume a

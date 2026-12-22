@@ -11,21 +11,20 @@ import sys
 import tempfile
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
+def git(*args, cwd=None):
+    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
 
 def main():
     primary = git("worktree", "list", "--porcelain").splitlines()[0].removeprefix("worktree ")
-    os.chdir(primary)
-    if git("symbolic-ref", "--quiet", "--short", "HEAD") != "main":
+    if git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=primary) != "main":
         sys.exit("backlog-cli: primary checkout must be on main")
-    revision = git("rev-parse", "HEAD")
+    revision = git("rev-parse", "HEAD", cwd=primary)
     # Key by the committed tree without backlog/, so the frequent task-state
     # commits reuse the existing build instead of rebuilding and piling up binaries.
-    tree = [line for line in git("ls-tree", revision).splitlines() if line.split("\t", 1)[1] != "backlog"]
+    tree = [line for line in git("ls-tree", revision, cwd=primary).splitlines() if line.split("\t", 1)[1] != "backlog"]
     key = hashlib.sha256("\n".join(tree).encode()).hexdigest()
-    cache = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "backlog-cli"
+    cache = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=primary)) / "backlog-cli"
     cache.mkdir(exist_ok=True)
     binary = cache / key / "bl"
     with (cache / "build.lock").open("a") as lock:
@@ -34,7 +33,7 @@ def main():
             binary.parent.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="bl-primary-build-") as directory:
                 archive = Path(directory) / "source.tar"
-                subprocess.run(["git", "archive", revision, "-o", str(archive)], check=True)
+                subprocess.run(["git", "archive", revision, "-o", str(archive)], cwd=primary, check=True)
                 subprocess.run(["tar", "-xf", str(archive), "-C", directory], check=True)
                 subprocess.run(
                     ["mise", "exec", "go", "--", "go", "build", "-trimpath", "-o", str(binary) + ".tmp", "./cmd/bl"],

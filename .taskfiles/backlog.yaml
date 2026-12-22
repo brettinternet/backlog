@@ -1,11 +1,8 @@
 ---
 # yaml-language-server: $schema=https://taskfile.dev/schema.json
-# Native state and claim handles always resolve from the primary checkout.
+# Native state and claim handles always resolve from the primary checkout,
+# while bl runs with the caller's checkout as its invocation directory.
 version: "3"
-
-vars:
-  CONTROL_ROOT:
-    sh: git worktree list --porcelain | sed -n '1s/^worktree //p'
 
 tasks:
   test:
@@ -14,11 +11,9 @@ tasks:
 
   cli:
     desc: "Run committed primary main's bl: task backlog:cli -- show BL-12"
-    dir: "{{.CONTROL_ROOT}}"
     cmd: mise exec -- python3 scripts/backlog-cli {{.CLI_ARGS}}
 
   next:
     desc: Show the first ready native item (read-only)
-    dir: "{{.CONTROL_ROOT}}"
     silent: true
     cmd: mise exec -- python3 scripts/backlog-cli next
