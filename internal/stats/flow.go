@@ -149,12 +149,8 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		}
 		if hasCriteriaSources && proofIn.Partial {
 			proofPartial = true
-			partial = true
 			if proofIn.Reason != "" {
 				proofReasons = append(proofReasons, proofIn.Reason)
-				if !slices.Contains(reasons, proofIn.Reason) {
-					reasons = append(reasons, proofIn.Reason)
-				}
 			}
 		}
 		slices.Sort(reasons)

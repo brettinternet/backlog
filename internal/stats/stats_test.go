@@ -840,18 +840,29 @@ func TestFlowProof(t *testing.T) {
 		t.Errorf("proved.share = %v, want 0.5", prv.Share)
 	}
 
-	// Partial proof state while loading marks proved partial and merges cleanly across workspace projects.
+	// Partial proof state while loading marks only proved partial (never the
+	// Flow panel itself when timelines are complete) and merges cleanly across
+	// workspace projects.
 	loadingProof := &ProofInput{
 		CriteriaSources: map[string]bool{"tasks": true},
 		Partial:         true,
 		Reason:          "deriving proof state",
 	}
-	loadingSamples, err := ComputeFlowWithInputs(context.Background(), snap, query.Query{}, w, now, FlowInputs{
+	loadingSamples, err := ComputeFlowWithInputs(context.Background(), snap, query.Query{
+		Terms: []query.Term{{Field: "source", Values: []query.Value{{Text: "tasks"}}}},
+	}, w, now, FlowInputs{
 		Timelines: timelines,
 		Proof:     loadingProof,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	loadingFlow := BuildFlow(loadingSamples)
+	if loadingFlow.Status != StatusOK || loadingFlow.Reason != "" {
+		t.Errorf("loading flow status/reason = %q/%q, want ok/empty (only proved should be partial)", loadingFlow.Status, loadingFlow.Reason)
+	}
+	if loadingFlow.Proof == nil || loadingFlow.Proof.Proved.Status != StatusPartial || loadingFlow.Proof.Proved.Reason != "deriving proof state" {
+		t.Errorf("loading proved = %+v, want partial/deriving proof state", loadingFlow.Proof)
 	}
 	merged := MergeFlow("", len(w.Bounds), samples, loadingSamples)
 	if merged.Proof == nil {

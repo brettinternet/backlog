@@ -186,7 +186,8 @@ func TestStatsProofInput(t *testing.T) {
 	snap := loadSnap()
 	reqID := worker.Request(snap, StatsQuery{Since: "4w", Changes: projState})
 
-	// 1. While proof state loads, first report arrives immediately with proved partial.
+	// 1. While proof state loads with warm timelines, first report arrives
+	// immediately with Flow panel status ok and only proved partial.
 	var first StatsResult
 	select {
 	case first = <-worker.Results():
@@ -195,6 +196,9 @@ func TestStatsProofInput(t *testing.T) {
 	}
 	if first.Error != nil || first.Request != reqID {
 		t.Fatalf("unexpected first result: %+v", first)
+	}
+	if first.Report.Flow.Status != stats.StatusOK || first.Report.Flow.Reason != "" {
+		t.Fatalf("loading flow status/reason = %q/%q, want ok/empty", first.Report.Flow.Status, first.Report.Flow.Reason)
 	}
 	if first.Report.Flow.Proof == nil {
 		t.Fatal("expected Flow.Proof on immediate report")
