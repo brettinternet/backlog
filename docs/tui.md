@@ -138,7 +138,7 @@ views:
     sort: priority
     group: milestone
     layout: list        # list | board | tree | stats
-    since: 4w           # stats window (7d, 4w, 12w, or any positive duration)
+    since: 4w           # stats window (7d, 4w, 12w, 26w, 1y, 6mo, or any positive duration)
     columns: [id, priority, status, title, updated]
   - {name: Sprint, query: "sprint:current", layout: board}
 ```
@@ -163,7 +163,7 @@ under a file lock. The tab appears at once and persists.
 | List | Group headers with counts. `za` folds, `[` `]` jump groups. | All item keys |
 | Board | A column per status (or group value). `h`/`l` change column, `j`/`k` move within it. | `<`/`>` move to the previous or next status the source accepts |
 | Tree | Parent/child hierarchy. `h` collapses or goes to the parent; `l` expands or goes to the first child. | All item keys |
-| Stats | One scrolling pane of Flow, Reviews, Activity, and Agents panels (`j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, `G`). `=` cycles the window (`7d`, `4w`, `12w`). | Item keys are disabled |
+| Stats | One scrolling pane of Flow, Reviews, Activity, and Agents panels (`j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, `G`). `=` cycles the window (`7d`, `4w`, `12w`, `26w`, `1y`). | Item keys are disabled |
 
 **Board:** configured statuses in workflow order, including empty ones, then
 undeclared statuses. Keys a status `includes` share its column, and cards keep
@@ -192,8 +192,13 @@ parents become roots; cycles are cut so each item appears once (`bl check`
 finds them). Indentation is capped for very deep trees.
 
 **Stats:** toggles with `I` on any tab (or `layout: stats` with optional `since`
-in `views`; `ctrl-s` saves both). `=` cycles the window (`7d`, `4w`, `12w`),
-shown on the right of the status bar (`stats · 4w`). Editing the filter
+in `views`; `ctrl-s` saves both). `=` cycles the window (`7d`, `4w`, `12w`,
+`26w`, `1y`), shown on the right of the status bar (`stats · 4w`). Windows
+longer than 112 days render whole 28-day `4w to` buckets (`26w` shows 7 buckets,
+`1y` shows 13 buckets). Headline metrics show concise inline period-over-period
+deltas (e.g. `58 closed (+14%)`, `p50 5h (-22%)`) whenever cached inputs cover
+the preceding equal-length window, and Flow renders compact `Open trend` and
+`WIP trend` sparklines (`18 → 31   ▃▄▆▇█`). Editing the filter
 re-aggregates on a background worker with latest-wins cancellation and
 per-snapshot caching, loading archived items only while stats is showing without
 changing what list, board, or tree see. Native and Backlog.md status timelines
@@ -223,9 +228,12 @@ one bounded, incremental, head-cached `git log --no-merges --numstat` (never on
 the update loop and never delaying the first frame), naming the branch in its
 header, sorting mailmap-resolved authors by commits with `Days` and `user.email`
 flagged `me`, rendering the top-6 codebase `Areas` bar block, honoring
-`stats.activity.exclude` globs without re-running Git, reporting `partial` while
+`stats.activity.exclude` globs without re-running Git, rendering a 7-row
+Mon–Sun calendar heatmap (`· ░ ▒ ▓ █`, legible under `NO_COLOR` and omitted
+cleanly on narrow terminals) on windows `>= 12w`, reporting `partial` while
 loading or on truncation, and reporting `unavailable` without a Git repository.
-The Agents panel reads this host's event log once per request on that worker
+The Agents panel reads this host's event log on that worker (caching immutable
+rotated `.jsonl` segments by file identity in the disposable XDG cache)
 without starting Worklease, naming the host in its header and reporting sessions
 per item, handed-over count, and closed and claim-to-done metrics per agent kind
 (`partial` without coordination, `unavailable` without an event log). Duration

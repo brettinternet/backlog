@@ -112,26 +112,31 @@ and write tools return `item`, each an item summary:
 {"item":{"source":"tasks","id":"BL-2","title":"Add sign-in page","status":"in-progress","category":"active","priority":"high","version":"VERSION"}}
 ```
 
-`stats` returns `window`, `flow` (including `flow.open.readiness` with D47
+`stats` returns `window` (`day` `<= 14d`, `week` `15d..112d`, or whole 28-day
+`4w` buckets `> 112d`), `flow` (including `flow.open.readiness` with D47
 `humanGated` and `overdue`, `flow.open.byPriority`, `flow.assignees` sorted by
 `open` then `active`, `flow.closedByType`, top-6 `flow.closedByLabel`,
-full-timeline `flow.reopened`, and `flow.proof` with `observed` entry
-kinds/share and cached `proved` state share/unknown on sources with criteria),
-`reviews`, `activity`, `agents`, and, with
-`workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)),
+full-timeline `flow.reopened`, `flow.proof` with `observed` entry
+kinds/share and cached `proved` state share/unknown on sources with criteria,
+`openSeries`, `activeSeries` on full timelines, normalized `4w` `forecast`, and
+`previous` when covered by cached bounds), `reviews`, `activity`, `agents`, and,
+with `workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)),
 including per-bucket `byBucket` nearest-rank `p50` duration trends on Flow
 `lead`/`cycle` and Reviews `firstReview`/`merge` (with `null` for empty
 buckets, merged from underlying per-bucket samples across workspaces),
 per-bucket `byBucket` count slices on Reviews `reviewers`/`authors`, Activity
 `authors`, and Agents `kinds`, the demand-gated per-forge `reviews` panel
 (`openHealth`, merged `size`, `changesRequested` rework share, `bot` volume
-totals, and per-author `open` and `sizeP50` alongside reviewers and authors),
-and the cached, incremental default-branch `activity` panel (mailmap-resolved
-authors with `activeDays`, `share`, and `byBucket` sorted by commits, top-6
-codebase `areas` at depth ≤ 2, and binary files or `stats.activity.exclude`
-globs adding to neither line count). `agents` aggregates this host's event log
-without starting Worklease (`partial` without coordination, `unavailable`
-without an event log). `since` defaults to `4w`;
+totals, `previous`, and per-author `open` and `sizeP50` alongside reviewers and
+authors), and the cached, incremental default-branch `activity` panel (per-day
+`daily` commit counts, `previous`, mailmap-resolved authors with `activeDays`,
+`share`, and `byBucket` sorted by commits, top-6 codebase `areas` at depth ≤ 2,
+and binary files or `stats.activity.exclude` globs adding to neither line
+count). `agents` aggregates this host's event log (caching immutable rotated
+`.jsonl` segments by file identity in the disposable XDG cache) without starting
+Worklease (`partial` without coordination, `unavailable` without an event log).
+`since` defaults to `4w` and accepts `y` (52w / 364d) and `mo` (30d) in addition
+to `s`/`m`/`h`/`d`/`w`;
 malformed or non-positive durations return `usage`.
 
 `events` returns `events` like `bl events --json`, plus `cursor` and `more`.

@@ -41,7 +41,37 @@ func TestParseStatsWindow(t *testing.T) {
 		t.Fatalf("30d window = %+v, want 5 weeks", w30)
 	}
 
-	for _, bad := range []string{"0d", "-4w", "bogus", "2099-01-01"} {
+	w26, err := ParseStatsWindow("26w", now)
+	if err != nil {
+		t.Fatalf("26w window: %v", err)
+	}
+	if w26.Bucket != stats.BucketFourWeek || len(w26.Buckets) != 7 {
+		t.Fatalf("26w window = %+v, want 7 4w buckets", w26)
+	}
+
+	w1y, err := ParseStatsWindow("1y", now)
+	if err != nil {
+		t.Fatalf("1y window: %v", err)
+	}
+	if w1y.Bucket != stats.BucketFourWeek || len(w1y.Buckets) != 13 {
+		t.Fatalf("1y window = %+v, want 13 4w buckets", w1y)
+	}
+
+	w6mo, err := ParseStatsWindow("6mo", now)
+	if err != nil {
+		t.Fatalf("6mo window: %v", err)
+	}
+	if w6mo.Bucket != stats.BucketFourWeek || len(w6mo.Buckets) != 7 {
+		t.Fatalf("6mo window = %+v, want 7 4w buckets", w6mo)
+	}
+
+	// hooks.ParseSince must keep m as minutes (e.g. bl events --since 30m).
+	since30m, err := hooks.ParseSince("30m", now)
+	if err != nil || !since30m.IsTime() || now.Sub(since30m.Time) != 30*time.Minute {
+		t.Fatalf("hooks.ParseSince(30m) = %+v err=%v, want 30m", since30m, err)
+	}
+
+	for _, bad := range []string{"0d", "-4w", "0y", "-1y", "1.5y", "0mo", "-2mo", "bogus", "2099-01-01"} {
 		if _, err := ParseStatsWindow(bad, now); err == nil {
 			t.Errorf("ParseStatsWindow(%q) succeeded, want error", bad)
 		}
@@ -441,5 +471,129 @@ func TestLoadStatsAgentsWithoutCoordinationAndNoLog(t *testing.T) {
 	}
 	if len(a.Kinds) != 1 || a.Kinds[0].ClaimToDone != nil {
 		t.Fatalf("no coord kinds = %+v, want ClaimToDone nil", a.Kinds)
+	}
+}
+
+// Catches repeated 1y Agents stats reads re-parsing immutable rotated event-log
+// segments instead of reading the disposable XDG segment cache (design.md D22),
+// and verifies cache invalidation on file-identity change and rebuild on deletion.
+func TestAgentsSegmentCache(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+	cacheDir := t.TempDir()
+	cfg := project.Config{
+		Paths: project.Paths{StateDir: stateDir, CacheDir: cacheDir},
+		Settings: project.Settings{
+			Project: project.ProjectConfig{ID: "segcache"},
+			Statuses: []project.StatusConfig{
+				{Key: "todo", Name: "To Do", Category: "todo"},
+				{Key: "done", Name: "Done", Category: "done"},
+			},
+		},
+	}
+
+	log := hooks.New(stateDir, cfg.Project.ID)
+	if err := os.MkdirAll(log.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSeg := func(name string, evs []hooks.Event) string {
+		var b strings.Builder
+		for i, e := range evs {
+			e.SchemaVersion = 1
+			if e.ID == "" {
+				e.ID = fmt.Sprintf("01JSEG%s%04d", strings.TrimSuffix(name, ".jsonl"), i)
+			}
+			e.Source = "tasks"
+			data, err := json.Marshal(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Write(data)
+			b.WriteByte('\n')
+		}
+		p := filepath.Join(log.Dir, name)
+		if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	rot1 := writeSeg("01J00000000000000000000001.jsonl", []hooks.Event{
+		{Type: "item.updated", Time: now.AddDate(0, 0, -250), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "todo", To: "done"}}},
+	})
+	writeSeg("01J00000000000000000000002.jsonl", []hooks.Event{
+		{Type: "item.updated", Time: now.AddDate(0, 0, -100), Ref: "tasks:BL-2", Session: &hooks.Session{ID: "s2", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "todo", To: "done"}}},
+	})
+	writeSeg("current.jsonl", []hooks.Event{
+		{Type: "item.updated", Time: now.Add(-2 * time.Hour), Ref: "tasks:BL-3", Session: &hooks.Session{ID: "s3", Agent: "codex"}, Changes: map[string]hooks.Change{"category": {From: "todo", To: "done"}}},
+	})
+
+	snap := query.Snapshot{
+		Now:      now,
+		Settings: cfg.Settings,
+		Items: []model.Item{
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "done", Category: model.Done},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-2"}, Status: "done", Category: model.Done},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "done", Category: model.Done},
+		},
+	}
+	w, err := ParseStatsWindow("1y", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var parsed []string
+	agentsSegmentParseHook = func(seg string) { parsed = append(parsed, seg) }
+	t.Cleanup(func() { agentsSegmentParseHook = nil })
+
+	// Cold 1y read: parses both rotated segments + current.jsonl.
+	first, err := loadAgentsPanel(context.Background(), cfg, snap, query.Query{}, w)
+	if err != nil {
+		t.Fatalf("first 1y read: %v", err)
+	}
+	if first.Closed != 3 {
+		t.Fatalf("first.Closed = %d, want 3", first.Closed)
+	}
+	if len(parsed) != 3 {
+		t.Fatalf("cold read parsed %v, want 3 segments", parsed)
+	}
+
+	// Warm 1y read: must NOT re-parse either rotated segment; only current.jsonl.
+	parsed = nil
+	second, err := loadAgentsPanel(context.Background(), cfg, snap, query.Query{}, w)
+	if err != nil {
+		t.Fatalf("second 1y read: %v", err)
+	}
+	if second.Closed != 3 {
+		t.Fatalf("second.Closed = %d, want 3", second.Closed)
+	}
+	if !slices.Equal(parsed, []string{"current.jsonl"}) {
+		t.Fatalf("warm read parsed %v, want only [current.jsonl]", parsed)
+	}
+
+	// Replacing a rotated segment changes its file identity/size -> cache miss for that segment only.
+	writeSeg(filepath.Base(rot1), []hooks.Event{
+		{Type: "item.updated", Time: now.AddDate(0, 0, -250), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1", Agent: "claude"}, Changes: map[string]hooks.Change{"category": {From: "todo", To: "done"}}},
+		{Type: "item.updated", Time: now.AddDate(0, 0, -249), Ref: "tasks:BL-1", Session: &hooks.Session{ID: "s1b", Agent: "claude"}},
+	})
+	parsed = nil
+	if _, err := loadAgentsPanel(context.Background(), cfg, snap, query.Query{}, w); err != nil {
+		t.Fatalf("post-replace read: %v", err)
+	}
+	if !slices.Equal(parsed, []string{filepath.Base(rot1), "current.jsonl"}) {
+		t.Fatalf("post-replace parsed %v, want [%s current.jsonl]", parsed, filepath.Base(rot1))
+	}
+
+	// Deleting the disposable XDG cache directory gracefully rebuilds (D22).
+	if err := os.RemoveAll(cacheDir); err != nil {
+		t.Fatal(err)
+	}
+	parsed = nil
+	rebuilt, err := loadAgentsPanel(context.Background(), cfg, snap, query.Query{}, w)
+	if err != nil {
+		t.Fatalf("post-delete read: %v", err)
+	}
+	if rebuilt.Closed != 3 || len(parsed) != 3 {
+		t.Fatalf("post-delete closed=%d parsed=%v, want closed=3 and 3 segments", rebuilt.Closed, parsed)
 	}
 }

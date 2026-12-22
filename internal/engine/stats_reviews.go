@@ -170,6 +170,7 @@ func loadOneForgeReviews(ctx context.Context, rf ResolvedForge, w stats.Window) 
 	}
 	input.Stats = rsData.Rows
 	input.HitBound = rsData.Progress.HitBound
+	input.CoveredSince = rsData.Progress.CoveredSince
 
 	totalInWindow := countPullsInWindow(input.Pulls, w.Since)
 	readInWindow := countRowsInWindow(rsData.Rows, w.Since)
@@ -281,6 +282,7 @@ func cachedReviewsPanel(cfg project.Config, scopeProject string, state *changes.
 			}
 			input.Stats = live.Data.Rows
 			input.HitBound = live.Data.Progress.HitBound
+			input.CoveredSince = live.Data.Progress.CoveredSince
 			if live.Unsupported {
 				input.StatsSupported = false
 				input.Status = stats.StatusPartial
@@ -306,6 +308,7 @@ func cachedReviewsPanel(cfg project.Config, scopeProject string, state *changes.
 			}
 			input.Stats = cached.Rows
 			input.HitBound = cached.Progress.HitBound
+			input.CoveredSince = cached.Progress.CoveredSince
 			if cached.Progress.Resume != "" || cached.Progress.CoveredSince.IsZero() || w.Since.Before(cached.Progress.CoveredSince) {
 				readInWindow := countRowsInWindow(cached.Rows, w.Since)
 				totalInWindow := countPullsInWindow(input.Pulls, w.Since)

@@ -2,6 +2,7 @@ package stats
 
 import (
 	"cmp"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -31,13 +32,14 @@ type ActivityCommit struct {
 
 // RepoActivityInput is one repository's raw commits for Activity aggregation.
 type RepoActivityInput struct {
-	Name        string
-	Branch      string
-	ViewerEmail string
-	Status      string
-	Reason      string
-	Commits     []ActivityCommit
-	Exclude     []string
+	Name         string
+	Branch       string
+	ViewerEmail  string
+	Status       string
+	Reason       string
+	Commits      []ActivityCommit
+	Exclude      []string
+	CoveredSince time.Time
 }
 
 // NormalizeNumstatPath normalizes a git --numstat file path to its
@@ -199,6 +201,9 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 		loc = time.UTC
 	}
 	n := len(w.Bounds)
+	span := w.BucketSpanDays()
+	totalDays := n * span
+	prev := w.Previous()
 	repos := make([]RepoStats, 0, len(inputs))
 	panelStatus := StatusOK
 	panelReason := ""
@@ -217,7 +222,17 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 		commits := make([]int, n)
 		added := make([]int, n)
 		removed := make([]int, n)
+		var daily []int
+		if totalDays > 0 {
+			daily = make([]int, totalDays)
+		}
 		excludes := compileExcludePatterns(in.Exclude)
+		prevCovered := len(prev.Bounds) > 0 &&
+			in.Status != StatusPartial &&
+			in.Status != StatusStale &&
+			in.Status != StatusUnavailable &&
+			(in.CoveredSince.IsZero() || !prev.Since.Before(in.CoveredSince))
+		prevCommits := 0
 
 		type authorAcc struct {
 			key      string
@@ -245,7 +260,26 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 		for _, c := range in.Commits {
 			idx := w.BucketIndex(c.AuthorTime)
 			if idx < 0 {
+				if prevCovered && prev.BucketIndex(c.AuthorTime) >= 0 {
+					prevCommits++
+				}
 				continue
+			}
+
+			localTime := c.AuthorTime.In(loc)
+			y, m, d := localTime.Date()
+			if len(daily) > 0 {
+				cMidnight := time.Date(y, m, d, 0, 0, 0, 0, loc)
+				dayOff := int(math.Round(cMidnight.Sub(w.Bounds[idx].Start).Hours() / 24))
+				if dayOff < 0 {
+					dayOff = 0
+				} else if dayOff >= span {
+					dayOff = span - 1
+				}
+				dayIdx := idx*span + dayOff
+				if dayIdx >= 0 && dayIdx < len(daily) {
+					daily[dayIdx]++
+				}
 			}
 
 			var commitAdded, commitRemoved int
@@ -307,7 +341,6 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 			} else if acc.name == "" && name != "" {
 				acc.name = name
 			}
-			y, m, d := c.AuthorTime.In(loc).Date()
 			acc.days[y*10000+int(m)*100+d] = struct{}{}
 			acc.commits++
 			acc.added += commitAdded
@@ -378,14 +411,21 @@ func ComputeActivity(inputs []RepoActivityInput, w Window) ActivityPanel {
 			}
 		}
 
+		var prevStats *ActivityPrevious
+		if prevCovered {
+			prevStats = &ActivityPrevious{Commits: prevCommits}
+		}
+
 		repos = append(repos, RepoStats{
-			Name:    in.Name,
-			Branch:  in.Branch,
-			Commits: commits,
-			Added:   added,
-			Removed: removed,
-			Authors: authors,
-			Areas:   areas,
+			Name:     in.Name,
+			Branch:   in.Branch,
+			Commits:  commits,
+			Added:    added,
+			Removed:  removed,
+			Daily:    daily,
+			Authors:  authors,
+			Areas:    areas,
+			Previous: prevStats,
 		})
 
 		switch in.Status {

@@ -152,7 +152,7 @@ type QueryArgs struct {
 }
 type StatsArgs struct {
 	Query     string `json:"query,omitempty" jsonschema:"bl query-language expression; current workflow-state terms are ignored for Flow."`
-	Since     string `json:"since,omitempty" jsonschema:"Window duration (e.g. 7d, 4w, 12w); defaults to 4w."`
+	Since     string `json:"since,omitempty" jsonschema:"Window duration (e.g. 7d, 4w, 12w, 26w, 1y, 6mo); defaults to 4w."`
 	Workspace string `json:"workspace,omitempty" jsonschema:"Named workspace from user config; sums counts and merges distributions across projects."`
 }
 type EventsArgs struct {

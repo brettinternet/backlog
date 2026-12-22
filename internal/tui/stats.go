@@ -19,7 +19,7 @@ import (
 
 const statsWideThreshold = 100
 
-var statsWindows = []string{"7d", "4w", "12w"}
+var statsWindows = []string{"7d", "4w", "12w", "26w", "1y"}
 
 type statsCacheKey struct {
 	generation uint64
@@ -305,7 +305,13 @@ func renderFlowPanel(w stats.Window, f stats.FlowPanel, width int, wide bool, t 
 	if f.Open != nil {
 		summary = formatInt(f.Open.Count) + " open"
 		if len(f.Closed) > 0 {
-			summary += " · " + formatInt(sumInts(f.Closed)) + " closed"
+			closedTotal := sumInts(f.Closed)
+			summary += " · " + formatInt(closedTotal) + " closed"
+			if f.Previous != nil {
+				if d := formatDelta(int64(closedTotal), int64(f.Previous.Closed)); d != "" {
+					summary += " " + d
+				}
+			}
 		}
 	}
 	header := panelHeaderLine("Flow", f.Query, f.Status, f.Reason, summary, width, t)
@@ -392,10 +398,7 @@ func renderFlowBuckets(w stats.Window, created, closed, canceled []int, t theme)
 	const barWidth = 12
 	colWidth := barWidth + 2 + numWidth
 
-	dateHeader := "Week to"
-	if w.Bucket == stats.BucketDay {
-		dateHeader = "Day"
-	}
+	dateHeader := bucketDateHeader(w.Bucket)
 	head := "   " + cell(dateHeader, 10) + t.muted.render(cell("Created", colWidth))
 	if hasClosed {
 		head += "   " + t.muted.render("Closed")
@@ -440,10 +443,18 @@ func renderFlowMetrics(f stats.FlowPanel, t theme) []string {
 		out = append(out, "   "+t.muted.render(cell("Age of open", labelW))+formatDistLine(f.Open.Age, true, t))
 	}
 	if f.Lead != nil {
-		out = append(out, "   "+t.muted.render(cell("Lead time", labelW))+formatDistLine(*f.Lead, false, t))
+		var prevP50 *int64
+		if f.Previous != nil {
+			prevP50 = f.Previous.LeadP50
+		}
+		out = append(out, "   "+t.muted.render(cell("Lead time", labelW))+formatDistLineWithDelta(*f.Lead, false, prevP50, t))
 	}
 	if f.Cycle != nil {
-		out = append(out, "   "+t.muted.render(cell("Cycle time", labelW))+formatDistLine(*f.Cycle, false, t))
+		var prevP50 *int64
+		if f.Previous != nil {
+			prevP50 = f.Previous.CycleP50
+		}
+		out = append(out, "   "+t.muted.render(cell("Cycle time", labelW))+formatDistLineWithDelta(*f.Cycle, false, prevP50, t))
 	}
 	if f.PastP85 != nil {
 		out = append(out, "   "+t.muted.render(cell("Past p85", labelW))+formatInt(*f.PastP85)+" active")
@@ -461,6 +472,12 @@ func renderFlowMetrics(f stats.FlowPanel, t theme) []string {
 	}
 	if f.Proof != nil {
 		out = append(out, "   "+t.muted.render(cell("Proof", labelW))+formatFlowProof(*f.Proof, t))
+	}
+	if len(f.OpenSeries) > 0 {
+		out = append(out, "   "+t.muted.render(cell("Open trend", labelW))+formatTrendLine(f.OpenSeries, t.accent, t.muted))
+	}
+	if len(f.ActiveSeries) > 0 {
+		out = append(out, "   "+t.muted.render(cell("WIP trend", labelW))+formatTrendLine(f.ActiveSeries, t.green, t.muted))
 	}
 	return out
 }
@@ -745,7 +762,13 @@ func renderReviewsPanel(w stats.Window, r stats.ReviewsPanel, width int, wide bo
 		}
 		summary := ""
 		if status == stats.StatusOK || status == "" {
-			summary = formatInt(sumInts(forge.Merged)) + " merged"
+			mergedTotal := sumInts(forge.Merged)
+			summary = formatInt(mergedTotal) + " merged"
+			if forge.Previous != nil {
+				if d := formatDelta(int64(mergedTotal), int64(forge.Previous.Merged)); d != "" {
+					summary += " " + d
+				}
+			}
 			if forge.Bot != nil && forge.Bot.Merged > 0 {
 				summary += " (" + formatInt(forge.Bot.Merged) + " bot)"
 			}
@@ -781,10 +804,7 @@ func renderReviewBuckets(w stats.Window, forge stats.ForgeStats, t theme) []stri
 	numWidth := max(2, len(formatInt(maxVal)))
 	const barWidth = 10
 	colWidth := barWidth + 2 + numWidth
-	dateHeader := "Week to"
-	if w.Bucket == stats.BucketDay {
-		dateHeader = "Day"
-	}
+	dateHeader := bucketDateHeader(w.Bucket)
 	out := make([]string, 0, len(w.Buckets)+1)
 	out = append(out, "   "+t.muted.render(cell(dateHeader, 10)+cell("Opened", colWidth)+"   Merged"))
 	for i, b := range w.Buckets {
@@ -801,10 +821,18 @@ func renderReviewMetrics(forge stats.ForgeStats, t theme) []string {
 	const labelW = 16
 	var out []string
 	if forge.FirstReview != nil {
-		out = append(out, "   "+t.muted.render(cell("First review", labelW))+formatDistLine(*forge.FirstReview, false, t))
+		var prevP50 *int64
+		if forge.Previous != nil {
+			prevP50 = forge.Previous.FirstReviewP50
+		}
+		out = append(out, "   "+t.muted.render(cell("First review", labelW))+formatDistLineWithDelta(*forge.FirstReview, false, prevP50, t))
 	}
 	if forge.Merge != nil {
-		out = append(out, "   "+t.muted.render(cell("Merge", labelW))+formatDistLine(*forge.Merge, false, t))
+		var prevP50 *int64
+		if forge.Previous != nil {
+			prevP50 = forge.Previous.MergeP50
+		}
+		out = append(out, "   "+t.muted.render(cell("Merge", labelW))+formatDistLineWithDelta(*forge.Merge, false, prevP50, t))
 	}
 	if forge.Size != nil && (forge.Size.N > 0 || forge.Size.Unknown > 0) {
 		out = append(out, "   "+t.muted.render(cell("PR size", labelW))+formatSizeDistLine(*forge.Size, t))
@@ -1005,7 +1033,13 @@ func renderActivityPanel(w stats.Window, a stats.ActivityPanel, width int, wide 
 		if multi && repo.Name != "" {
 			subtitle = repo.Name + " · " + repo.Branch
 		}
-		summary := formatInt(sumInts(repo.Commits)) + " commits"
+		commitTotal := sumInts(repo.Commits)
+		summary := formatInt(commitTotal) + " commits"
+		if repo.Previous != nil {
+			if d := formatDelta(int64(commitTotal), int64(repo.Previous.Commits)); d != "" {
+				summary += " " + d
+			}
+		}
 		lines = append(lines, panelHeaderLine("Activity", subtitle, a.Status, a.Reason, summary, width, t))
 
 		bucketLines := renderActivityBuckets(w, repo, t)
@@ -1017,6 +1051,10 @@ func renderActivityPanel(w stats.Window, a stats.ActivityPanel, width int, wide 
 		if areaLines := renderActivityAreas(repo.Areas, t); len(areaLines) > 0 {
 			lines = append(lines, "")
 			lines = append(lines, areaLines...)
+		}
+		if heatLines := renderActivityHeatmap(w, repo.Daily, width, t); len(heatLines) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, heatLines...)
 		}
 	}
 	return lines
@@ -1031,10 +1069,7 @@ func renderActivityBuckets(w stats.Window, repo stats.RepoStats, t theme) []stri
 	addW := max(7, len(formatInt(maxInts(repo.Added))))
 	remW := max(7, len(formatInt(maxInts(repo.Removed))))
 	const barWidth = 12
-	dateHeader := "Week to"
-	if w.Bucket == stats.BucketDay {
-		dateHeader = "Day"
-	}
+	dateHeader := bucketDateHeader(w.Bucket)
 	out := make([]string, 0, len(w.Buckets)+1)
 	out = append(out, "   "+t.muted.render(cell(dateHeader, 10)+cell("Commits", barWidth+2+numW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
 	for i, b := range w.Buckets {
@@ -1377,6 +1412,10 @@ func padBar(bar string, width int) string {
 }
 
 func formatDistLine(d stats.Dist, includeMax bool, t theme) string {
+	return formatDistLineWithDelta(d, includeMax, nil, t)
+}
+
+func formatDistLineWithDelta(d stats.Dist, includeMax bool, prevP50 *int64, t theme) string {
 	if d.N == 0 {
 		if d.Unknown > 0 {
 			return t.muted.render(fmt.Sprintf("—  %s unknown", formatInt(d.Unknown)))
@@ -1385,7 +1424,13 @@ func formatDistLine(d stats.Dist, includeMax bool, t theme) string {
 	}
 	parts := []string{}
 	if d.P50 != nil {
-		parts = append(parts, t.muted.render("p50")+" "+padLeft(stats.FormatDuration(*d.P50), 3))
+		p50Text := t.muted.render("p50") + " " + padLeft(stats.FormatDuration(*d.P50), 3)
+		if prevP50 != nil {
+			if delta := formatDelta(*d.P50, *prevP50); delta != "" {
+				p50Text += " " + t.muted.render(delta)
+			}
+		}
+		parts = append(parts, p50Text)
 	}
 	if d.P85 != nil {
 		parts = append(parts, t.muted.render("p85")+" "+padLeft(stats.FormatDuration(*d.P85), 3))
@@ -1479,6 +1524,129 @@ func formatFlowProof(p stats.FlowProof, t theme) string {
 		return ranStr + "   " + provedStr
 	}
 	return ranStr + "   " + provedStr + "   " + spark
+}
+
+func bucketDateHeader(bucket string) string {
+	switch bucket {
+	case stats.BucketDay:
+		return "Day"
+	case stats.BucketFourWeek:
+		return "4w to"
+	default:
+		return "Week to"
+	}
+}
+
+func formatDelta(cur, prev int64) string {
+	if prev <= 0 {
+		return ""
+	}
+	pct := int64(math.Round(float64(cur-prev) * 100 / float64(prev)))
+	if pct > 0 {
+		return fmt.Sprintf("(+%d%%)", pct)
+	}
+	return fmt.Sprintf("(%d%%)", pct)
+}
+
+func formatTrendLine(series []int, style, muted paint) string {
+	if len(series) == 0 {
+		return ""
+	}
+	spark := renderCountSparkline(series, style, muted)
+	if spark == "" {
+		return fmt.Sprintf("%s → %s", formatInt(series[0]), formatInt(series[len(series)-1]))
+	}
+	return fmt.Sprintf("%s → %s   %s", formatInt(series[0]), formatInt(series[len(series)-1]), spark)
+}
+
+var heatmapDays = [7]string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+var heatmapGlyphs = [5]string{"·", "░", "▒", "▓", "█"}
+
+// renderActivityHeatmap renders a 7-row Mon–Sun calendar heatmap using 5
+// monotonic fill glyphs (· ░ ▒ ▓ █) on windows >= 12w when the viewport fits
+// cleanly (>= 70 cols for 12w, >= 100 cols for 26w/1y), dropping cleanly on
+// narrower terminals with no color dependence.
+func renderActivityHeatmap(w stats.Window, daily []int, width int, t theme) []string {
+	if len(daily) < 84 || w.Since.IsZero() {
+		return nil
+	}
+	if len(daily) > 112 {
+		if width < 100 {
+			return nil
+		}
+	} else if width < 70 {
+		return nil
+	}
+
+	firstWD := (int(w.Since.Weekday()) + 6) % 7 // Mon=0 .. Sun=6
+	weeks := (firstWD + len(daily) + 6) / 7
+	const prefixW = 8 // "   Mon  "
+	if prefixW+weeks > width {
+		return nil
+	}
+
+	maxDay := maxInts(daily)
+
+	// Month labels across the top row, skipping overlapping labels.
+	monthRow := make([]byte, weeks)
+	for i := range monthRow {
+		monthRow[i] = ' '
+	}
+	var lastMonth time.Month
+	nextAvail := 0
+	for col := range weeks {
+		dayIdx := col*7 - firstWD
+		if dayIdx < 0 {
+			dayIdx = 0
+		}
+		if dayIdx >= len(daily) {
+			break
+		}
+		dt := w.Since.AddDate(0, 0, dayIdx)
+		m := dt.Month()
+		if col == 0 {
+			lastMonth = m
+			// Skip labeling a short partial month at col 0 if a new month
+			// starts within the next two weeks, so the full month isn't hidden.
+			if w.Since.AddDate(0, 0, 14).Month() == m && col+3 <= weeks {
+				copy(monthRow[col:col+3], dt.Format("Jan"))
+				nextAvail = col + 4
+			}
+		} else if m != lastMonth {
+			lastMonth = m
+			if col >= nextAvail && col+3 <= weeks {
+				copy(monthRow[col:col+3], dt.Format("Jan"))
+				nextAvail = col + 4
+			}
+		}
+	}
+
+	out := make([]string, 0, 9)
+	out = append(out, strings.Repeat(" ", prefixW)+t.muted.render(strings.TrimRight(string(monthRow), " ")))
+	for row := range 7 {
+		var line strings.Builder
+		line.WriteString("   ")
+		line.WriteString(t.muted.render(heatmapDays[row]))
+		line.WriteString("  ")
+		for col := range weeks {
+			dayIdx := col*7 + row - firstWD
+			if dayIdx < 0 || dayIdx >= len(daily) {
+				line.WriteByte(' ')
+				continue
+			}
+			v := daily[dayIdx]
+			if v <= 0 || maxDay <= 0 {
+				line.WriteString(t.muted.render(heatmapGlyphs[0]))
+				continue
+			}
+			level := (v*4 + maxDay - 1) / maxDay
+			level = max(1, min(4, level))
+			line.WriteString(t.green.render(heatmapGlyphs[level]))
+		}
+		out = append(out, line.String())
+	}
+	out = append(out, "   "+t.muted.render("Less  · ░ ▒ ▓ █  More"))
+	return out
 }
 
 func formatForecast(f stats.FlowForecast) string {

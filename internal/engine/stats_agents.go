@@ -1,11 +1,19 @@
 package engine
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/brettinternet/backlog/internal/cache"
 	"github.com/brettinternet/backlog/internal/hooks"
 	"github.com/brettinternet/backlog/internal/model"
 	"github.com/brettinternet/backlog/internal/project"
@@ -16,20 +24,35 @@ import (
 // agentsVisitHook, when non-nil in tests, runs once per event log pass.
 var agentsVisitHook func()
 
-func hasEventLog(dir string) bool {
+// agentsSegmentParseHook, when non-nil in tests, runs with the segment
+// filename whenever a .jsonl segment is parsed from disk (not served from cache).
+var agentsSegmentParseHook func(segment string)
+
+func listEventSegments(dir string) []string {
 	if dir == "" {
-		return false
+		return nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return false
+		return nil
 	}
+	var rotated []string
+	hasCurrent := false
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
-			return true
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
 		}
+		if e.Name() == "current.jsonl" {
+			hasCurrent = true
+			continue
+		}
+		rotated = append(rotated, e.Name())
 	}
-	return false
+	slices.Sort(rotated)
+	if hasCurrent {
+		rotated = append(rotated, "current.jsonl")
+	}
+	return rotated
 }
 
 func loadAgentsPanel(ctx context.Context, cfg project.Config, snap query.Snapshot, applied query.Query, w stats.Window) (stats.AgentsPanel, error) {
@@ -72,7 +95,8 @@ func loadProjectAgents(ctx context.Context, cfg project.Config, snap query.Snaps
 		return stats.AgentSamples{Host: host, HasLog: false}, nil
 	}
 	log := hooks.New(cfg.Paths.StateDir, cfg.Project.ID)
-	if !hasEventLog(log.Dir) {
+	segments := listEventSegments(log.Dir)
+	if len(segments) == 0 {
 		return stats.AgentSamples{Host: host, HasLog: false}, nil
 	}
 
@@ -97,42 +121,187 @@ func loadProjectAgents(ctx context.Context, cfg project.Config, snap query.Snaps
 	}
 
 	var events []stats.AgentEvent
-	_, err = log.VisitSince(ctx, hooks.Since{Time: w.Since}, func(e hooks.Event) bool {
+	appendCached := func(seg cache.EventSegmentSnapshot) {
+		if len(seg.Events) == 0 {
+			return
+		}
+		if !seg.MaxTime.IsZero() && seg.MaxTime.Before(w.Since) {
+			return
+		}
+		if !seg.MinTime.IsZero() && !seg.MinTime.Before(w.Until) {
+			return
+		}
+		for _, ce := range seg.Events {
+			if ce.Time.Before(w.Since) || !ce.Time.Before(w.Until) {
+				continue
+			}
+			ref := model.Ref{Source: ce.Source, ID: ce.ID}
+			if !matchedRefs[ref] {
+				continue
+			}
+			fromCat, toCat := resolveCachedCategories(ce, statusCats)
+			events = append(events, stats.AgentEvent{
+				Type:         ce.Type,
+				Time:         ce.Time,
+				Ref:          ref,
+				SessionID:    ce.SessionID,
+				SessionAgent: ce.SessionAgent,
+				FromCategory: fromCat,
+				ToCategory:   toCat,
+			})
+		}
+	}
+
+	for _, name := range segments {
 		if ctx.Err() != nil {
-			return false
+			return stats.AgentSamples{}, ctx.Err()
 		}
-		if !e.Time.Before(w.Until) {
-			return true
+		segPath := filepath.Join(log.Dir, name)
+		isTip := name == "current.jsonl"
+		if !isTip {
+			store := cache.NewEventSegment(cfg.Paths.CacheDir, cfg.Project.ID, name)
+			if cached, ok := store.Read(segPath); ok {
+				appendCached(cached)
+				continue
+			}
+			parsed, parseErr := parseEventSegmentFile(ctx, segPath, false)
+			if parseErr != nil {
+				if os.IsNotExist(parseErr) {
+					continue
+				}
+				return stats.AgentSamples{}, parseErr
+			}
+			_ = store.Write(segPath, parsed)
+			appendCached(parsed)
+			continue
 		}
-		ref, ok := parseEventRef(e.Source, e.Ref)
-		if !ok || !matchedRefs[ref] {
-			return true
+		parsed, parseErr := parseEventSegmentFile(ctx, segPath, true)
+		if parseErr != nil {
+			if os.IsNotExist(parseErr) {
+				continue
+			}
+			return stats.AgentSamples{}, parseErr
 		}
-		fromCat, toCat := eventCategoryTransition(e, statusCats)
-		var sessID, sessAgent string
-		if e.Session != nil {
-			sessID = e.Session.ID
-			sessAgent = e.Session.Agent
-		}
-		events = append(events, stats.AgentEvent{
-			Type:         e.Type,
-			Time:         e.Time,
-			Ref:          ref,
-			SessionID:    sessID,
-			SessionAgent: sessAgent,
-			FromCategory: fromCat,
-			ToCategory:   toCat,
-		})
-		return true
-	})
+		appendCached(parsed)
+	}
 	if ctx.Err() != nil {
 		return stats.AgentSamples{}, ctx.Err()
 	}
-	if err != nil {
-		return stats.AgentSamples{}, err
-	}
 
 	return stats.ComputeAgents(ctx, events, matchedRefs, nil, w, host, cfg.Coordination.Enabled())
+}
+
+func parseEventSegmentFile(ctx context.Context, path string, isTip bool) (cache.EventSegmentSnapshot, error) {
+	if agentsSegmentParseHook != nil {
+		agentsSegmentParseHook(filepath.Base(path))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return cache.EventSegmentSnapshot{}, err
+	}
+	defer f.Close()
+
+	var out []cache.AgentEvent
+	var minTime, maxTime time.Time
+	br := bufio.NewReaderSize(f, 64<<10)
+	lineNo := 0
+	for {
+		if lineNo&255 == 0 && ctx.Err() != nil {
+			return cache.EventSegmentSnapshot{}, ctx.Err()
+		}
+		lineNo++
+		raw, readErr := br.ReadBytes('\n')
+		if len(raw) > 0 {
+			hasNewline := raw[len(raw)-1] == '\n'
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 {
+				var e hooks.Event
+				if err := json.Unmarshal(trimmed, &e); err != nil {
+					// On the active tip segment, an unterminated trailing line
+					// is an interrupted append (hooks/events.go repairTail).
+					if isTip && !hasNewline && readErr == io.EOF {
+						break
+					}
+					return cache.EventSegmentSnapshot{}, fmt.Errorf("event log %s: %w", path, err)
+				}
+				if ref, ok := parseEventRef(e.Source, e.Ref); ok {
+					ce := extractCachedAgentEvent(e, ref)
+					if minTime.IsZero() || ce.Time.Before(minTime) {
+						minTime = ce.Time
+					}
+					if maxTime.IsZero() || ce.Time.After(maxTime) {
+						maxTime = ce.Time
+					}
+					out = append(out, ce)
+				}
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return cache.EventSegmentSnapshot{}, readErr
+		}
+	}
+	return cache.EventSegmentSnapshot{
+		MinTime: minTime,
+		MaxTime: maxTime,
+		Events:  out,
+	}, nil
+}
+
+func extractCachedAgentEvent(e hooks.Event, ref model.Ref) cache.AgentEvent {
+	ce := cache.AgentEvent{
+		Type:   e.Type,
+		Time:   e.Time,
+		Source: ref.Source,
+		ID:     ref.ID,
+	}
+	if e.Session != nil {
+		ce.SessionID = e.Session.ID
+		ce.SessionAgent = e.Session.Agent
+	}
+	if c, ok := e.Changes["category"]; ok {
+		if c.From != nil {
+			ce.FromCategory = fmt.Sprint(c.From)
+		}
+		if c.To != nil {
+			ce.ToCategory = fmt.Sprint(c.To)
+		}
+	} else if s, ok := e.Changes["status"]; ok {
+		if s.From != nil {
+			ce.FromStatus = fmt.Sprint(s.From)
+		}
+		if s.To != nil {
+			ce.ToStatus = fmt.Sprint(s.To)
+		}
+		if itemMap, ok := e.Item.(map[string]any); ok {
+			if catStr, ok := itemMap["category"].(string); ok {
+				ce.ToCategory = catStr
+			}
+		}
+	}
+	return ce
+}
+
+func resolveCachedCategories(ce cache.AgentEvent, statusCats map[string]model.StatusCategory) (from, to model.StatusCategory) {
+	from = model.StatusCategory(ce.FromCategory)
+	to = model.StatusCategory(ce.ToCategory)
+	if from == "" && ce.FromStatus != "" {
+		if cat, ok := statusCats[ce.FromStatus]; ok {
+			from = cat
+		} else if ce.FromStatus == string(model.Done) {
+			from = model.Done
+		}
+	}
+	if to == "" && ce.ToStatus != "" {
+		if cat, ok := statusCats[ce.ToStatus]; ok {
+			to = cat
+		} else if ce.ToStatus == string(model.Done) {
+			to = model.Done
+		}
+	}
+	return from, to
 }
 
 func matchedRefsForAgents(ctx context.Context, snap query.Snapshot, applied query.Query, localByAlias map[string]string) (map[model.Ref]bool, error) {
@@ -162,40 +331,4 @@ func parseEventRef(src, ref string) (model.Ref, bool) {
 		return model.Ref{Source: src, ID: ref}, true
 	}
 	return model.Ref{}, false
-}
-
-func eventCategoryTransition(e hooks.Event, statusCats map[string]model.StatusCategory) (from, to model.StatusCategory) {
-	if c, ok := e.Changes["category"]; ok {
-		if c.From != nil {
-			from = model.StatusCategory(fmt.Sprint(c.From))
-		}
-		if c.To != nil {
-			to = model.StatusCategory(fmt.Sprint(c.To))
-		}
-		return from, to
-	}
-	if s, ok := e.Changes["status"]; ok {
-		if s.From != nil {
-			fromKey := fmt.Sprint(s.From)
-			if cat, ok := statusCats[fromKey]; ok {
-				from = cat
-			} else if fromKey == string(model.Done) {
-				from = model.Done
-			}
-		}
-		if s.To != nil {
-			toKey := fmt.Sprint(s.To)
-			if cat, ok := statusCats[toKey]; ok {
-				to = cat
-			} else if itemMap, ok := e.Item.(map[string]any); ok {
-				if catStr, ok := itemMap["category"].(string); ok {
-					to = model.StatusCategory(catStr)
-				}
-			}
-			if to == "" && toKey == string(model.Done) {
-				to = model.Done
-			}
-		}
-	}
-	return from, to
 }

@@ -219,10 +219,11 @@ func toStatsTimeline(snap cache.TimelineSnapshot) stats.SourceTimeline {
 		transitions[id] = list
 	}
 	return stats.SourceTimeline{
-		Transitions: transitions,
-		Full:        true,
-		Partial:     snap.Partial,
-		Reason:      snap.Reason,
+		Transitions:  transitions,
+		Full:         true,
+		Partial:      snap.Partial,
+		Reason:       snap.Reason,
+		CoveredSince: snap.Since,
 	}
 }
 
@@ -389,8 +390,13 @@ func readGitTimeline(
 		}
 	}
 
+	since := cutoff
+	if incremental && !prev.Since.IsZero() && prev.Since.Before(since) {
+		since = prev.Since
+	}
 	snap := cache.TimelineSnapshot{
 		Head:    head,
+		Since:   since,
 		Partial: partial,
 		Reason:  reason,
 		Items:   items,

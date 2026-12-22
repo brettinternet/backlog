@@ -1463,3 +1463,344 @@ func TestFlowReopened(t *testing.T) {
 		t.Errorf("reopened without full timeline = %+v, want nil", noFullFlow.Reopened)
 	}
 }
+
+// Catches 4w bucket boundaries (>112d), Previous() alignment, and 4w forecast
+// weekly rate normalization.
+func TestWindowFourWeekAndForecast(t *testing.T) {
+	t.Parallel()
+	mst := time.FixedZone("MST", -7*3600)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, mst)
+	const day = 24 * time.Hour
+
+	// 112d (16w) stays weekly buckets.
+	w112, err := NewWindow(now, 112*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w112.Bucket != BucketWeek || len(w112.Buckets) != 16 {
+		t.Fatalf("112d = %s (%d buckets), want week (16)", w112.Bucket, len(w112.Buckets))
+	}
+
+	// 113d crosses to 5 four-week buckets (140d).
+	w113, err := NewWindow(now, 113*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w113.Bucket != BucketFourWeek || len(w113.Buckets) != 5 {
+		t.Fatalf("113d = %s (%d buckets), want 4w (5)", w113.Bucket, len(w113.Buckets))
+	}
+
+	// 26w (182d) produces 7 whole 28-day buckets (196d / 28w).
+	w26, err := NewWindow(now, 26*7*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w26.Bucket != BucketFourWeek || len(w26.Buckets) != 7 {
+		t.Fatalf("26w = %s (%d buckets), want 4w (7)", w26.Bucket, len(w26.Buckets))
+	}
+	if got := w26.Buckets[len(w26.Buckets)-1]; got != "2026-12-21" {
+		t.Errorf("26w last bucket = %q, want 2026-12-21", got)
+	}
+
+	// 52w / 364d produces 13 whole 28-day buckets (364d).
+	w1y, err := NewWindow(now, 364*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w1y.Bucket != BucketFourWeek || len(w1y.Buckets) != 13 {
+		t.Fatalf("364d = %s (%d buckets), want 4w (13)", w1y.Bucket, len(w1y.Buckets))
+	}
+	for i, b := range w1y.Bounds {
+		if want := b.Start.AddDate(0, 0, 28); !b.End.Equal(want) {
+			t.Fatalf("bucket %d end = %s, want %s (28 days)", i, b.End, want)
+		}
+	}
+
+	// Previous() returns immediately preceding equal-length window.
+	prev := w26.Previous()
+	if prev.Bucket != BucketFourWeek || len(prev.Bounds) != len(w26.Bounds) {
+		t.Fatalf("prev = %s (%d), want 4w (%d)", prev.Bucket, len(prev.Bounds), len(w26.Bounds))
+	}
+	if !prev.Until.Equal(w26.Since) {
+		t.Fatalf("prev.Until = %s, want %s", prev.Until, w26.Since)
+	}
+	if wantSince := w26.Since.AddDate(0, 0, -7*28); !prev.Since.Equal(wantSince) {
+		t.Fatalf("prev.Since = %s, want %s", prev.Since, wantSince)
+	}
+
+	// Forecast on 4w buckets normalizes 28-day closed counts to weekly rates.
+	panel := BuildFlow(FlowSamples{
+		BucketKind:   BucketFourWeek,
+		HasTimelines: true,
+		OpenCount:    40,
+		Created:      make([]int, 7),
+		Closed:       []int{12, 16, 20, 20, 24, 28, 32},
+		Canceled:     make([]int, 7),
+	})
+	if panel.Forecast == nil {
+		t.Fatal("expected forecast on 4w buckets")
+	}
+	if panel.Forecast.Rate != 5 || panel.Forecast.Weeks != 8 || panel.Forecast.RateSlow != 4 || panel.Forecast.WeeksSlow != 10 {
+		t.Fatalf("4w forecast = %+v, want rate=5 weeks=8 rateSlow=4 weeksSlow=10", panel.Forecast)
+	}
+}
+
+// Catches regressions in period-over-period previous window figures and bound
+// omission across Flow, Reviews, and Activity without stored metric history.
+func TestStatsPreviousWindow(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	const day = 24 * time.Hour
+	w, err := NewWindow(now, 4*7*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := w.Previous()
+
+	snap := query.Snapshot{
+		Now: now,
+		Settings: project.Settings{
+			Statuses: []project.StatusConfig{
+				{Key: "todo", Name: "To Do", Category: "todo"},
+				{Key: "active", Name: "In Progress", Category: "active"},
+				{Key: "done", Name: "Done", Category: "done"},
+			},
+		},
+		Items: []model.Item{
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "done", Category: model.Done, Created: now.Add(-10 * day), Updated: now.Add(-2 * day)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-2"}, Status: "done", Category: model.Done, Created: prev.Since.Add(1 * day), Updated: prev.Since.Add(5 * day)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "done", Category: model.Done, Created: prev.Since.Add(2 * day), Updated: prev.Since.Add(8 * day)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-4"}, Status: "done", Category: model.Done, Created: prev.Since.Add(3 * day), Updated: prev.Since.Add(5 * day)},
+		},
+		States: map[model.Ref]query.State{},
+	}
+	tl := map[string]SourceTimeline{
+		"tasks": {
+			Full:         true,
+			CoveredSince: prev.Since.Add(-7 * day),
+			Transitions: map[string][]StatusTransition{
+				"BL-1": {
+					{Time: now.Add(-10 * day), Status: "todo"},
+					{Time: now.Add(-4 * day), Status: "active"},
+					{Time: now.Add(-2 * day), Status: "done"},
+				},
+				"BL-2": {
+					{Time: prev.Since.Add(1 * day), Status: "todo"},
+					{Time: prev.Since.Add(3 * day), Status: "active"},
+					{Time: prev.Since.Add(5 * day), Status: "done"},
+				},
+				"BL-3": {
+					{Time: prev.Since.Add(2 * day), Status: "todo"},
+					{Time: prev.Since.Add(4 * day), Status: "active"},
+					{Time: prev.Since.Add(8 * day), Status: "done"},
+				},
+				"BL-4": {
+					{Time: prev.Since.Add(3 * day), Status: "todo"},
+					{Time: prev.Since.Add(4 * day), Status: "active"},
+					{Time: prev.Since.Add(5 * day), Status: "done"},
+				},
+			},
+		},
+	}
+
+	samples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, tl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+	if flow.Previous == nil {
+		t.Fatal("expected flow.Previous when timeline covers prev.Since")
+	}
+	if flow.Previous.Closed != 3 || flow.Previous.LeadP50 == nil || *flow.Previous.LeadP50 != 4*86400 || flow.Previous.CycleP50 == nil || *flow.Previous.CycleP50 != 2*86400 {
+		t.Fatalf("flow.Previous = %+v, want closed=3 leadP50=4d cycleP50=2d", flow.Previous)
+	}
+
+	// Out-of-bound CoveredSince -> omit flow.Previous.
+	oobTL := map[string]SourceTimeline{
+		"tasks": {
+			Full:         true,
+			CoveredSince: prev.Since.Add(24 * time.Hour),
+			Transitions:  tl["tasks"].Transitions,
+		},
+	}
+	oobSamples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, oobTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oobFlow := BuildFlow(oobSamples); oobFlow.Previous != nil {
+		t.Fatalf("expected nil flow.Previous when out of bound, got %+v", oobFlow.Previous)
+	}
+
+	// Truncated / partial timeline -> omit flow.Previous.
+	partialTL := map[string]SourceTimeline{
+		"tasks": {
+			Full:         true,
+			Partial:      true,
+			Reason:       "hit bound",
+			CoveredSince: prev.Since.Add(-7 * day),
+			Transitions:  tl["tasks"].Transitions,
+		},
+	}
+	pSamples, err := ComputeFlowWithTimelines(context.Background(), snap, query.Query{}, w, now, partialTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pFlow := BuildFlow(pSamples); pFlow.Previous != nil {
+		t.Fatalf("expected nil flow.Previous when partial, got %+v", pFlow.Previous)
+	}
+
+	// Reviews: covered previous window reports merged, firstReviewP50, mergeP50.
+	revPanel := ComputeReviews([]ForgeInput{{
+		Name:           "github acme/app",
+		StatsSupported: true,
+		CoveredSince:   prev.Since.Add(-day),
+		Pulls: []changes.PullRequest{
+			{Number: 1, State: changes.StateMerged, Author: "alice", Created: now.Add(-3 * day), Merged: now.Add(-2 * day), Updated: now.Add(-2 * day)},
+			{Number: 2, State: changes.StateMerged, Author: "alice", Created: prev.Since.Add(2 * day), Merged: prev.Since.Add(3 * day), Updated: prev.Since.Add(3 * day)},
+		},
+		Stats: map[int]changes.ReviewStatsRow{
+			2: {
+				Number: 2, State: changes.StateMerged, Author: "alice",
+				Created: prev.Since.Add(2 * day), Merged: prev.Since.Add(3 * day), Updated: prev.Since.Add(3 * day),
+				Reviews: []changes.ReviewEvent{
+					{Author: "bob", State: "APPROVED", SubmittedAt: prev.Since.Add(2*day + 6*time.Hour)},
+				},
+			},
+		},
+	}}, w, now)
+	if len(revPanel.Forges) != 1 || revPanel.Forges[0].Previous == nil {
+		t.Fatalf("expected reviews previous, got %+v", revPanel)
+	}
+	rp := revPanel.Forges[0].Previous
+	if rp.Merged != 1 || rp.FirstReviewP50 == nil || *rp.FirstReviewP50 != 6*3600 || rp.MergeP50 == nil || *rp.MergeP50 != 24*3600 {
+		t.Fatalf("reviews.Previous = %+v, want merged=1 firstReviewP50=6h mergeP50=24h", rp)
+	}
+
+	// Reviews out-of-bound CoveredSince -> omit previous.
+	revOOB := ComputeReviews([]ForgeInput{{
+		Name:           "github acme/app",
+		StatsSupported: true,
+		CoveredSince:   w.Since,
+		Pulls:          []changes.PullRequest{{Number: 2, State: changes.StateMerged, Created: prev.Since.Add(2 * day), Merged: prev.Since.Add(3 * day), Updated: prev.Since.Add(3 * day)}},
+	}}, w, now)
+	if revOOB.Forges[0].Previous != nil {
+		t.Fatalf("expected nil reviews previous when out of bound, got %+v", revOOB.Forges[0].Previous)
+	}
+
+	// Activity: covered previous window reports commits; out-of-bound or partial omits it.
+	actPanel := ComputeActivity([]RepoActivityInput{{
+		Name:         "app",
+		Branch:       "main",
+		CoveredSince: prev.Since,
+		Commits: []ActivityCommit{
+			{AuthorTime: now.Add(-2 * day), AuthorName: "Alice", AuthorEmail: "a@x.com"},
+			{AuthorTime: prev.Since.Add(2 * day), AuthorName: "Alice", AuthorEmail: "a@x.com"},
+			{AuthorTime: prev.Since.Add(5 * day), AuthorName: "Alice", AuthorEmail: "a@x.com"},
+		},
+	}}, w)
+	if len(actPanel.Repos) != 1 || actPanel.Repos[0].Previous == nil || actPanel.Repos[0].Previous.Commits != 2 {
+		t.Fatalf("activity.Previous = %+v, want commits=2", actPanel.Repos)
+	}
+	if len(actPanel.Repos[0].Daily) != 28 {
+		t.Fatalf("activity.Daily len = %d, want 28", len(actPanel.Repos[0].Daily))
+	}
+
+	actOOB := ComputeActivity([]RepoActivityInput{{
+		Name:         "app",
+		Branch:       "main",
+		CoveredSince: w.Since,
+		Commits:      []ActivityCommit{{AuthorTime: prev.Since.Add(2 * day), AuthorName: "Alice"}},
+	}}, w)
+	if actOOB.Repos[0].Previous != nil {
+		t.Fatalf("expected nil activity previous when out of bound, got %+v", actOOB.Repos[0].Previous)
+	}
+}
+
+// Catches historical Open/WIP series misalignment, remote activeSeries leakage,
+// and workspace summation errors.
+func TestFlowHistoricalWIP(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	const day = 24 * time.Hour
+	w, err := NewWindow(now, 4*7*day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := project.Settings{
+		Statuses: []project.StatusConfig{
+			{Key: "todo", Name: "To Do", Category: "todo"},
+			{Key: "active", Name: "In Progress", Category: "active"},
+			{Key: "done", Name: "Done", Category: "done"},
+		},
+	}
+
+	snapA := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		Items: []model.Item{
+			{Ref: model.Ref{Source: "tasks", ID: "BL-1"}, Status: "done", Category: model.Done, Created: w.Bounds[0].Start.Add(-4 * day), Updated: w.Bounds[3].Start.Add(day)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-2"}, Status: "active", Category: model.Active, Created: w.Bounds[1].Start.Add(day), Updated: w.Bounds[1].Start.Add(day)},
+			{Ref: model.Ref{Source: "tasks", ID: "BL-3"}, Status: "todo", Category: model.Todo, Created: w.Bounds[0].Start.Add(-14 * day), Updated: w.Bounds[0].Start.Add(-14 * day)},
+		},
+		States: map[model.Ref]query.State{
+			{Source: "tasks", ID: "BL-1"}: {Archived: true},
+		},
+	}
+	tlA := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"BL-1": {
+					{Time: w.Bounds[0].Start.Add(-4 * day), Status: "todo"},
+					{Time: w.Bounds[1].Start.Add(2 * day), Status: "active"},
+					{Time: w.Bounds[3].Start.Add(day), Status: "done"},
+				},
+				"BL-2": {
+					{Time: w.Bounds[1].Start.Add(day), Status: "active"},
+				},
+			},
+		},
+	}
+
+	samplesA, err := ComputeFlowWithTimelines(context.Background(), snapA, query.Query{}, w, now, tlA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flowA := BuildFlow(samplesA)
+	if !slices.Equal(flowA.OpenSeries, []int{2, 3, 3, 2}) {
+		t.Fatalf("Project A openSeries = %v, want [2 3 3 2]", flowA.OpenSeries)
+	}
+	if !slices.Equal(flowA.ActiveSeries, []int{0, 2, 2, 1}) {
+		t.Fatalf("Project A activeSeries = %v, want [0 2 2 1]", flowA.ActiveSeries)
+	}
+
+	snapB := query.Snapshot{
+		Now:      now,
+		Settings: settings,
+		Items: []model.Item{
+			{Ref: model.Ref{Source: "gh", ID: "1"}, Status: "done", Category: model.Done, Created: w.Bounds[0].Start.Add(day), Closed: w.Bounds[2].Start.Add(2 * day)},
+			{Ref: model.Ref{Source: "gh", ID: "2"}, Status: "todo", Category: model.Todo, Created: w.Bounds[2].Start.Add(4 * day)},
+		},
+		States: map[model.Ref]query.State{},
+	}
+	tlB := map[string]SourceTimeline{"gh": {Full: false}}
+	samplesB, err := ComputeFlowWithTimelines(context.Background(), snapB, query.Query{}, w, now, tlB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flowB := BuildFlow(samplesB)
+	if !slices.Equal(flowB.OpenSeries, []int{1, 1, 1, 1}) {
+		t.Fatalf("Project B openSeries = %v, want [1 1 1 1]", flowB.OpenSeries)
+	}
+	if flowB.ActiveSeries != nil {
+		t.Fatalf("remote-only Project B activeSeries = %v, want nil", flowB.ActiveSeries)
+	}
+
+	merged := MergeFlow("", len(w.Bounds), samplesA, samplesB)
+	if !slices.Equal(merged.OpenSeries, []int{3, 4, 4, 3}) {
+		t.Fatalf("merged openSeries = %v, want [3 4 4 3]", merged.OpenSeries)
+	}
+	if !slices.Equal(merged.ActiveSeries, []int{0, 2, 2, 1}) {
+		t.Fatalf("merged activeSeries = %v, want [0 2 2 1]", merged.ActiveSeries)
+	}
+}

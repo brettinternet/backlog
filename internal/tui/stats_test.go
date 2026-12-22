@@ -281,21 +281,27 @@ func TestStatsLayoutToggleFilterWindowAndSave(t *testing.T) {
 		t.Fatalf("status bar missing saved window stats · 12w:\n%s", view)
 	}
 
-	// Cycle window with =: 12w -> 7d -> 4w -> 12w.
-	for _, want := range []string{"7d", "4w", "12w"} {
+	// Cycle window with =: 12w -> 26w -> 1y -> 7d -> 4w -> 12w.
+	for _, want := range []string{"26w", "1y", "7d", "4w", "12w"} {
 		m = send(m, "=")
 		m = waitStatsResult(t, m, worker)
 		if got := m.statsSince(); got != want {
 			t.Fatalf("after = window = %q, want %q", got, want)
 		}
-		if !strings.Contains(ansi.Strip(m.View().Content), "stats · "+want) {
+		rendered := ansi.Strip(m.View().Content)
+		if !strings.Contains(rendered, "stats · "+want) {
 			t.Fatalf("status bar missing stats · %s", want)
+		}
+		if (want == "26w" || want == "1y") && !strings.Contains(rendered, "4w to") {
+			t.Fatalf("window %s missing 4w to bucket header:\n%s", want, rendered)
 		}
 	}
 
-	// Cycle to 7d and save with ctrl-s: both layout: stats and since: 7d persist.
-	m = send(m, "=")
-	m = waitStatsResult(t, m, worker)
+	// Cycle 12w -> 26w -> 1y -> 7d and save with ctrl-s: both layout: stats and since: 7d persist.
+	for range 3 {
+		m = send(m, "=")
+		m = waitStatsResult(t, m, worker)
+	}
 	m = send(m, "ctrl+s")
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
@@ -1029,4 +1035,127 @@ func TestStatsFlowGolden(t *testing.T) {
 	if strings.Contains(unassignedOut, "Assignee") {
 		t.Fatalf("all-unassigned Flow panel must hide Assignees table:\n%s", unassignedOut)
 	}
+}
+
+// Catches regressions in inline period deltas, Flow Open/WIP trend sparklines,
+// 4w bucket headers, and the 7-row Mon–Sun calendar activity heatmap under
+// NO_COLOR and narrow-terminal fallback.
+func TestStatsDeltasTrendAndHeatmapGolden(t *testing.T) {
+	t.Parallel()
+	th := newTheme(true, false, nil, nil)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	// Flow deltas and Open/WIP trends.
+	r := fullMockupReport()
+	prevLead := int64(4 * 86400) // cur 3d -> -25%
+	prevCycle := int64(23077)    // cur 5h (18000s) -> -22%
+	r.Flow.Previous = &stats.FlowPrevious{Closed: 51, LeadP50: &prevLead, CycleP50: &prevCycle}
+	r.Flow.OpenSeries = []int{18, 22, 27, 31}
+	r.Flow.ActiveSeries = []int{4, 5, 5, 6}
+	flowOut := strings.Join(renderFlowPanel(r.Window, r.Flow, 120, true, th), "\n")
+	for _, want := range []string{
+		"58 closed (+14%)",
+		"(-25%)",
+		"(-22%)",
+		"Open trend",
+		"18 → 31",
+		"WIP trend",
+		"4 → 6",
+	} {
+		if !strings.Contains(flowOut, want) {
+			t.Fatalf("Flow panel missing %q:\n%s", want, flowOut)
+		}
+	}
+
+	// Zero previous value must omit delta.
+	r.Flow.Previous = &stats.FlowPrevious{Closed: 0}
+	zeroOut := strings.Join(renderFlowPanel(r.Window, r.Flow, 120, true, th), "\n")
+	if strings.Contains(zeroOut, "closed (") || strings.Contains(zeroOut, "(+") || strings.Contains(zeroOut, "(-") {
+		t.Fatalf("zero previous value should omit delta:\n%s", zeroOut)
+	}
+
+	// 12w Activity heatmap: renders at 80 cols (>=70), drops cleanly at 60 cols.
+	w12, err := stats.NewWindow(now, 12*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daily12 := make([]int, 84)
+	for i := range daily12 {
+		daily12[i] = (i * 3) % 5 // covers 0, 1, 2, 3, 4 -> all 5 glyphs · ░ ▒ ▓ █
+	}
+	act12 := stats.ActivityPanel{
+		Status: stats.StatusOK,
+		Repos: []stats.RepoStats{{
+			Name:     "app",
+			Branch:   "main",
+			Commits:  []int{12, 14, 16, 15, 18, 13, 17, 19, 14, 16, 15, 20},
+			Added:    []int{300, 320, 410, 390, 480, 290, 420, 510, 350, 400, 380, 520},
+			Removed:  []int{120, 140, 180, 160, 210, 110, 190, 230, 150, 170, 160, 240},
+			Daily:    daily12,
+			Previous: &stats.ActivityPrevious{Commits: 165},
+		}},
+	}
+	lines12Narrow := renderActivityPanel(w12, act12, 60, false, th)
+	out12Narrow := strings.Join(lines12Narrow, "\n")
+	if strings.Contains(out12Narrow, "Less  · ░ ▒ ▓ █  More") {
+		t.Fatalf("12w heatmap must drop at 60 cols:\n%s", out12Narrow)
+	}
+	lines12 := renderActivityPanel(w12, act12, 80, false, th)
+	for i, line := range lines12 {
+		if ansi.Strip(line) != line {
+			t.Fatalf("NO_COLOR 12w line %d contains ANSI: %q", i, line)
+		}
+		if w := ansi.StringWidth(line); w > 80 {
+			t.Fatalf("12w line %d exceeds 80 cols (%d): %q", i, w, line)
+		}
+	}
+	out12 := strings.Join(lines12, "\n") + "\n"
+	for _, want := range []string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "·", "░", "▒", "▓", "█", "(+15%)"} {
+		if !strings.Contains(out12, want) {
+			t.Fatalf("12w heatmap missing %q:\n%s", want, out12)
+		}
+	}
+	golden(t, "stats-heatmap-12w-80", out12)
+
+	// 1y Activity heatmap + 4w buckets: renders at 120 cols (>=100), drops cleanly at 80 cols.
+	w1y, err := stats.NewWindow(now, 364*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daily1y := make([]int, 364)
+	for i := range daily1y {
+		daily1y[i] = (i * 7) % 5
+	}
+	act1y := stats.ActivityPanel{
+		Status: stats.StatusOK,
+		Repos: []stats.RepoStats{{
+			Name:    "app",
+			Branch:  "main",
+			Commits: []int{42, 48, 51, 39, 44, 53, 47, 50, 45, 49, 52, 46, 55},
+			Added:   []int{1200, 1400, 1500, 1100, 1300, 1600, 1400, 1500, 1350, 1450, 1550, 1380, 1650},
+			Removed: []int{500, 600, 650, 450, 550, 700, 600, 620, 580, 610, 670, 590, 720},
+			Daily:   daily1y,
+		}},
+	}
+	lines1yNarrow := renderActivityPanel(w1y, act1y, 80, false, th)
+	out1yNarrow := strings.Join(lines1yNarrow, "\n")
+	if strings.Contains(out1yNarrow, "Less  · ░ ▒ ▓ █  More") {
+		t.Fatalf("1y heatmap must drop at 80 cols:\n%s", out1yNarrow)
+	}
+	lines1y := renderActivityPanel(w1y, act1y, 120, true, th)
+	for i, line := range lines1y {
+		if ansi.Strip(line) != line {
+			t.Fatalf("NO_COLOR 1y line %d contains ANSI: %q", i, line)
+		}
+		if w := ansi.StringWidth(line); w > 120 {
+			t.Fatalf("1y line %d exceeds 120 cols (%d): %q", i, w, line)
+		}
+	}
+	out1y := strings.Join(lines1y, "\n") + "\n"
+	for _, want := range []string{"4w to", "Mon", "Sun", "·", "░", "▒", "▓", "█"} {
+		if !strings.Contains(out1y, want) {
+			t.Fatalf("1y activity missing %q:\n%s", want, out1y)
+		}
+	}
+	golden(t, "stats-heatmap-1y-120", out1y)
 }

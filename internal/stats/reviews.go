@@ -24,6 +24,7 @@ type ForgeInput struct {
 	Backfilling    bool
 	ReadCount      int
 	TotalCount     int
+	CoveredSince   time.Time
 }
 
 type mergedPR struct {
@@ -206,6 +207,21 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 	var unreviewedOldest int64
 	hasUnreviewedOldest := false
 	truncatedInWindow := false
+	truncatedInPrev := false
+
+	prev := w.Previous()
+	prevCovered := len(prev.Bounds) > 0 &&
+		f.Status != StatusUnavailable &&
+		f.Status != StatusStale &&
+		!f.HitBound &&
+		!f.Backfilling &&
+		!pullsExceedWindow(f.Pulls, prev)
+	if !f.CoveredSince.IsZero() && prev.Since.Before(f.CoveredSince) {
+		prevCovered = false
+	}
+	prevMerged := 0
+	var prevMergeSamples []int64
+	var prevFirstRevSamples []int64
 
 	for _, pr := range byNum {
 		start := prStart(pr.created, pr.readyForReview)
@@ -271,6 +287,11 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				if start.IsZero() && pr.author != "" {
 					getAuthor(pr.author, pr.bot).merged++
 				}
+			} else if prevCovered && prev.BucketIndex(pr.merged) >= 0 {
+				prevMerged++
+				if !start.IsZero() {
+					prevMergeSamples = append(prevMergeSamples, durationSeconds(pr.merged, start))
+				}
 			}
 		} else if pr.state == changes.StateClosed {
 			if idx := w.BucketIndex(pr.closed); idx >= 0 {
@@ -287,6 +308,9 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 
 		if pr.row.Truncated && prTouchesWindow(pr, w) {
 			truncatedInWindow = true
+		}
+		if prevCovered && pr.row.Truncated && prTouchesWindow(pr, prev) {
+			truncatedInPrev = true
 		}
 
 		// Scan reviews: ignore PENDING and own-PR activity.
@@ -365,6 +389,8 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 					firstRevSamples = append(firstRevSamples, dur)
 					firstRevByBucket[bIdx] = append(firstRevByBucket[bIdx], dur)
 				}
+			} else if prevCovered && prev.BucketIndex(earliestAny) >= 0 && !start.IsZero() {
+				prevFirstRevSamples = append(prevFirstRevSamples, durationSeconds(earliestAny, start))
 			}
 		}
 
@@ -555,6 +581,20 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 	}
 
 	fs.Status, fs.Reason = resolveForgeStatus(f, w, truncatedInWindow)
+	if prevCovered && !truncatedInWindow && !truncatedInPrev && fs.Status != StatusUnavailable && fs.Status != StatusStale {
+		rp := &ReviewsPrevious{Merged: prevMerged}
+		if len(prevFirstRevSamples) > 0 {
+			slices.Sort(prevFirstRevSamples)
+			p50 := NearestRank(prevFirstRevSamples, 50)
+			rp.FirstReviewP50 = &p50
+		}
+		if len(prevMergeSamples) > 0 {
+			slices.Sort(prevMergeSamples)
+			p50 := NearestRank(prevMergeSamples, 50)
+			rp.MergeP50 = &p50
+		}
+		fs.Previous = rp
+	}
 	return fs
 }
 
