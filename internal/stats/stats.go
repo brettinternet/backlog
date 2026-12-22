@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/brettinternet/backlog/internal/model"
 )
 
 const (
@@ -215,6 +217,7 @@ type FlowPanel struct {
 	InStatus []StatusDist  `json:"inStatus,omitempty"`
 	PastP85  *int          `json:"pastP85,omitempty"`
 	Forecast *FlowForecast `json:"forecast,omitempty"`
+	Proof    *FlowProof    `json:"proof,omitempty"`
 }
 
 // MarshalJSON ensures an unavailable FlowPanel emits only status and reason,
@@ -256,6 +259,66 @@ type FlowForecast struct {
 	WeeksSlow int `json:"weeksSlow,omitempty"`
 	Rate      int `json:"rate"`
 	RateSlow  int `json:"rateSlow,omitempty"`
+}
+
+// FlowProof reports observed evidence kinds and derived proof state for items
+// closed in the window on sources with criteria (design.md D48, docs/stats.md).
+type FlowProof struct {
+	Observed FlowProofObserved `json:"observed"`
+	Proved   FlowProofProved   `json:"proved"`
+}
+
+// FlowProofObserved counts checked non-Human criteria and definition-of-done
+// entries per bucket by evidence kind and reports the window-wide ran share.
+type FlowProofObserved struct {
+	Ran     []int    `json:"ran"`
+	Claimed []int    `json:"claimed"`
+	Missing []int    `json:"missing"`
+	Share   *float64 `json:"share,omitempty"`
+}
+
+// FlowProofProved counts items per bucket whose every checked non-Human entry
+// has current evidence, out of items whose proof state could be derived. Items
+// with no linked change or underivable state count in Unknown and stay out of
+// Of and Share.
+type FlowProofProved struct {
+	Status  string   `json:"status"`
+	Reason  string   `json:"reason,omitempty"`
+	Current []int    `json:"current"`
+	Of      []int    `json:"of"`
+	Unknown []int    `json:"unknown"`
+	Share   *float64 `json:"share,omitempty"`
+}
+
+// ItemProofStatus is the pre-derived proof state of one item's checked
+// non-Human entries against its linked changes (design.md D48, D49).
+type ItemProofStatus uint8
+
+const (
+	// ItemProofUnknown means the item's proof state could not be derived
+	// (no linked change, change outside bounded reads, or still loading).
+	ItemProofUnknown ItemProofStatus = iota
+	// ItemProofUnproved means the item has at least one derivable linked
+	// change and at least one checked non-Human entry is not current.
+	ItemProofUnproved
+	// ItemProofCurrent means the item has at least one derivable linked
+	// change and every checked non-Human entry has current evidence.
+	ItemProofCurrent
+)
+
+// ProofInput holds cached per-item derived proof states for Flow aggregation.
+// Aggregation reads only from this map and never starts Git (design.md D14, D48).
+type ProofInput struct {
+	CriteriaSources map[string]bool
+	Items           map[model.Ref]ItemProofStatus
+	Partial         bool
+	Reason          string
+}
+
+// FlowInputs bundles cached inputs for Flow aggregation.
+type FlowInputs struct {
+	Timelines map[string]SourceTimeline
+	Proof     *ProofInput
 }
 
 // StatusTransition records one observed entry into a status at Time.

@@ -199,12 +199,19 @@ per-snapshot caching, loading archived items only while stats is showing without
 changing what list, board, or tree see. Native and Backlog.md status timelines
 read from Git on the worker (never the update loop) and cache by HEAD commit;
 Flow shows `partial` while the first read runs or when a read hits its one-year,
-20,000-commit, or deadline bound. The Reviews panel renders immediately from
-cached inputs on the first frame (showing PR size, review rework share, open PR
-health, bot volume on summary and closed-unmerged lines, and Author `Open` and
-`Size` columns while keeping bots listed and marked `bot` in tables) and runs
-its demand-gated forge backfill in the background only while a stats layout is
-showing, updating live as pages arrive.
+20,000-commit, or deadline bound. On projects with criteria-capable sources,
+Flow also shows one `Proof` line with the observed `ran` share, derived
+`proved` share (with `unknown` count), and an inline per-bucket trend sparkline
+(`▁▂▃▄▅▆▇█`, `·` for empty/underivable buckets, plotting `proved%` when any
+bucket has derivable state else `ran%`, with no legend and legible under
+`NO_COLOR`); proof state derives on the stats worker from the projection's
+linked changes, cached by HEAD commit and item version so aggregation never
+starts Git and loading makes only `proved` `partial`. The Reviews panel renders
+immediately from cached inputs on the first frame (showing PR size, review
+rework share, open PR health, bot volume on summary and closed-unmerged lines,
+and Author `Open` and `Size` columns while keeping bots listed and marked `bot`
+in tables) and runs its demand-gated forge backfill in the background only
+while a stats layout is showing, updating live as pages arrive.
 The Activity panel reads each repository's default branch on the worker with
 one bounded, incremental, head-cached `git log --no-merges --numstat` (never on
 the update loop and never delaying the first frame), naming the branch in its

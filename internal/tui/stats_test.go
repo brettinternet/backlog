@@ -18,8 +18,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func i64(v int64) *int64 { return &v }
-func iptr(v int) *int    { return &v }
+func i64(v int64) *int64     { return &v }
+func iptr(v int) *int        { return &v }
+func f64(v float64) *float64 { return &v }
 
 func fullMockupReport() stats.Report {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
@@ -50,6 +51,21 @@ func fullMockupReport() stats.Report {
 			},
 			PastP85:  iptr(3),
 			Forecast: &stats.FlowForecast{Open: 31, Weeks: 3, WeeksSlow: 4, Rate: 12, RateSlow: 9},
+			Proof: &stats.FlowProof{
+				Observed: stats.FlowProofObserved{
+					Ran:     []int{6, 9, 11, 14},
+					Claimed: []int{3, 2, 2, 1},
+					Missing: []int{3, 2, 1, 0},
+					Share:   f64(40.0 / 54.0),
+				},
+				Proved: stats.FlowProofProved{
+					Status:  stats.StatusOK,
+					Current: []int{0, 4, 9, 14},
+					Of:      []int{4, 10, 12, 14},
+					Unknown: []int{1, 1, 1, 0},
+					Share:   f64(27.0 / 40.0),
+				},
+			},
 		},
 		Reviews: stats.ReviewsPanel{
 			Status: stats.StatusPartial,
@@ -806,5 +822,44 @@ func TestStatsActivityGolden(t *testing.T) {
 			}
 			golden(t, tc.name, out)
 		})
+	}
+}
+
+// Catches regressions in the Flow proof line layout, inline per-bucket trend
+// sparkline (proved% vs ran% fallback and '·' for empty buckets), no-legend
+// compactness, and NO_COLOR legibility.
+func TestStatsGolden(t *testing.T) {
+	t.Parallel()
+	r := fullMockupReport()
+
+	wide := strings.Join(renderStatsReport(r, 120, newTheme(true, false, nil, nil)), "\n") + "\n"
+	golden(t, "stats-120", wide)
+
+	narrow := strings.Join(renderStatsReport(r, 80, newTheme(true, false, nil, nil)), "\n") + "\n"
+	if ansi.Strip(narrow) != narrow {
+		t.Fatal("NO_COLOR stats golden contains ANSI escapes")
+	}
+	golden(t, "stats-80-no-color", narrow)
+
+	// Verify sparkline fallback to ran% when no bucket has derivable state,
+	// with '·' for empty buckets and no legend text.
+	th := newTheme(true, false, nil, nil)
+	fallback := formatFlowProof(stats.FlowProof{
+		Observed: stats.FlowProofObserved{
+			Ran:     []int{0, 2, 0, 4},
+			Claimed: []int{0, 2, 0, 0},
+			Missing: []int{0, 0, 0, 0},
+			Share:   f64(6.0 / 8.0),
+		},
+		Proved: stats.FlowProofProved{
+			Status:  stats.StatusOK,
+			Current: []int{0, 0, 0, 0},
+			Of:      []int{0, 0, 0, 0},
+			Unknown: []int{0, 1, 0, 2},
+		},
+	}, th)
+	wantFallback := "ran 75% (6/8)   proved — (3 unknown)   ·▅·█"
+	if fallback != wantFallback {
+		t.Fatalf("fallback proof line = %q, want %q", fallback, wantFallback)
 	}
 }

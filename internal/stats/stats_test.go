@@ -652,3 +652,220 @@ func TestComputeFlowRemoteThreePointTimelines(t *testing.T) {
 		t.Errorf("native-only status = %q reason = %q, want ok with empty reason", nativeFlow.Status, nativeFlow.Reason)
 	}
 }
+
+// Catches regressions in Flow proof aggregation: miscounting Human or unchecked
+// entries, classifying unknown/unlinked items as unproved, or dropping partial
+// proof state during loading or workspace merges.
+func TestFlowProof(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	w, err := NewWindow(now, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := 24 * time.Hour
+	bucket2 := now.Add(-10 * day) // week 3 (index 2)
+	bucket3 := now.Add(-2 * day)  // week 4 (index 3)
+	before := now.Add(-40 * day)
+
+	snap := query.Snapshot{
+		Settings: project.Settings{
+			Statuses: []project.StatusConfig{
+				{Key: "todo", Name: "To Do", Category: "todo"},
+				{Key: "active", Name: "In Progress", Category: "active"},
+				{Key: "done", Name: "Done", Category: "done"},
+			},
+		},
+		Now:    now,
+		States: map[model.Ref]query.State{},
+		Items: []model.Item{
+			// Bucket 2, proved (all checked non-Human entries current):
+			// 2 ran (1 criterion + 1 DoD), 1 claimed, 0 missing; Human and unchecked ignored.
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-1"},
+				Status:   "done",
+				Category: model.Done,
+				Created:  bucket2.Add(-3 * day),
+				Updated:  bucket2,
+				Criteria: []model.Criterion{
+					{Text: "Unit tests pass", Checked: true, Evidence: "ran 111111111111: go test ./..."},
+					{Text: "Tour checked", Checked: true, Evidence: "claimed 111111111111: tour step 1"},
+					{Text: "Human: sign off release", Checked: true, Evidence: "signed by owner"},
+					{Text: "Not done yet", Checked: false, Evidence: "ran 111111111111: ignored"},
+				},
+				DoD: []model.Criterion{
+					{Text: "task ci passes", Checked: true, Evidence: "ran 111111111111: task ci"},
+				},
+			},
+			// Bucket 3, unproved (linked change derivable, has missing entry):
+			// 1 ran, 0 claimed, 1 missing.
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-2"},
+				Status:   "done",
+				Category: model.Done,
+				Created:  bucket3.Add(-2 * day),
+				Updated:  bucket3,
+				Criteria: []model.Criterion{
+					{Text: "Checks run", Checked: true, Evidence: "ran 222222222222: go test ./internal/stats"},
+					{Text: "Docs updated", Checked: true, Evidence: ""},
+				},
+			},
+			// Bucket 3, unknown (no linked change or underivable state):
+			// 1 claimed (unstamped plain text), counted in unknown, never as unproved.
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-3"},
+				Status:   "done",
+				Category: model.Done,
+				Created:  bucket3.Add(-2 * day),
+				Updated:  bucket3,
+				Criteria: []model.Criterion{
+					{Text: "Verified manually", Checked: true, Evidence: "checked locally"},
+				},
+			},
+			// Bucket 3, only Human + unchecked entries: contributes 0 entries and 0 proved/unknown items.
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-4"},
+				Status:   "done",
+				Category: model.Done,
+				Created:  bucket3.Add(-2 * day),
+				Updated:  bucket3,
+				Criteria: []model.Criterion{
+					{Text: "Human: publish notes", Checked: true, Evidence: ""},
+					{Text: "Optional follow-up", Checked: false},
+				},
+			},
+			// Bucket 3, source without criteria: excluded from proof entirely.
+			{
+				Ref:      model.Ref{Source: "github", ID: "42"},
+				Status:   "done",
+				Category: model.Done,
+				Created:  bucket3.Add(-2 * day),
+				Closed:   bucket3,
+				Criteria: []model.Criterion{
+					{Text: "Ignored remote", Checked: true, Evidence: "ran 333333333333: noop"},
+				},
+			},
+			// Closed before window: excluded.
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-5"},
+				Status:   "done",
+				Category: model.Done,
+				Created:  before.Add(-2 * day),
+				Updated:  before,
+				Criteria: []model.Criterion{
+					{Text: "Old check", Checked: true, Evidence: "ran 444444444444: old"},
+				},
+			},
+			// Still open: excluded.
+			{
+				Ref:      model.Ref{Source: "tasks", ID: "BL-6"},
+				Status:   "todo",
+				Category: model.Todo,
+				Created:  bucket3,
+				Updated:  bucket3,
+				Criteria: []model.Criterion{
+					{Text: "Open check", Checked: true, Evidence: "ran 555555555555: open"},
+				},
+			},
+		},
+	}
+
+	timelines := map[string]SourceTimeline{
+		"tasks": {
+			Full: true,
+			Transitions: map[string][]StatusTransition{
+				"BL-1": {{Time: bucket2.Add(-3 * day), Status: "todo"}, {Time: bucket2, Status: "done"}},
+				"BL-2": {{Time: bucket3.Add(-2 * day), Status: "todo"}, {Time: bucket3, Status: "done"}},
+				"BL-3": {{Time: bucket3.Add(-2 * day), Status: "todo"}, {Time: bucket3, Status: "done"}},
+				"BL-4": {{Time: bucket3.Add(-2 * day), Status: "todo"}, {Time: bucket3, Status: "done"}},
+				"BL-5": {{Time: before.Add(-2 * day), Status: "todo"}, {Time: before, Status: "done"}},
+				"BL-6": {{Time: bucket3, Status: "todo"}},
+			},
+		},
+		"github": {Full: false},
+	}
+	proofIn := &ProofInput{
+		CriteriaSources: map[string]bool{"tasks": true},
+		Items: map[model.Ref]ItemProofStatus{
+			{Source: "tasks", ID: "BL-1"}: ItemProofCurrent,
+			{Source: "tasks", ID: "BL-2"}: ItemProofUnproved,
+			{Source: "tasks", ID: "BL-3"}: ItemProofUnknown,
+		},
+	}
+
+	samples, err := ComputeFlowWithInputs(context.Background(), snap, query.Query{}, w, now, FlowInputs{
+		Timelines: timelines,
+		Proof:     proofIn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := BuildFlow(samples)
+	if flow.Proof == nil {
+		t.Fatal("expected Flow.Proof to be populated")
+	}
+
+	// Observed: bucket 2 has 2 ran, 1 claimed, 0 missing; bucket 3 has 1 ran, 1 claimed, 1 missing.
+	// Total: 3 ran, 2 claimed, 1 missing -> share = 3/6 = 0.5.
+	obs := flow.Proof.Observed
+	if !slices.Equal(obs.Ran, []int{0, 0, 2, 1}) {
+		t.Errorf("observed.ran = %v, want [0 0 2 1]", obs.Ran)
+	}
+	if !slices.Equal(obs.Claimed, []int{0, 0, 1, 1}) {
+		t.Errorf("observed.claimed = %v, want [0 0 1 1]", obs.Claimed)
+	}
+	if !slices.Equal(obs.Missing, []int{0, 0, 0, 1}) {
+		t.Errorf("observed.missing = %v, want [0 0 0 1]", obs.Missing)
+	}
+	if obs.Share == nil || *obs.Share != 0.5 {
+		t.Errorf("observed.share = %v, want 0.5", obs.Share)
+	}
+
+	// Proved: bucket 2 has 1/1 current, 0 unknown; bucket 3 has 0/1 current, 1 unknown (BL-3).
+	// Total: 1/2 current (share = 0.5), 1 unknown (never counted in Of).
+	prv := flow.Proof.Proved
+	if prv.Status != StatusOK || prv.Reason != "" {
+		t.Errorf("proved status/reason = %q/%q, want ok/empty", prv.Status, prv.Reason)
+	}
+	if !slices.Equal(prv.Current, []int{0, 0, 1, 0}) {
+		t.Errorf("proved.current = %v, want [0 0 1 0]", prv.Current)
+	}
+	if !slices.Equal(prv.Of, []int{0, 0, 1, 1}) {
+		t.Errorf("proved.of = %v, want [0 0 1 1]", prv.Of)
+	}
+	if !slices.Equal(prv.Unknown, []int{0, 0, 0, 1}) {
+		t.Errorf("proved.unknown = %v, want [0 0 0 1]", prv.Unknown)
+	}
+	if prv.Share == nil || *prv.Share != 0.5 {
+		t.Errorf("proved.share = %v, want 0.5", prv.Share)
+	}
+
+	// Partial proof state while loading marks proved partial and merges cleanly across workspace projects.
+	loadingProof := &ProofInput{
+		CriteriaSources: map[string]bool{"tasks": true},
+		Partial:         true,
+		Reason:          "deriving proof state",
+	}
+	loadingSamples, err := ComputeFlowWithInputs(context.Background(), snap, query.Query{}, w, now, FlowInputs{
+		Timelines: timelines,
+		Proof:     loadingProof,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := MergeFlow("", len(w.Bounds), samples, loadingSamples)
+	if merged.Proof == nil {
+		t.Fatal("merged Flow.Proof is nil")
+	}
+	if merged.Proof.Proved.Status != StatusPartial || merged.Proof.Proved.Reason != "deriving proof state" {
+		t.Errorf("merged proved status/reason = %q/%q, want partial/deriving proof state", merged.Proof.Proved.Status, merged.Proof.Proved.Reason)
+	}
+	// Observed ran doubled: [0 0 4 2].
+	if !slices.Equal(merged.Proof.Observed.Ran, []int{0, 0, 4, 2}) {
+		t.Errorf("merged observed.ran = %v, want [0 0 4 2]", merged.Proof.Observed.Ran)
+	}
+	// Loading pass had all 3 items unknown; merged unknown = [0 0 1 3].
+	if !slices.Equal(merged.Proof.Proved.Unknown, []int{0, 0, 1, 3}) {
+		t.Errorf("merged proved.unknown = %v, want [0 0 1 3]", merged.Proof.Proved.Unknown)
+	}
+}

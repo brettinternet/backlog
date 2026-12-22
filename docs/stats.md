@@ -52,6 +52,9 @@ Reviews and Activity cover a repository in the window, not the query, and their 
 | Time in status | For each status, how long items that left it in the window had spent there. Only for sources with a full timeline. |
 | Past p85 | Active items whose time since first becoming active already exceeds the cycle-time `p85`. |
 | Clears in | Open matched items divided by the median and by the 15th-percentile weekly closed count, each rounded up to whole weeks. Omitted with fewer than four week buckets. When the 15th-percentile rate is zero, only the median figure is shown. |
+| Proof | For items closed in the window on sources with criteria, checked non-`Human:` criteria and definition-of-done entries per bucket by evidence kind (`ran`, `claimed`, `missing`) and the window `ran` share (`Observed`), plus per-bucket items whose every such entry is `current` as a share of items whose state could be derived (`Proved`). Items with no linked change or underivable state count in `unknown` and stay out of the share, never as unproved. |
+
+`Observed` reads directly from item and `archive/` files so it remains accurate over any window. `Proved` depends on linked changes: over longer windows (`12w`/`26w`/`1y`), deleted local branches or pull requests past `changes.MaxPulls` (1,000) without landed-commit links fall into `unknown` and stay out of the share rather than reading as unproved.
 
 ### Reviews
 
@@ -114,6 +117,7 @@ Nothing is written to item files, every cache is disposable (D22), and no input 
 | Pull requests | The forge list (D43): up to 1,000 newest-updated, open, merged, and closed | `changes.MaxPulls` | `.pulls.json`, unchanged |
 | Review stats | One paged forge query over pull requests updated in the window: reviews, conversation comments, review requests, last ready-for-review time | The window and `changes.MaxPulls` | Beside `.pulls.json`, by pull request number and update time |
 | Activity | `git log --no-merges --numstat` of the default branch | The window, 20,000 commits | Repository and head commit |
+| Proof state | Derived on the stats worker with `bl proof`'s deriver from the linked changes the projection already holds; evidence kinds parse from the snapshot with no read | D43 change bounds | Disposable cache by repository, head commit, and item version |
 | Agents | One pass over the event log for the window (`hooks.Log.VisitSince`) | The window | None |
 
 Rules for the reads:
@@ -155,6 +159,7 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
    Cycle time     p50  5h   p85  2d   4 unknown         In Progress        4h     1d
    Past p85       3 active                              In Review          1d     4d
    Clears in      3 to 4 weeks at 12 to 9 closed a week
+   Proof          ran 74% (40/54)   proved 68% (3 unknown)   ▁▄▆█
 
  Reviews · github acme/app                                               partial · read 120 of 340
 
@@ -225,7 +230,11 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
     "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4},
     "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
     "pastP85": 3,
-    "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9}
+    "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9},
+    "proof": {
+      "observed": {"ran": [6, 9, 11, 14], "claimed": [3, 2, 2, 1], "missing": [3, 2, 1, 0], "share": 0.7407},
+      "proved": {"status": "ok", "current": [0, 4, 9, 14], "of": [4, 10, 12, 14], "unknown": [1, 1, 1, 0], "share": 0.675}
+    }
   },
   "reviews": {
     "status": "partial", "reason": "read 120 of 340 pull requests",
@@ -264,4 +273,4 @@ A panel that isn't `ok` carries `reason`. An `unavailable` panel carries only `s
 
 ## Not included
 
-Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: proof trends (`BL-244`), Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
+Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.

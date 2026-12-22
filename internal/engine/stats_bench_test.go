@@ -21,7 +21,7 @@ import (
 // distribution (internal/fixtures/fixtures.go) with created timestamps and
 // status timelines spread across a 12-week window so bucketing, time-in-status,
 // and percentile sorting run at full size.
-func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, map[string]stats.SourceTimeline) {
+func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, stats.FlowInputs) {
 	rng := rand.New(rand.NewPCG(1, 1^0x9e3779b97f4a7c15))
 	titles := []string{"Improve task selection", "修正依存関係", "Ship 🚀 dashboard", "Cafe\u0301 rendering"}
 	statuses := []string{"backlog", "todo", "todo", "todo", "active", "done", "canceled"}
@@ -38,13 +38,16 @@ func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, map[string]stat
 
 	items := make([]model.Item, n)
 	transitions := make(map[string][]stats.StatusTransition, n)
+	proofItems := make(map[model.Ref]stats.ItemProofStatus, n/3)
 	spanSeconds := int64(90 * 24 * 3600)
 	for i := range items {
 		num := i + 1
 		id := fmt.Sprintf("BL-%d", num)
+		ref := model.Ref{Source: "tasks", ID: id}
 		st := statuses[rng.IntN(len(statuses))]
 		created := now.Add(-time.Duration(rng.Int64N(spanSeconds)) * time.Second)
 		updated := created
+		var criteria, dod []model.Criterion
 		switch st {
 		case "active":
 			started := created.Add(time.Duration(rng.Int64N(5*24*3600)+3600) * time.Second)
@@ -79,6 +82,21 @@ func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, map[string]stat
 					{Time: closed, Status: st},
 				}
 			}
+			criteria = []model.Criterion{
+				{Text: "Unit tests pass", Checked: true, Evidence: "ran 3ff4dea0c1b2: go test ./..."},
+				{Text: "Docs updated", Checked: true, Evidence: "claimed 3ff4dea0c1b2: updated docs"},
+			}
+			dod = []model.Criterion{
+				{Text: "task ci passes", Checked: true, Evidence: "ran 3ff4dea0c1b2: task ci"},
+			}
+			switch num % 5 {
+			case 0:
+				proofItems[ref] = stats.ItemProofUnknown
+			case 1:
+				proofItems[ref] = stats.ItemProofUnproved
+			default:
+				proofItems[ref] = stats.ItemProofCurrent
+			}
 		default:
 			transitions[id] = []stats.StatusTransition{
 				{Time: created, Status: st},
@@ -86,7 +104,7 @@ func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, map[string]stat
 		}
 
 		item := model.Item{
-			Ref:      model.Ref{Source: "tasks", ID: id},
+			Ref:      ref,
 			Title:    fmt.Sprintf("%s %d", titles[rng.IntN(len(titles))], num),
 			Type:     "task",
 			Status:   st,
@@ -94,6 +112,8 @@ func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, map[string]stat
 			Priority: priorities[rng.IntN(len(priorities))],
 			Created:  created,
 			Updated:  updated,
+			Criteria: criteria,
+			DoD:      dod,
 		}
 		if num%3 != 0 {
 			item.Labels = []string{labels[rng.IntN(len(labels))]}
@@ -118,15 +138,21 @@ func statsFixtureSnapshot(n int, now time.Time) (query.Snapshot, map[string]stat
 		},
 		States: map[model.Ref]query.State{},
 	}
-	timelines := map[string]stats.SourceTimeline{
-		"tasks": {Full: true, Transitions: transitions},
+	inputs := stats.FlowInputs{
+		Timelines: map[string]stats.SourceTimeline{
+			"tasks": {Full: true, Transitions: transitions},
+		},
+		Proof: &stats.ProofInput{
+			CriteriaSources: map[string]bool{"tasks": true},
+			Items:           proofItems,
+		},
 	}
-	return snap, timelines
+	return snap, inputs
 }
 
 func benchmarkStats(b *testing.B, count int) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
-	snap, timelines := statsFixtureSnapshot(count, now)
+	snap, inputs := statsFixtureSnapshot(count, now)
 	w, err := stats.NewWindow(now, 12*7*24*time.Hour)
 	if err != nil {
 		b.Fatal(err)
@@ -141,9 +167,9 @@ func benchmarkStats(b *testing.B, count int) {
 	b.ResetTimer()
 	for b.Loop() {
 		start := time.Now()
-		report, err := ComputeStatsWithTimelines(ctx, snap, q, w, now, timelines, StatsPanels{})
+		report, err := ComputeStatsWithInputs(ctx, snap, q, w, now, inputs, StatsPanels{})
 		elapsed := time.Since(start)
-		if err != nil || report.Flow.Status != stats.StatusOK || report.Flow.Open.Count == 0 || report.Flow.Cycle == nil || report.Flow.Cycle.N == 0 {
+		if err != nil || report.Flow.Status != stats.StatusOK || report.Flow.Open.Count == 0 || report.Flow.Cycle == nil || report.Flow.Cycle.N == 0 || report.Flow.Proof == nil || report.Flow.Proof.Observed.Share == nil || report.Flow.Proof.Proved.Share == nil {
 			b.Fatalf("unexpected report: %+v err=%v", report, err)
 		}
 		samples = append(samples, elapsed)
@@ -156,14 +182,16 @@ func benchmarkStats(b *testing.B, count int) {
 	}
 }
 
-// BenchmarkStats10k measures cached stats aggregation with timelines loaded at
-// 10k items over a 12-week window against the design.md §11 budget (<= 30 ms).
+// BenchmarkStats10k measures cached stats aggregation with timelines and proof
+// loaded at 10k items over a 12-week window against the design.md §11 budget
+// (<= 30 ms).
 func BenchmarkStats10k(b *testing.B) {
 	benchmarkStats(b, 10000)
 }
 
-// BenchmarkStats50k measures cached stats aggregation with timelines loaded at
-// 50k items over a 12-week window against the design.md §11 budget (<= 80 ms).
+// BenchmarkStats50k measures cached stats aggregation with timelines and proof
+// loaded at 50k items over a 12-week window against the design.md §11 budget
+// (<= 80 ms).
 func BenchmarkStats50k(b *testing.B) {
 	benchmarkStats(b, 50000)
 }

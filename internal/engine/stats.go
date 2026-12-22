@@ -63,6 +63,12 @@ func ComputeStats(ctx context.Context, snap query.Snapshot, q query.Query, w sta
 // ComputeStatsWithTimelines computes a stats.Report over snap using the
 // supplied per-source status timelines for Flow metrics.
 func ComputeStatsWithTimelines(ctx context.Context, snap query.Snapshot, q query.Query, w stats.Window, now time.Time, timelines map[string]stats.SourceTimeline, panels StatsPanels) (stats.Report, error) {
+	return ComputeStatsWithInputs(ctx, snap, q, w, now, stats.FlowInputs{Timelines: timelines}, panels)
+}
+
+// ComputeStatsWithInputs computes a stats.Report over snap using the supplied
+// cached Flow inputs (timelines and proof state) without starting Git.
+func ComputeStatsWithInputs(ctx context.Context, snap query.Snapshot, q query.Query, w stats.Window, now time.Time, in stats.FlowInputs, panels StatsPanels) (stats.Report, error) {
 	if now.IsZero() {
 		now = snap.Now
 	}
@@ -84,7 +90,7 @@ func ComputeStatsWithTimelines(ctx context.Context, snap query.Snapshot, q query
 			report.Flow = panel
 		}
 	} else {
-		samples, err := stats.ComputeFlowWithTimelines(ctx, snap, q, w, now, timelines)
+		samples, err := stats.ComputeFlowWithInputs(ctx, snap, q, w, now, in)
 		if err != nil {
 			return stats.Report{}, err
 		}
@@ -183,11 +189,15 @@ func loadStatsWithPanels(ctx context.Context, cfg project.Config, queryText, sin
 			return loadAgentsPanel(pctx, cfg, snap.Query, applied, w)
 		}
 	}
-	var timelines map[string]stats.SourceTimeline
+	var flowIn stats.FlowInputs
 	if panels.Flow == nil {
-		timelines = loadProjectTimelines(ctx, cfg, timelineOptions{now: now})
+		timelines := loadProjectTimelines(ctx, cfg, timelineOptions{now: now})
+		criteriaSources := projectCriteriaSources(cfg, nil, snap.Query.Items)
+		candidates := proofCandidates(snap.Query, applied, w, timelines, criteriaSources)
+		proofIn, _ := loadProjectProofInput(ctx, cfg, criteriaSources, candidates, nil, nil, proofOptions{})
+		flowIn = stats.FlowInputs{Timelines: timelines, Proof: proofIn}
 	}
-	report, err := ComputeStatsWithTimelines(ctx, snap.Query, applied, w, now, timelines, panels)
+	report, err := ComputeStatsWithInputs(ctx, snap.Query, applied, w, now, flowIn, panels)
 	if err != nil {
 		return stats.Report{}, snap.Warnings, err
 	}
@@ -199,8 +209,9 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 	wantsChanges := MentionsChanges(appliedText)
 
 	type projectData struct {
-		snap      ReadSnapshot
-		timelines map[string]stats.SourceTimeline
+		snap            ReadSnapshot
+		timelines       map[string]stats.SourceTimeline
+		criteriaSources map[string]bool
 	}
 	loaded := make([]projectData, 0, len(cfg.Workspace.Projects))
 	combined := query.Snapshot{
@@ -288,6 +299,7 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 			reads.searchers = aliased
 		}
 		var timelines map[string]stats.SourceTimeline
+		var criteriaSources map[string]bool
 		if panels.Flow == nil {
 			rawTL := loadProjectTimelines(ctx, p, timelineOptions{now: now})
 			timelines = make(map[string]stats.SourceTimeline, len(rawTL)*2)
@@ -297,8 +309,9 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 					timelines[alias] = tl
 				}
 			}
+			criteriaSources = projectCriteriaSources(p, aliasByLocal, reads.Query.Items)
 		}
-		loaded = append(loaded, projectData{snap: reads, timelines: timelines})
+		loaded = append(loaded, projectData{snap: reads, timelines: timelines, criteriaSources: criteriaSources})
 	}
 
 	if errs := applied.Validate(combined); len(errs) > 0 {
@@ -310,7 +323,15 @@ func loadWorkspaceStats(ctx context.Context, cfg project.Config, applied query.Q
 	for i := range loaded {
 		prepareTextMatches(&loaded[i].snap, applied)
 		snaps[cfg.Workspace.Projects[i].Project.ID] = loaded[i].snap.Query
-		samples, err := stats.ComputeFlowWithTimelines(ctx, loaded[i].snap.Query, applied, w, now, loaded[i].timelines)
+		var proofIn *stats.ProofInput
+		if panels.Flow == nil {
+			candidates := proofCandidates(loaded[i].snap.Query, applied, w, loaded[i].timelines, loaded[i].criteriaSources)
+			proofIn, _ = loadProjectProofInput(ctx, cfg.Workspace.Projects[i], loaded[i].criteriaSources, candidates, nil, nil, proofOptions{})
+		}
+		samples, err := stats.ComputeFlowWithInputs(ctx, loaded[i].snap.Query, applied, w, now, stats.FlowInputs{
+			Timelines: loaded[i].timelines,
+			Proof:     proofIn,
+		})
 		if err != nil {
 			return stats.Report{}, warnings, err
 		}

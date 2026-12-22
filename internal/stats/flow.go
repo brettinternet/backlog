@@ -24,25 +24,34 @@ type StatusDistSamples struct {
 // FlowSamples holds raw counts and sample slices for one project so multiple
 // workspace projects can merge from underlying samples rather than percentiles.
 type FlowSamples struct {
-	Query           string
-	BucketKind      string
-	HasTimelines    bool
-	HasFullTimeline bool
-	Partial         bool
-	Reasons         []string
-	OpenCount       int
-	OpenByStatus    []StatusCount
-	AgeSamples      []int64
-	AgeUnknown      int
-	Created         []int
-	Closed          []int
-	Canceled        []int
-	LeadSamples     []int64
-	LeadUnknown     int
-	CycleSamples    []int64
-	CycleUnknown    int
-	InStatus        []StatusDistSamples
-	ActiveAges      []int64
+	Query              string
+	BucketKind         string
+	HasTimelines       bool
+	HasFullTimeline    bool
+	Partial            bool
+	Reasons            []string
+	OpenCount          int
+	OpenByStatus       []StatusCount
+	AgeSamples         []int64
+	AgeUnknown         int
+	Created            []int
+	Closed             []int
+	Canceled           []int
+	LeadSamples        []int64
+	LeadUnknown        int
+	CycleSamples       []int64
+	CycleUnknown       int
+	InStatus           []StatusDistSamples
+	ActiveAges         []int64
+	HasCriteriaSources bool
+	ProofRan           []int
+	ProofClaimed       []int
+	ProofMissing       []int
+	ProofCurrent       []int
+	ProofOf            []int
+	ProofUnknown       []int
+	ProofPartial       bool
+	ProofReasons       []string
 }
 
 // ComputeFlow computes snapshot-only Flow counts and age samples for one
@@ -50,7 +59,7 @@ type FlowSamples struct {
 // items are excluded from open, age, and created counts (they count only in
 // closed-side metrics). Returns ctx.Err() early if ctx is cancelled.
 func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Window, now time.Time) (FlowSamples, error) {
-	return ComputeFlowWithTimelines(ctx, snap, q, w, now, nil)
+	return ComputeFlowWithInputs(ctx, snap, q, w, now, FlowInputs{})
 }
 
 // ComputeFlowWithTimelines computes Flow counts and timeline-derived metrics
@@ -58,6 +67,15 @@ func ComputeFlow(ctx context.Context, snap query.Snapshot, q query.Query, w Wind
 // past-p85, and forecast inputs) for one snapshot. Passing nil timelines
 // produces snapshot-only Flow metrics.
 func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.Query, w Window, now time.Time, timelines map[string]SourceTimeline) (FlowSamples, error) {
+	return ComputeFlowWithInputs(ctx, snap, q, w, now, FlowInputs{Timelines: timelines})
+}
+
+// ComputeFlowWithInputs computes Flow counts, timeline-derived metrics, and
+// proof metrics (when in.Proof names criteria-capable sources) over cached
+// inputs without performing any I/O (design.md D14, D48).
+func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Query, w Window, now time.Time, in FlowInputs) (FlowSamples, error) {
+	timelines := in.Timelines
+	proofIn := in.Proof
 	_, _, applied := q.SplitState()
 	applied.Sort = nil
 	applied.Group = ""
@@ -111,9 +129,12 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 	}
 
 	hasTimelines := timelines != nil
+	hasCriteriaSources := hasTimelines && proofIn != nil && len(proofIn.CriteriaSources) > 0
 	hasFullTimeline := false
 	partial := false
 	var reasons []string
+	proofPartial := false
+	var proofReasons []string
 	if hasTimelines {
 		for _, st := range timelines {
 			if st.Full {
@@ -126,6 +147,16 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 				}
 			}
 		}
+		if hasCriteriaSources && proofIn.Partial {
+			proofPartial = true
+			partial = true
+			if proofIn.Reason != "" {
+				proofReasons = append(proofReasons, proofIn.Reason)
+				if !slices.Contains(reasons, proofIn.Reason) {
+					reasons = append(reasons, proofIn.Reason)
+				}
+			}
+		}
 		slices.Sort(reasons)
 	}
 
@@ -135,11 +166,56 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 	created := make([]int, len(w.Bounds))
 	var closed, canceled []int
 	var leadSamples, cycleSamples, activeAges []int64
+	var proofRan, proofClaimed, proofMissing []int
+	var proofCurrent, proofOf, proofUnknown []int
 	if hasTimelines {
 		closed = make([]int, len(w.Bounds))
 		canceled = make([]int, len(w.Bounds))
 		leadSamples = make([]int64, 0, min(len(snap.Items), 1024))
 		cycleSamples = make([]int64, 0, min(len(snap.Items), 1024))
+		if hasCriteriaSources {
+			proofRan = make([]int, len(w.Bounds))
+			proofClaimed = make([]int, len(w.Bounds))
+			proofMissing = make([]int, len(w.Bounds))
+			proofCurrent = make([]int, len(w.Bounds))
+			proofOf = make([]int, len(w.Bounds))
+			proofUnknown = make([]int, len(w.Bounds))
+		}
+	}
+	recordProof := func(item model.Item, bucket int) {
+		if !hasCriteriaSources || !proofIn.CriteriaSources[item.Ref.Source] {
+			return
+		}
+		checked := 0
+		for _, list := range [][]model.Criterion{item.Criteria, item.DoD} {
+			for _, c := range list {
+				if !c.Checked || model.IsHumanStep(c.Text) {
+					continue
+				}
+				checked++
+				if ev, ok := model.ParseEvidence(c.Evidence); ok {
+					if ev.Kind == model.EvidenceRan {
+						proofRan[bucket]++
+					} else {
+						proofClaimed[bucket]++
+					}
+				} else {
+					proofMissing[bucket]++
+				}
+			}
+		}
+		if checked == 0 {
+			return
+		}
+		switch proofIn.Items[item.Ref] {
+		case ItemProofCurrent:
+			proofCurrent[bucket]++
+			proofOf[bucket]++
+		case ItemProofUnproved:
+			proofOf[bucket]++
+		default:
+			proofUnknown[bucket]++
+		}
 	}
 	ages := make([]int64, 0, min(len(snap.Items), 1024))
 	openCount := 0
@@ -237,6 +313,7 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 					} else {
 						cycleSamples = append(cycleSamples, int64(closedAt.Sub(item.Started)/time.Second))
 					}
+					recordProof(item, bucket)
 				}
 			} else if item.Category == model.Done || item.Category == model.Canceled {
 				leadUnknown++
@@ -341,6 +418,7 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 				} else {
 					cycleSamples = append(cycleSamples, int64(firstClosedAt.Sub(firstActiveAt)/time.Second))
 				}
+				recordProof(item, bucket)
 			}
 		} else if item.Category == model.Done || item.Category == model.Canceled {
 			leadUnknown++
@@ -397,25 +475,34 @@ func ComputeFlowWithTimelines(ctx context.Context, snap query.Snapshot, q query.
 	}
 
 	return FlowSamples{
-		Query:           appliedText,
-		BucketKind:      w.Bucket,
-		HasTimelines:    hasTimelines,
-		HasFullTimeline: hasFullTimeline,
-		Partial:         partial,
-		Reasons:         reasons,
-		OpenCount:       openCount,
-		OpenByStatus:    byStatus,
-		AgeSamples:      ages,
-		AgeUnknown:      ageUnknown,
-		Created:         created,
-		Closed:          closed,
-		Canceled:        canceled,
-		LeadSamples:     leadSamples,
-		LeadUnknown:     leadUnknown,
-		CycleSamples:    cycleSamples,
-		CycleUnknown:    cycleUnknown,
-		InStatus:        inStatus,
-		ActiveAges:      activeAges,
+		Query:              appliedText,
+		BucketKind:         w.Bucket,
+		HasTimelines:       hasTimelines,
+		HasFullTimeline:    hasFullTimeline,
+		Partial:            partial,
+		Reasons:            reasons,
+		OpenCount:          openCount,
+		OpenByStatus:       byStatus,
+		AgeSamples:         ages,
+		AgeUnknown:         ageUnknown,
+		Created:            created,
+		Closed:             closed,
+		Canceled:           canceled,
+		LeadSamples:        leadSamples,
+		LeadUnknown:        leadUnknown,
+		CycleSamples:       cycleSamples,
+		CycleUnknown:       cycleUnknown,
+		InStatus:           inStatus,
+		ActiveAges:         activeAges,
+		HasCriteriaSources: hasCriteriaSources,
+		ProofRan:           proofRan,
+		ProofClaimed:       proofClaimed,
+		ProofMissing:       proofMissing,
+		ProofCurrent:       proofCurrent,
+		ProofOf:            proofOf,
+		ProofUnknown:       proofUnknown,
+		ProofPartial:       proofPartial,
+		ProofReasons:       proofReasons,
 	}, nil
 }
 
@@ -518,7 +605,71 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 			panel.Forecast = fc
 		}
 	}
+
+	if samples.HasCriteriaSources {
+		ran := nonNilInts(samples.ProofRan)
+		claimed := nonNilInts(samples.ProofClaimed)
+		missing := nonNilInts(samples.ProofMissing)
+		current := nonNilInts(samples.ProofCurrent)
+		of := nonNilInts(samples.ProofOf)
+		unknown := nonNilInts(samples.ProofUnknown)
+
+		totalRan := sumIntSlice(ran)
+		totalObserved := totalRan + sumIntSlice(claimed) + sumIntSlice(missing)
+		var ranShare *float64
+		if totalObserved > 0 {
+			s := float64(totalRan) / float64(totalObserved)
+			ranShare = &s
+		}
+
+		totalCurrent := sumIntSlice(current)
+		totalOf := sumIntSlice(of)
+		var provedShare *float64
+		if totalOf > 0 {
+			s := float64(totalCurrent) / float64(totalOf)
+			provedShare = &s
+		}
+
+		provedStatus := StatusOK
+		provedReason := ""
+		if samples.ProofPartial {
+			provedStatus = StatusPartial
+			provedReason = strings.Join(samples.ProofReasons, "; ")
+		}
+
+		panel.Proof = &FlowProof{
+			Observed: FlowProofObserved{
+				Ran:     ran,
+				Claimed: claimed,
+				Missing: missing,
+				Share:   ranShare,
+			},
+			Proved: FlowProofProved{
+				Status:  provedStatus,
+				Reason:  provedReason,
+				Current: current,
+				Of:      of,
+				Unknown: unknown,
+				Share:   provedShare,
+			},
+		}
+	}
 	return panel
+}
+
+func nonNilInts(v []int) []int {
+	if v == nil {
+		return []int{}
+	}
+	return v
+}
+
+func sumIntSlice(v []int) int {
+	total := 0
+	for _, n := range v {
+		total += n
+	}
+	return total
 }
 
 // MergeFlow combines FlowSamples across workspace projects by summing counts
@@ -553,6 +704,17 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		if p.HasFullTimeline {
 			merged.HasFullTimeline = true
 		}
+		if p.HasCriteriaSources {
+			merged.HasCriteriaSources = true
+		}
+		if p.ProofPartial {
+			merged.ProofPartial = true
+			for _, r := range p.ProofReasons {
+				if r != "" && !slices.Contains(merged.ProofReasons, r) {
+					merged.ProofReasons = append(merged.ProofReasons, r)
+				}
+			}
+		}
 		if p.Partial {
 			merged.Partial = true
 			for _, r := range p.Reasons {
@@ -563,6 +725,7 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		}
 	}
 	slices.Sort(merged.Reasons)
+	slices.Sort(merged.ProofReasons)
 	merged.AgeSamples = make([]int64, 0, totalAges)
 	if merged.HasTimelines {
 		merged.Closed = make([]int, bucketCount)
@@ -570,6 +733,14 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		merged.LeadSamples = make([]int64, 0, totalLead)
 		merged.CycleSamples = make([]int64, 0, totalCycle)
 		merged.ActiveAges = make([]int64, 0, totalActive)
+		if merged.HasCriteriaSources {
+			merged.ProofRan = make([]int, bucketCount)
+			merged.ProofClaimed = make([]int, bucketCount)
+			merged.ProofMissing = make([]int, bucketCount)
+			merged.ProofCurrent = make([]int, bucketCount)
+			merged.ProofOf = make([]int, bucketCount)
+			merged.ProofUnknown = make([]int, bucketCount)
+		}
 	}
 
 	for _, p := range parts {
@@ -590,6 +761,26 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 			}
 			for i := 0; i < len(p.Canceled) && i < len(merged.Canceled); i++ {
 				merged.Canceled[i] += p.Canceled[i]
+			}
+			if merged.HasCriteriaSources {
+				for i := 0; i < len(p.ProofRan) && i < len(merged.ProofRan); i++ {
+					merged.ProofRan[i] += p.ProofRan[i]
+				}
+				for i := 0; i < len(p.ProofClaimed) && i < len(merged.ProofClaimed); i++ {
+					merged.ProofClaimed[i] += p.ProofClaimed[i]
+				}
+				for i := 0; i < len(p.ProofMissing) && i < len(merged.ProofMissing); i++ {
+					merged.ProofMissing[i] += p.ProofMissing[i]
+				}
+				for i := 0; i < len(p.ProofCurrent) && i < len(merged.ProofCurrent); i++ {
+					merged.ProofCurrent[i] += p.ProofCurrent[i]
+				}
+				for i := 0; i < len(p.ProofOf) && i < len(merged.ProofOf); i++ {
+					merged.ProofOf[i] += p.ProofOf[i]
+				}
+				for i := 0; i < len(p.ProofUnknown) && i < len(merged.ProofUnknown); i++ {
+					merged.ProofUnknown[i] += p.ProofUnknown[i]
+				}
 			}
 			for _, is := range p.InStatus {
 				if is.Configured {
