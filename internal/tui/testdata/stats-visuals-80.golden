@@ -1,0 +1,79 @@
+ Flow · assignee:me                                         31 open · 58 closed 
+
+   Open
+   Draft         4  ███
+   To Do        14  ██████████
+   In Progress   6  ████▌
+   In Review     7  █████
+
+   Week to   Created            Closed
+   Nov 30    ██████▌       12   ████▌          9
+   Dec  7    ████           8   ███████▌      14
+   Dec 14    ████████      15   ██████▌       12
+   Dec 21    ███▌           7   ████████████  23
+
+   Age of open   p50  6d   p85 34d   oldest 16w
+   Lead time     p50  3d   p85 11d   █▇▅▄
+   Cycle time    p50  5h   p85  2d   4 unknown   █▆▄▃
+   Past p85      3 active
+   Clears in     3 to 4 weeks at 12 to 9 closed a week
+   Proof         ran 74% (40/54)   proved 68% (3 unknown)   ▁▄▆█
+
+   Time in status    p50    p85
+   To Do              2d     9d
+   In Progress        4h     1d
+   In Review          1d     4d
+
+ Reviews · github acme/app                                    47 merged (3 bot) 
+
+   Week to   Opened           Merged
+   Nov 30    ███████▌    12   ██████▌     10
+   Dec  7    █████        8   █████▌       9
+   Dec 14    █████████▌  15   ███████▌    12
+   Dec 21    ████▌        7   ██████████  16
+
+   First review    p50  5h   p85  2d   █▆▅▃
+   Merge           p50  1d   p85  4d   █·▅▃
+   PR size         p50 142   p85 680 lines
+   Changes req     9 of 47 (19%)
+   Unreviewed      5 open · oldest 6d
+   Open PRs        2 approved · 1 changes · 3 failing · 4 draft
+   Closed unmerged 22 (21 bot)
+
+   Reviewer        Reviewed Approved Changes Comments  1st rev   Waiting
+   review-bot  bot       52        0       0      140       2m          
+   alice                 41       33       6       87       3h    2 · 1d
+   bob  me               18       15       2       31       9h    7 · 6d
+
+   Author            Open  Opened  Merged   Merge     Size
+   bob  me              2      22      24      1d      184
+   dependabot  bot      1      18       3      4h       12
+   dana                 3      14      15      2d      420
+
+ Activity · main                                                    186 commits 
+
+   Week to   Commits             Added  Removed
+   Nov 30    ████████▌     41    3,210    1,104
+   Dec  7    ██████▌       33    2,087      640
+   Dec 14    ███████████   53    4,932    2,415
+   Dec 21    ████████████  59    1,831      751
+
+   Author          Commits  Days    Added  Removed
+   bob  me              97    18    6,480    2,950
+   dana                 61    14    4,120    1,310
+
+   Areas            Commits             Added  Removed
+   internal/tui     ████████████  58    4,120    1,640
+   internal/engine  █████████     44    2,890    1,120
+   internal/stats   ██████▌       31    1,940      610
+   docs             ████          19      820      290
+   .                ██▌           11      210       95
+
+ Agents · this host (studio)                              58 closed · 9 unknown 
+
+   Sessions per item   p50 1   p85 3   one session 71%
+   Handed over         6 of 49
+
+   Agent       Closed   Claim to done
+   claude          27   p50 38m   p85  2h
+   person           6   p50  3h   p85  1d

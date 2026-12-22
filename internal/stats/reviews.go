@@ -139,6 +139,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 		waitingCount       int
 		waitingOldest      int64
 		hasWaitingOldest   bool
+		byBucket           []int
 	}
 	type authorAcc struct {
 		login        string
@@ -149,6 +150,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 		merged       int
 		mergeSamples []int64
 		sizeSamples  []int64
+		byBucket     []int
 	}
 
 	reviewers := map[string]*reviewerAcc{}
@@ -160,9 +162,10 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			return r
 		}
 		r := &reviewerAcc{
-			login: login,
-			me:    !team && f.Viewer != "" && strings.EqualFold(login, f.Viewer),
-			bot:   bot,
+			login:    login,
+			me:       !team && f.Viewer != "" && strings.EqualFold(login, f.Viewer),
+			bot:      bot,
+			byBucket: make([]int, buckets),
 		}
 		reviewers[key] = r
 		return r
@@ -178,17 +181,20 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			return a
 		}
 		a := &authorAcc{
-			login: login,
-			me:    f.Viewer != "" && strings.EqualFold(login, f.Viewer),
-			bot:   bot,
+			login:    login,
+			me:       f.Viewer != "" && strings.EqualFold(login, f.Viewer),
+			bot:      bot,
+			byBucket: make([]int, buckets),
 		}
 		authors[key] = a
 		return a
 	}
 
 	var firstRevSamples []int64
+	firstRevByBucket := make([][]int64, buckets)
 	firstRevUnknown := 0
 	var mergeSamples []int64
+	mergeByBucket := make([][]int64, buckets)
 	mergeUnknown := 0
 	var sizeSamples []int64
 	sizeUnknown := 0
@@ -210,7 +216,9 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				botCounts.Opened++
 			}
 			if pr.author != "" {
-				getAuthor(pr.author, pr.bot).opened++
+				a := getAuthor(pr.author, pr.bot)
+				a.opened++
+				a.byBucket[idx]++
 			}
 		}
 		if pr.state == changes.StateOpen {
@@ -253,6 +261,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				} else {
 					dur := durationSeconds(pr.merged, start)
 					mergeSamples = append(mergeSamples, dur)
+					mergeByBucket[idx] = append(mergeByBucket[idx], dur)
 					if pr.author != "" {
 						a := getAuthor(pr.author, pr.bot)
 						a.merged++
@@ -290,6 +299,11 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			bot   bool
 		}{}
 		reviewedInWindow := map[string]bool{}
+		type revBucketKey struct {
+			key    string
+			bucket int
+		}
+		reviewedInBucket := map[revBucketKey]bool{}
 
 		for _, rev := range pr.row.Reviews {
 			if strings.EqualFold(rev.State, "PENDING") || rev.SubmittedAt.IsZero() {
@@ -321,8 +335,9 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 				meta.bot = true
 				revMeta[key] = meta
 			}
-			if w.BucketIndex(rev.SubmittedAt) >= 0 {
+			if bIdx := w.BucketIndex(rev.SubmittedAt); bIdx >= 0 {
 				reviewedInWindow[key] = true
+				reviewedInBucket[revBucketKey{key: key, bucket: bIdx}] = true
 				acc := getReviewer(key, rev.Author, rev.Bot, false)
 				switch strings.ToUpper(rev.State) {
 				case "APPROVED":
@@ -341,17 +356,25 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 			}
 		}
 
-		if !earliestAny.IsZero() && w.BucketIndex(earliestAny) >= 0 {
-			if start.IsZero() {
-				firstRevUnknown++
-			} else {
-				firstRevSamples = append(firstRevSamples, durationSeconds(earliestAny, start))
+		if !earliestAny.IsZero() {
+			if bIdx := w.BucketIndex(earliestAny); bIdx >= 0 {
+				if start.IsZero() {
+					firstRevUnknown++
+				} else {
+					dur := durationSeconds(earliestAny, start)
+					firstRevSamples = append(firstRevSamples, dur)
+					firstRevByBucket[bIdx] = append(firstRevByBucket[bIdx], dur)
+				}
 			}
 		}
 
 		for key := range reviewedInWindow {
 			meta := revMeta[key]
 			getReviewer(key, meta.login, meta.bot, false).reviewed++
+		}
+		for rb := range reviewedInBucket {
+			meta := revMeta[rb.key]
+			getReviewer(rb.key, meta.login, meta.bot, false).byBucket[rb.bucket]++
 		}
 		for key, firstT := range earliestByRev {
 			if w.BucketIndex(firstT) >= 0 && !start.IsZero() {
@@ -417,6 +440,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 	}
 
 	mergeDist := ComputeDist(mergeSamples, mergeUnknown, false)
+	mergeDist.ByBucket = ComputeBucketP50(mergeByBucket)
 	fs.Merge = &mergeDist
 	sizeDist := ComputeDist(sizeSamples, sizeUnknown, false)
 	fs.Size = &sizeDist
@@ -424,6 +448,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 
 	if f.StatsSupported {
 		firstRevDist := ComputeDist(firstRevSamples, firstRevUnknown, false)
+		firstRevDist.ByBucket = ComputeBucketP50(firstRevByBucket)
 		fs.FirstReview = &firstRevDist
 
 		if changesReqOf > 0 {
@@ -449,6 +474,7 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 					Approved:         r.approved,
 					ChangesRequested: r.changesRequested,
 					Comments:         r.comments,
+					ByBucket:         r.byBucket,
 				}
 				if len(r.firstReviewSamples) > 0 {
 					slices.Sort(r.firstReviewSamples)
@@ -493,12 +519,13 @@ func computeForgeReviews(f ForgeInput, w Window, now time.Time) ForgeStats {
 		list := make([]AuthorStats, 0, len(authors))
 		for _, a := range authors {
 			as := AuthorStats{
-				Login:  a.login,
-				Me:     a.me,
-				Bot:    a.bot,
-				Open:   a.open,
-				Opened: a.opened,
-				Merged: a.merged,
+				Login:    a.login,
+				Me:       a.me,
+				Bot:      a.bot,
+				Open:     a.open,
+				Opened:   a.opened,
+				Merged:   a.merged,
+				ByBucket: a.byBucket,
 			}
 			if len(a.mergeSamples) > 0 {
 				slices.Sort(a.mergeSamples)

@@ -38,8 +38,10 @@ type FlowSamples struct {
 	Closed             []int
 	Canceled           []int
 	LeadSamples        []int64
+	LeadByBucket       [][]int64
 	LeadUnknown        int
 	CycleSamples       []int64
+	CycleByBucket      [][]int64
 	CycleUnknown       int
 	InStatus           []StatusDistSamples
 	ActiveAges         []int64
@@ -162,6 +164,7 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 	created := make([]int, len(w.Bounds))
 	var closed, canceled []int
 	var leadSamples, cycleSamples, activeAges []int64
+	var leadByBucket, cycleByBucket [][]int64
 	var proofRan, proofClaimed, proofMissing []int
 	var proofCurrent, proofOf, proofUnknown []int
 	if hasTimelines {
@@ -169,6 +172,8 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		canceled = make([]int, len(w.Bounds))
 		leadSamples = make([]int64, 0, min(len(snap.Items), 1024))
 		cycleSamples = make([]int64, 0, min(len(snap.Items), 1024))
+		leadByBucket = make([][]int64, len(w.Bounds))
+		cycleByBucket = make([][]int64, len(w.Bounds))
 		if hasCriteriaSources {
 			proofRan = make([]int, len(w.Bounds))
 			proofClaimed = make([]int, len(w.Bounds))
@@ -302,12 +307,16 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 					if item.Created.IsZero() || closedAt.Before(item.Created) {
 						leadUnknown++
 					} else {
-						leadSamples = append(leadSamples, int64(closedAt.Sub(item.Created)/time.Second))
+						dur := int64(closedAt.Sub(item.Created) / time.Second)
+						leadSamples = append(leadSamples, dur)
+						leadByBucket[bucket] = append(leadByBucket[bucket], dur)
 					}
 					if item.Started.IsZero() || closedAt.Before(item.Started) {
 						cycleUnknown++
 					} else {
-						cycleSamples = append(cycleSamples, int64(closedAt.Sub(item.Started)/time.Second))
+						dur := int64(closedAt.Sub(item.Started) / time.Second)
+						cycleSamples = append(cycleSamples, dur)
+						cycleByBucket[bucket] = append(cycleByBucket[bucket], dur)
 					}
 					recordProof(item, bucket)
 				}
@@ -407,12 +416,16 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 				if item.Created.IsZero() || firstClosedAt.Before(item.Created) {
 					leadUnknown++
 				} else {
-					leadSamples = append(leadSamples, int64(firstClosedAt.Sub(item.Created)/time.Second))
+					dur := int64(firstClosedAt.Sub(item.Created) / time.Second)
+					leadSamples = append(leadSamples, dur)
+					leadByBucket[bucket] = append(leadByBucket[bucket], dur)
 				}
 				if firstActiveAt.IsZero() || firstClosedAt.Before(firstActiveAt) {
 					cycleUnknown++
 				} else {
-					cycleSamples = append(cycleSamples, int64(firstClosedAt.Sub(firstActiveAt)/time.Second))
+					dur := int64(firstClosedAt.Sub(firstActiveAt) / time.Second)
+					cycleSamples = append(cycleSamples, dur)
+					cycleByBucket[bucket] = append(cycleByBucket[bucket], dur)
 				}
 				recordProof(item, bucket)
 			}
@@ -485,8 +498,10 @@ func ComputeFlowWithInputs(ctx context.Context, snap query.Snapshot, q query.Que
 		Closed:             closed,
 		Canceled:           canceled,
 		LeadSamples:        leadSamples,
+		LeadByBucket:       leadByBucket,
 		LeadUnknown:        leadUnknown,
 		CycleSamples:       cycleSamples,
+		CycleByBucket:      cycleByBucket,
 		CycleUnknown:       cycleUnknown,
 		InStatus:           inStatus,
 		ActiveAges:         activeAges,
@@ -542,7 +557,9 @@ func BuildFlow(samples FlowSamples) FlowPanel {
 		canceled = []int{}
 	}
 	lead := ComputeDist(samples.LeadSamples, samples.LeadUnknown, false)
+	lead.ByBucket = ComputeBucketP50(samples.LeadByBucket)
 	cycle := ComputeDist(samples.CycleSamples, samples.CycleUnknown, false)
+	cycle.ByBucket = ComputeBucketP50(samples.CycleByBucket)
 	panel.Closed = closed
 	panel.Canceled = canceled
 	panel.Lead = &lead
@@ -727,7 +744,9 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 		merged.Closed = make([]int, bucketCount)
 		merged.Canceled = make([]int, bucketCount)
 		merged.LeadSamples = make([]int64, 0, totalLead)
+		merged.LeadByBucket = make([][]int64, bucketCount)
 		merged.CycleSamples = make([]int64, 0, totalCycle)
+		merged.CycleByBucket = make([][]int64, bucketCount)
 		merged.ActiveAges = make([]int64, 0, totalActive)
 		if merged.HasCriteriaSources {
 			merged.ProofRan = make([]int, bucketCount)
@@ -751,6 +770,12 @@ func MergeFlow(appliedQuery string, bucketCount int, parts ...FlowSamples) FlowP
 			merged.CycleUnknown += p.CycleUnknown
 			merged.LeadSamples = append(merged.LeadSamples, p.LeadSamples...)
 			merged.CycleSamples = append(merged.CycleSamples, p.CycleSamples...)
+			for i := 0; i < len(p.LeadByBucket) && i < len(merged.LeadByBucket); i++ {
+				merged.LeadByBucket[i] = append(merged.LeadByBucket[i], p.LeadByBucket[i]...)
+			}
+			for i := 0; i < len(p.CycleByBucket) && i < len(merged.CycleByBucket); i++ {
+				merged.CycleByBucket[i] = append(merged.CycleByBucket[i], p.CycleByBucket[i]...)
+			}
 			merged.ActiveAges = append(merged.ActiveAges, p.ActiveAges...)
 			for i := 0; i < len(p.Closed) && i < len(merged.Closed); i++ {
 				merged.Closed[i] += p.Closed[i]

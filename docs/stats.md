@@ -47,8 +47,8 @@ Reviews and Activity cover a repository in the window, not the query, and their 
 | Age of open | Now minus `created`, over open items: `p50`, `p85`, and the oldest. |
 | Created | Items whose `created` falls in each bucket. |
 | Closed | Items that first entered a `done` or `canceled` category in each bucket. Canceled is also reported separately. |
-| Lead time | `created` to closed, for items closed in the window. |
-| Cycle time | First entry into an `active` category to closed, for items closed in the window. An item with no observed active status is `unknown`, never zero. |
+| Lead time | `created` to closed, for items closed in the window. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by closed time, `null` for empty buckets, omitted when empty or single-bucket; workspace merges combine underlying per-bucket samples first). |
+| Cycle time | First entry into an `active` category to closed, for items closed in the window. An item with no observed active status is `unknown`, never zero. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by closed time). |
 | Time in status | For each status, how long items that left it in the window had spent there. Only for sources with a full timeline. |
 | Past p85 | Active items whose time since first becoming active already exceeds the cycle-time `p85`. |
 | Clears in | Open matched items divided by the median and by the 15th-percentile weekly closed count, each rounded up to whole weeks. Omitted with fewer than four week buckets. When the 15th-percentile rate is zero, only the median figure is shown. |
@@ -64,18 +64,18 @@ One block per forge. "Start" for a pull request is the later of when it was open
 | --- | --- |
 | Opened, merged, closed unmerged | Pull requests by `created`, `merged`, and `closed` time per bucket. |
 | Bot volume (`bot`) | Window totals (`opened`, `merged`, `closedUnmerged`) for pull requests authored by a bot (`Bot == true`). Surfaced on summary and closed-unmerged lines when non-zero; bots stay listed and marked `bot` in the Reviewer and Author tables. |
-| First review | Start to the first submitted review by anyone but the author, for pull requests first reviewed in the window. |
-| Merge | Start to merged, for pull requests merged in the window. |
+| First review | Start to the first submitted review by anyone but the author, for pull requests first reviewed in the window. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by first-review time, `null` for empty buckets). |
+| Merge | Start to merged, for pull requests merged in the window. Carries per-bucket nearest-rank `p50` in `byBucket` (bucketed by merged time, `null` for empty buckets). |
 | PR size (`size`) | Nearest-rank `p50` and `p85` of `additions + deletions` across pull requests merged in the window. A merged pull request present only in `.review-stats.json` (absent from `.pulls.json`) counts in `unknown`; a genuine 0-line pull request from `.pulls.json` counts as 0. |
 | Changes req (`changesRequested`) | Share (`{count, of}`) of pull requests merged in the window with review-stats rows loaded that received at least one non-pending `CHANGES_REQUESTED` review from someone other than the author. Omitted when `of` is 0. |
 | Unreviewed | Open, non-draft pull requests with no review from a person other than the author: the count and the oldest's age since its start. A bot's review doesn't clear it. |
 | Open PRs (`openHealth`) | Currently open pull requests from cached `PullRequest` state: `unreviewed` (matching `unreviewed.count`), `approvedWaitingMerge` (`review == "approved"`, non-draft), `changesRequested` (`review == "changes"` / `"changes_requested"`, non-draft), `failingChecks` (`checks == "failing"`, non-draft), and `draft` (`draft == true`). Zero counts are omitted in text/TUI. |
-| Reviewer: reviewed | Distinct pull requests by others on which the person submitted a review in the window. |
+| Reviewer: reviewed | Distinct pull requests by others on which the person submitted a review in the window, plus per-bucket counts in `byBucket`. |
 | Reviewer: approved, changes | Reviews submitted in the window with that state. |
 | Reviewer: comments | Review comments (each review's comment count) plus conversation comments, on others' pull requests, in the window. |
 | Reviewer: first review | Median of start to that reviewer's first review on each pull request. |
 | Reviewer: waiting on them | Open pull requests that currently request their review: the count and the oldest's age since its start. A team request lists the team. |
-| Author: open, opened, merged, merge, size | Currently open pull requests (draft and non-draft), pull requests opened and merged in the window, median start-to-merge time, and median merged size (`sizeP50`, lines changed). Lines are a size signal and never a sort key. |
+| Author: open, opened, merged, merge, size | Currently open pull requests (draft and non-draft), pull requests opened and merged in the window, median start-to-merge time, median merged size (`sizeP50`, lines changed), and pull requests opened per bucket in `byBucket`. Lines are a size signal and never a sort key. |
 
 Reviewers sort by pull requests reviewed, authors by pull requests opened. Bots are listed and marked `bot`. The viewer's row is marked `me` (D11). Pending reviews are ignored. Nothing a person does on their own pull request counts as review.
 
@@ -87,7 +87,7 @@ One block per repository, for the default branch (as `defaultBranch` in `interna
 | --- | --- |
 | Commits | Non-merge commits by author time per bucket. |
 | Added, removed | Lines from `--numstat`. Binary files and paths matching `stats.activity.exclude` (slash-normalized glob patterns including `**` wildcards, configured in user, project, or local settings and applied during aggregation without re-running Git) add to neither line count while commits still count. |
-| Per author | Commits, active days (distinct local calendar days in the window's time zone), commit share (`commits / total`), added, and removed per mailmap-resolved author, keyed by email and shown by name. Sorted by commits descending. |
+| Per author | Commits (total and per-bucket `byBucket`), active days (distinct local calendar days in the window's time zone), commit share (`commits / total`), added, and removed per mailmap-resolved author, keyed by email and shown by name. Sorted by commits descending. |
 | Areas | Top six directories at depth ≤ 2 (`.` for root files, `docs` for depth-1, `internal/tui` for deeper paths, normalizing `--numstat` rename notation to the destination path): distinct non-merge commits touching the area and non-excluded added/removed lines. Sorted by commits descending, then path ascending. |
 
 Lines are shown as a size signal and are never a sort key.
@@ -101,7 +101,7 @@ From this host's event log ([events.md](events.md)), for matched items closed in
 | Sessions per item | Distinct `session.id` values on the item's events: `p50`, `p85`, and the share of items with exactly one. |
 | Claim to done | The item's first `claim.acquired` to its transition into a done category, per agent kind of the session that finished it. Sessions named `tui:` (D39) group as `person`, and sessions with no agent kind group as `other`. An item claimed before the window (no `claim.acquired` in the window, or a `claim.released`/`claim.transferred` before its first `claim.acquired`) has `unknown` claim time. |
 | Handed over | Items a session acquired and a different session finished, with no `claim.transferred` between them: the count and its share of items with events. |
-| Closed per kind | Items closed per agent kind, sorted by closed count descending. |
+| Closed per kind | Items closed per agent kind (total and per-bucket `byBucket`), sorted by closed count descending. |
 
 "Closed in the window" comes from the event that moved the item into a `done` category. Items the population says closed in the window with no local events count as `unknown` when a timeline is available, and are otherwise invisible to this panel. Without coordination, the panel reports `partial` (`claim metrics unavailable`), omits `handedOver` and `claimToDone`, and still reports sessions per item and closed per kind. With no event log at all, the panel is `unavailable`. One pass over the event log (`hooks.Log.VisitSince`) runs per request on a worker and starts no Worklease process.
 
@@ -141,7 +141,7 @@ Budgets are in [design.md §11](design.md#11-performance): the aggregate over ca
 
 The layout replaces the list body (`I` toggles it on any tab, or declare `layout: stats` with optional `since` in `views`; `ctrl-s` saves both). Panels stack in one scrolling pane; `j`/`k`, `ctrl+d`/`ctrl+u`, `gg`, and `G` scroll it, `=` cycles the window (`7d`, `4w`, `12w`), and keys that need a selected item are disabled. The status bar keeps the query on the left and shows the window on the right (`stats · 4w`). A panel that isn't `ok` shows its status and reason at the right of its header line, and an `unavailable` panel renders as its header line alone.
 
-At 100 columns or wider, a panel puts its bucket chart beside its figures as below; narrower, they stack. Bars are block characters with the number beside each, so nothing depends on color.
+At 100 columns or wider, a panel puts its bucket chart beside its figures as below, adds a `Trend` sparkline column (`▁..█`, `·` for zero/empty buckets) on person and agent tables, and draws shared-scale log-normalized whisker bars (`─` track, `█` at `p50`, `┤` at `p85`, single `█` when `p50 == p85`) beside `Time in status`. Narrower, panels stack and drop the `Trend` column and whisker bars so numbers never wrap; inline duration sparklines stay at the end of `Lead time`, `Cycle time`, `First review`, and `Merge` lines. All bars, sparklines, and whiskers use Unicode glyphs with no legends, so nothing depends on color.
 
 ```text
  backlog   Next   Active   Mine   Open   Board                                      ✓ tasks  ✓ app
@@ -154,41 +154,39 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
    In Progress    6  ███            Dec 14      ███████▌      15    ██████        12
    In Review      7  ███▌           Dec 21      ███▌           7    ███████████▌  23
 
-   Age of open    p50  6d   p85 34d   oldest 112d       Time in status    p50    p85
-   Lead time      p50  3d   p85 11d                     To Do              2d     9d
-   Cycle time     p50  5h   p85  2d   4 unknown         In Progress        4h     1d
-   Past p85       3 active                              In Review          1d     4d
+   Age of open    p50  6d   p85 34d   oldest 16w         Time in status    p50    p85
+   Lead time      p50  3d   p85 11d   █▇▅▄               To Do              2d     9d   ────────█┤
+   Cycle time     p50  5h   p85  2d   4 unknown   █▆▄▃   In Progress        4h     1d   ──────█─┤
+   Past p85       3 active                               In Review          1d     4d   ───────█┤
    Clears in      3 to 4 weeks at 12 to 9 closed a week
    Proof          ran 74% (40/54)   proved 68% (3 unknown)   ▁▄▆█
 
  Reviews · github acme/app                                               partial · read 120 of 340
 
-   Week to     Opened              Merged               First review     p50  5h   p85  2d
-   Nov 30      ██████        12    █████         10     Merge            p50  1d   p85  4d
+   Week to     Opened              Merged               First review     p50  5h   p85  2d   █▆▅▃
+   Nov 30      ██████        12    █████         10     Merge            p50  1d   p85  4d   █·▅▃
    Dec  7      ████           8    ████▌          9     PR size          p50 142   p85 680 lines
    Dec 14      ███████▌      15    ██████        12     Changes req      9 of 47 (19%)
    Dec 21      ███▌           7    ████████      16     Unreviewed       5 open · oldest 6d
                                                         Open PRs         2 approved · 1 changes · 3 failing · 4 draft
                                                         Closed unmerged  22 (21 bot)
 
-   Reviewer          Reviewed  Approved  Changes  Comments  First review  Waiting on them
-   review-bot  bot         52         0        0       140            2m
-   alice                   41        33        6        87            3h           2 · 1d
-   bob  me                 18        15        2        31            9h           7 · 6d
-   carol                    4         4        0         3            2d           5 · 4d
+   Reviewer          Reviewed  Approved  Changes  Comments  First review  Waiting on them  Trend
+   review-bot  bot         52         0        0       140            2m                   ▇█▆█
+   alice                   41        33        6        87            3h           2 · 1d  ▆█▇▇
+   bob  me                 18        15        2        31            9h           7 · 6d  ▃·▆█
 
-   Author            Open  Opened  Merged   Merge     Size
-   bob  me              2      22      24      1d      184
-   dependabot  bot      1      18       3      4h       12
-   dana                 3      14      15      2d      420
-   alice                0       6       8      4h       96
+   Author            Open  Opened  Merged   Merge     Size  Trend
+   bob  me              2      22      24      1d      184  ▅▇▆█
+   dependabot  bot      1      18       3      4h       12  █▅▇▆
+   dana                 3      14      15      2d      420  ▃▅·█
 
  Activity · main                                                                       186 commits
 
-   Week to     Commits               Added  Removed     Author        Commits  Days   Added  Removed
-   Nov 30      ████████        41    3,210    1,104     bob  me            97    18   6,480    2,950
-   Dec  7      ██████▌         33    2,087      640     dana               61    14   4,120    1,310
-   Dec 14      ██████████▌     53    4,932    2,415     alice              28     9   1,460      650
+   Week to     Commits               Added  Removed     Author        Commits  Days   Added  Removed  Trend
+   Nov 30      ████████        41    3,210    1,104     bob  me            97    18   6,480    2,950  ▆▅▇█
+   Dec  7      ██████▌         33    2,087      640     dana               61    14   4,120    1,310  ▇▅██
+   Dec 14      ██████████▌     53    4,932    2,415
    Dec 21      ████████████    59    1,831      751
 
    Areas            Commits             Added  Removed
@@ -201,11 +199,9 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
    Sessions per item   p50 1   p85 3   one session 71%
    Handed over         6 of 49
 
-   Agent       Closed   Claim to done
-   claude          27   p50 38m   p85  2h
-   codex           11   p50 52m   p85  3h
-   pi               5   p50 41m   p85  2h
-   person           6   p50  3h   p85  1d
+   Agent       Closed  Trend   Claim to done
+   claude          27  ▄▅▆█    p50 38m   p85  2h
+   person           6  ·▅·█    p50  3h   p85  1d
 
  assignee:me is:open                                                                    stats · 4w
 ```
@@ -226,8 +222,8 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
              "byStatus": [{"status": "todo", "name": "To Do", "category": "todo", "count": 14}],
              "age": {"p50": 518400, "p85": 2937600, "max": 9676800, "n": 31, "unknown": 0}},
     "created": [12, 8, 15, 7], "closed": [9, 14, 12, 23], "canceled": [0, 1, 0, 0],
-    "lead": {"p50": 259200, "p85": 950400, "n": 58, "unknown": 0},
-    "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4},
+    "lead": {"p50": 259200, "p85": 950400, "n": 58, "unknown": 0, "byBucket": [432000, 345600, 259200, 172800]},
+    "cycle": {"p50": 18000, "p85": 172800, "n": 54, "unknown": 4, "byBucket": [43200, 28800, 18000, 10800]},
     "inStatus": [{"status": "todo", "name": "To Do", "p50": 172800, "p85": 777600, "n": 40, "unknown": 0}],
     "pastP85": 3,
     "forecast": {"open": 31, "weeks": 3, "weeksSlow": 4, "rate": 12, "rateSlow": 9},
@@ -241,30 +237,32 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
     "forges": [{
       "name": "github acme/app",
       "opened": [12, 8, 15, 7], "merged": [10, 9, 12, 16], "closedUnmerged": [8, 4, 7, 3],
-      "firstReview": {"p50": 18000, "p85": 172800, "n": 44, "unknown": 0},
-      "merge": {"p50": 86400, "p85": 345600, "n": 47, "unknown": 0},
+      "firstReview": {"p50": 18000, "p85": 172800, "n": 44, "unknown": 0, "byBucket": [32400, 21600, 18000, 10800]},
+      "merge": {"p50": 86400, "p85": 345600, "n": 47, "unknown": 0, "byBucket": [172800, null, 86400, 43200]},
       "size": {"p50": 142, "p85": 680, "n": 47, "unknown": 0},
       "changesRequested": {"count": 9, "of": 47},
       "unreviewed": {"count": 5, "oldest": 518400},
       "openHealth": {"unreviewed": 5, "approvedWaitingMerge": 2, "changesRequested": 1, "failingChecks": 3, "draft": 4},
       "bot": {"opened": 24, "merged": 3, "closedUnmerged": 21},
       "reviewers": [{"login": "alice", "reviewed": 41, "approved": 33, "changesRequested": 6,
-                     "comments": 87, "firstReview": 10800, "waiting": {"count": 2, "oldest": 86400}}],
-      "authors": [{"login": "bob", "me": true, "open": 2, "opened": 22, "merged": 24, "merge": 86400, "sizeP50": 184}]
+                     "comments": 87, "firstReview": 10800, "waiting": {"count": 2, "oldest": 86400},
+                     "byBucket": [8, 12, 10, 11]}],
+      "authors": [{"login": "bob", "me": true, "open": 2, "opened": 22, "merged": 24, "merge": 86400, "sizeP50": 184,
+                   "byBucket": [4, 6, 5, 7]}]
     }]
   },
   "activity": {
     "status": "ok",
     "repos": [{"name": "acme/app", "branch": "main",
                "commits": [41, 33, 53, 59], "added": [3210, 2087, 4932, 1831], "removed": [1104, 640, 2415, 751],
-               "authors": [{"name": "bob", "me": true, "commits": 97, "activeDays": 18, "share": 0.5215, "added": 6480, "removed": 2950}],
+               "authors": [{"name": "bob", "me": true, "commits": 97, "activeDays": 18, "share": 0.5215, "added": 6480, "removed": 2950, "byBucket": [20, 18, 28, 31]}],
                "areas": [{"path": "internal/tui", "commits": 58, "added": 4120, "removed": 1640}]}]
   },
   "agents": {
     "status": "ok", "host": "studio", "closed": 58, "unknown": 9,
     "sessions": {"p50": 1, "p85": 3, "single": 0.71},
     "handedOver": {"count": 6, "of": 49},
-    "kinds": [{"agent": "claude", "closed": 27, "claimToDone": {"p50": 2280, "p85": 7200, "n": 27, "unknown": 0}}]
+    "kinds": [{"agent": "claude", "closed": 27, "claimToDone": {"p50": 2280, "p85": 7200, "n": 27, "unknown": 0}, "byBucket": [4, 6, 7, 10]}]
   }
 }
 ```
@@ -273,4 +271,4 @@ A panel that isn't `ok` carries `reason`. An `unavailable` panel carries only `s
 
 ## Not included
 
-Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
+Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: Flow workload and assignees (`BL-247`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.

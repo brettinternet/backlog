@@ -116,15 +116,19 @@ and write tools return `item`, each an item summary:
 kinds/share and cached `proved` state share/unknown on sources with criteria),
 `reviews`, `activity`, `agents`, and, with
 `workspace`, `projects`, matching `bl stats --json` ([cli.md](cli.md)),
-including the demand-gated per-forge `reviews` panel (`openHealth`, merged
-`size`, `changesRequested` rework share, `bot` volume totals, and per-author
-`open` and `sizeP50` alongside reviewers and authors) and the cached,
-incremental default-branch `activity` panel (mailmap-resolved authors with
-`activeDays` and `share` sorted by commits, top-6 codebase `areas` at depth ≤ 2,
-and binary files or `stats.activity.exclude` globs adding to neither line
-count). `agents` aggregates this
-host's event log without starting Worklease (`partial` without coordination,
-`unavailable` without an event log). `since` defaults to `4w`;
+including per-bucket `byBucket` nearest-rank `p50` duration trends on Flow
+`lead`/`cycle` and Reviews `firstReview`/`merge` (with `null` for empty
+buckets, merged from underlying per-bucket samples across workspaces),
+per-bucket `byBucket` count slices on Reviews `reviewers`/`authors`, Activity
+`authors`, and Agents `kinds`, the demand-gated per-forge `reviews` panel
+(`openHealth`, merged `size`, `changesRequested` rework share, `bot` volume
+totals, and per-author `open` and `sizeP50` alongside reviewers and authors),
+and the cached, incremental default-branch `activity` panel (mailmap-resolved
+authors with `activeDays`, `share`, and `byBucket` sorted by commits, top-6
+codebase `areas` at depth ≤ 2, and binary files or `stats.activity.exclude`
+globs adding to neither line count). `agents` aggregates this host's event log
+without starting Worklease (`partial` without coordination, `unavailable`
+without an event log). `since` defaults to `4w`;
 malformed or non-positive durations return `usage`.
 
 `events` returns `events` like `bl events --json`, plus `cursor` and `more`.

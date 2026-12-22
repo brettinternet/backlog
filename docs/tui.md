@@ -222,10 +222,16 @@ loading or on truncation, and reporting `unavailable` without a Git repository.
 The Agents panel reads this host's event log once per request on that worker
 without starting Worklease, naming the host in its header and reporting sessions
 per item, handed-over count, and closed and claim-to-done metrics per agent kind
-(`partial` without coordination, `unavailable` without an event log). Panels
-render side by side at 100 columns or wider and stack narrower; `unavailable`
-panels render as their header line alone, and `partial`/`stale` panels show
-their status and reason without affecting other panels. See [Stats](stats.md).
+(`partial` without coordination, `unavailable` without an event log). Duration
+lines (`Lead time`, `Cycle time`, `First review`, `Merge`) show inline Unicode
+sparklines (`▁..█`, `·` for empty buckets). Panels render side by side at 100
+columns or wider—adding a `Trend` sparkline column on person and agent tables
+and shared-scale log-normalized whisker bars (`─`/`█`/`┤`) beside Flow `Time in
+status`—and stack narrower, cleanly omitting the `Trend` column and whisker
+bars so numbers never wrap. All visuals stay legible under `NO_COLOR` and
+`--high-contrast` with no legends; `unavailable` panels render as their header
+line alone, and `partial`/`stale` panels show their status and reason without
+affecting other panels. See [Stats](stats.md).
 
 ## Navigation
 
