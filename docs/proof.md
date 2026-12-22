@@ -36,16 +36,17 @@ An entry's evidence is still one line (format.md). The line now has three forms:
 
 ```sh
 bl ac 12 check 1 -- go test ./internal/tui -run TestHeldKey
+bl ac 12 check 1 2 -- go test ./internal/tui -run TestHeldKey
 bl ac 12 check 1 --evidence 'p95 9.8 ms' -- go test ./internal/tui -run TestHeldKey
 bl ac 12 check 2 --evidence 'tour step 4'
 bl ac 12 check 1 --dod -- task ci
 ```
 
-`-- COMMAND` takes exactly one index, like `--evidence`, and replaces the entry's evidence.
+`-- COMMAND` accepts one or more indices and replaces each checked entry's evidence atomically on exit 0 (plain `--evidence` without `-- COMMAND` still takes one index).
 
 - **Run.** `bl` starts COMMAND directly, never through a shell, in the invocation directory with its own environment (without `OSC7577_TOKEN`, D21) and no input. The command's output goes to stderr. A command over 1 KiB once quoted, or holding a control character, is refused before it runs.
-- **Result.** Exit 0 checks the entry and writes `ran`. Anything else writes nothing and fails with `rejected` (exit 5), with the command and its exit status in `error.details`. Wrap a long one so the claim renews while it runs: `bl heartbeat --session S -- bl ac 12 check 1 --dod -- task ci`.
-- **Stamp.** Evidence carries a commit only when `bl` verified that it describes one: the invocation directory is a Git checkout, `git status --porcelain` is empty (untracked files count, ignored files don't), and for a run the head is the same when the command exits. Otherwise the evidence is written without a commit and the response says why: `dirty` with the first paths, `no-repository`, or `unverifiable` when the repository configures a filter driver (D43). Commit first, then record.
+- **Result.** Exit 0 checks every named entry and writes `ran`. Anything else writes nothing and fails with `rejected` (exit 5), with the command and its exit status in `error.details`. `ran` proves exit 0 only (for example, `go test -run` with a mistyped pattern exits 0 with no tests run), which is why the exact command is shown for review. Wrap a long one so the claim renews while it runs: `bl heartbeat --session S -- bl ac 12 check 1 --dod -- task ci`.
+- **Stamp.** Evidence carries a commit only when `bl` verified that it describes one: the invocation directory is a Git checkout with a valid head, `git status --porcelain` has no changes outside the target item's own file (untracked files count, ignored files don't), and for a run the head is the same when the command exits. Ignoring the target item's own file keeps single-checkout workflows from dirtying themselves on the second criterion when `git.autoCommit` is off. Otherwise the evidence is written without a commit and the response says why: `dirty` with the first paths, `no-repository`, or `unverifiable` when the repository configures a filter driver (D43). Commit first, then record.
 - **MCP.** `criteria` takes an optional `commit` beside `evidence` and writes `claimed COMMIT: TEXT`. MCP never runs a command, because a server's checkout isn't its caller's (D19).
 
 `bl` never runs a command it read from an item, config, or a provider. Item text is data that anyone who can write to the backlog or the tracker can author. To refresh stale `ran` evidence, the caller issues the command again.
@@ -56,7 +57,7 @@ Each stamped line is compared with the item's linked changes (D43) when it is re
 
 | State | When |
 | --- | --- |
-| `current` | The commit is the head of a linked change, or contains a linked change's landed commit |
+| `current` | The commit matches the head of a linked change, contains a linked change's landed commit, or matches the second parent (`M^2`) of a two-parent landed merge commit |
 | `stale` | The commit is an earlier commit of a linked change whose head has moved on |
 | `unknown` | Anything else; `reason` is `no-commit`, `not-in-change`, or the linked change's own unknown or stale reason |
 
@@ -66,23 +67,24 @@ An item with no linked change has nothing to be current against. Its evidence sh
 
 ## `bl proof ID [-- COMMAND]`
 
-Prints the item's proof: each linked change at its furthest stage with its head, checks, and tour, then every criterion and definition-of-done entry with its evidence, kind, and state. It writes nothing.
+Prints the item's proof: each linked change at its furthest stage with its head, checks, and tour, a compact `ran`/`claimed` summary, then every criterion and definition-of-done entry with its evidence, kind, state, and an optional `independent` mark. It writes nothing.
 
 ```markdown
-**Proof** BL-150 · `bl-150-change-diff` at `3ff4dea0c1b2` · checks passing · tour current
+**Proof** BL-150 · `bl-150-change-diff` at `3ff4dea0c1b2` · checks passing · tour current · 2 ran · 1 claimed · 1 stale · 1 missing
 
 | | Entry | Evidence |
 | --- | --- | --- |
-| ran | Held-key benchmark p95 ≤ 16 ms at 10k | `go test ./internal/tui -run TestHeldKey` p95 9.8 ms |
-| claimed | Board step skips statuses the source refuses | tour step 4 |
+| ran, independent | Held-key benchmark p95 ≤ 16 ms at 10k | `go test ./internal/tui -run TestHeldKey` `p95 9.8 ms` |
+| claimed | Board step skips statuses the source refuses | `tour step 4` |
 | ran, stale | Enter on a commit opens its diff | `go test ./internal/tui -run TestChangeDiff` at `9ab1c0de7f21` |
 | missing | docs/tui.md describes the Commits tab | |
 | unchecked | Human: publish the release notes | |
 ```
 
 - The text is Markdown for people and may change. Commands and notes are code spans, so nothing in them renders, links, or mentions anyone.
+- **Independent verifier.** When the local event log (D40) records both an implementing/claiming session and a distinct session that wrote the entry's current evidence, `bl proof` marks the entry `independent` (`proof.independent: true` in JSON). It omits the mark when the same session recorded it or when local events aren't available, and never publishes session IDs or hostnames.
 - `-- COMMAND` runs one command under the recording rules and adds it as an item-level row. It isn't stored. This is how an item on a source without criteria gets an observed result, usually from the project's gate: `bl proof 431 -- task ci`. A failing command prints nothing to stdout and fails with `rejected`.
-- `--json` returns `data.item`, `data.changes` (`id`, `stage`, `state`, `head`, `checks`, `tour`), `data.entries` (`list`, `index`, `text`, `checked`, `human`, and `evidence` and `proof` as in `bl show`), `data.runs` (`command`, `commit`), and `data.summary` counting `current`, `stale`, `unknown`, `missing`, and `unchecked` entries. MCP `proof` returns the same without running anything.
+- `--json` returns `data.item`, `data.changes` (`id`, `stage`, `state`, `head`, `checks`, `tour`), `data.entries` (`list`, `index`, `text`, `checked`, `human`, and `evidence` and `proof` as in `bl show`, plus optional `proof.independent`), `data.runs` (`command`, `commit`, `reason`), and `data.summary` counting `ran`, `claimed`, `current`, `stale`, `unknown`, `missing`, and `unchecked` entries. MCP `proof` returns the same without running anything.
 
 ## Where proof goes
 
@@ -90,7 +92,7 @@ Proof goes where the reviewer of that delivery already reads, once. `bl` prints 
 
 | Delivery | Destination | How |
 | --- | --- | --- |
-| Pull or merge request | One comment on the request, edited in place as the head moves | `bl proof ID \| gh pr comment N --edit-last --create-if-none --body-file -`, from an agent, an action, or an `after` hook |
+| Pull or merge request | One comment on the request, edited in place as the head moves | Upsert a comment marked `<!-- bl-proof:ID -->` via `gh api` (safe on personal accounts where humans also comment; `gh pr comment N --edit-last --create-if-none --body-file -` is safe only for a dedicated bot account), from an agent, an action, or an `after` hook |
 | Branch merged locally, or commits on the default branch, for an item with criteria | The item. Nothing is copied. | The evidence is already under its entries, and the commit links back through the branch name, merge subject, or trailer (D43). Reviewers read `bl proof ID` or the TUI. |
 | An item on a source without criteria (GitHub Issues, Linear, Jira) and no request | One comment on the item per delivery | `bl proof ID -- task ci \| bl comment ID -` |
 | No change at all: a decision, a spike, an operation, a `Human:` step | The item | Evidence under the entry with no commit. Link artifacts through `refs`. |
@@ -129,6 +131,6 @@ evidence:
 | Signed attestations or provenance | The failure being guarded against is an optimistic author, not a forged record. A recorded command can be read and run again. |
 | Running the command in a clean export of the commit | That is CI. The proof shows the forge's checks at the head instead (D43). |
 | Storing command output, screenshots, or recordings | Link them through `refs`. |
-| Who verified, in the evidence line | The event log already records the session behind each write (D40). |
+| Who verified, in the evidence line | The event log already records the session behind each write (D40); `bl proof` surfaces only the derived `independent` signal. |
 | `evidence:` query terms and stats | No current need. |
 | New forge writes | `gh` and `glab` post the block (D46). |
