@@ -33,6 +33,7 @@ Use the smallest check that covers your change.
 | `task check:staged` | Pre-commit hooks on staged files: gofmt and a secret scan. Run before committing. |
 | `task test` | `go test ./...` and the Python script tests |
 | `task check` | gofmt, module tidiness/integrity, `go vet ./...`, Staticcheck, changelog generation |
+| `task check:tests-kept` | Fail if committed changes since merge-base with `main` dropped Go `Test*`/`Benchmark*`/`Fuzz*` functions or added `Skip*` calls (not part of `task ci`; cannot detect weakened assertions) |
 | `task race` | `go test -race ./...` |
 | `task security` | Betterleaks over the history, plus `govulncheck ./...` |
 | `task bench` | Benchmarks against the fixture generator (BL-12). Report only. |
