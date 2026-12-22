@@ -32,8 +32,11 @@ type writeOutcome struct {
 	Transition *engine.TransitionResult `json:"transition,omitempty"`
 	// TourRequest asks for tours of the item's changes under tours.mode
 	// suggest (design.md D43).
-	TourRequest string     `json:"tourRequest,omitempty"`
-	Stamp       *git.Stamp `json:"stamp,omitempty"`
+	TourRequest string `json:"tourRequest,omitempty"`
+	// EvidenceRequest asks for current evidence under evidence.mode suggest
+	// (design.md D49).
+	EvidenceRequest string     `json:"evidenceRequest,omitempty"`
+	Stamp           *git.Stamp `json:"stamp,omitempty"`
 }
 
 // handoffData reports a recorded handoff: its event and, under
@@ -154,6 +157,7 @@ func writeCommands(directory *string, rawArgs []string, valueFlags map[string]bo
 				outcome.Stamp = stamp
 				if cmd.Name == "done" {
 					outcome.TourRequest = engine.TourSuggestion(ctx, cfg, item.Ref)
+					outcome.EvidenceRequest = engine.EvidenceSuggestion(ctx, cfg, item)
 				}
 			}
 			data.Outcomes = append(data.Outcomes, outcome)
@@ -173,6 +177,9 @@ func writeCommands(directory *string, rawArgs []string, valueFlags map[string]bo
 					}
 					if r.TourRequest != "" {
 						fmt.Fprintln(errOut, "bl: "+r.TourRequest)
+					}
+					if r.EvidenceRequest != "" {
+						fmt.Fprintln(errOut, "bl: "+r.EvidenceRequest)
 					}
 					warnStampOmitted(errOut, r.Stamp)
 				} else if len(data.Outcomes) > 1 {

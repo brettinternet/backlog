@@ -72,7 +72,11 @@ by the configured source IDs and types for `source:` filters.
   would, resolved per item source, and takes no `fields`. Under
   [`tours.mode`](changes.md#tours) `suggest`, a done result carries
   `tourRequest`; under `require`, done is refused until each matching change
-  has a tour for its head.
+  has a tour for its head. Under [`evidence.mode`](proof.md#gate) `suggest`, a
+  done result carries `evidenceRequest` naming each checked non-`Human:` entry
+  whose evidence is missing or not `current`; under `require`, any move into a
+  done-category status is refused with `rejected` naming those entries, writing
+  nothing and releasing no claim.
 - `criteria` changes acceptance criteria unless `list` is `dod`. `set` rewords
   the entry at `index` to `text`, keeping its check state and evidence. `commit`
   (12 to 64 lowercase hex, canonicalized to 12 characters) writes

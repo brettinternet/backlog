@@ -356,6 +356,18 @@
         }
       }
     },
+    "evidence": {
+      "description": "Opt in to suggesting or requiring current evidence before done (docs/proof.md#gate). Off by default.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "description": "off stamps evidence and shows its state without asking or refusing; suggest asks agents for current evidence and returns evidenceRequest on done; require also refuses moving into a done-category status while a checked entry's evidence is missing or not current.",
+          "enum": ["off", "suggest", "require"],
+          "default": "off"
+        }
+      }
+    },
     "history": {
       "type": "object",
       "additionalProperties": false,

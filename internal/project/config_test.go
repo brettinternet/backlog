@@ -167,6 +167,7 @@ func TestRejectInvalidConfig(t *testing.T) {
 		"hooks: [{name: before, on: hook.finished, phase: before, run: [noop]}]\n",
 		"tours: {mode: always}\n",
 		"tours: {stages: [landed]}\n",
+		"evidence: {mode: always}\n",
 	} {
 		t.Run(input, func(t *testing.T) {
 			t.Parallel()
@@ -445,5 +446,34 @@ func TestSetAccountCredential(t *testing.T) {
 	cfg, err := project.Load(project.Paths{ConfigFile: path}, nil)
 	if err != nil || !reflect.DeepEqual(cfg.Accounts["github"][0].Credential, helper) {
 		t.Fatalf("reloaded: %+v, %v", cfg.Accounts, err)
+	}
+}
+
+// Catches evidence.mode defaulting wrong, rejecting valid values, or failing
+// without naming evidence.mode on an invalid value.
+func TestEvidenceModeConfig(t *testing.T) {
+	t.Parallel()
+	cfg, err := project.Load(project.Paths{ConfigFile: filepath.Join(t.TempDir(), "missing.yaml")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Evidence.Mode != "off" {
+		t.Fatalf("default evidence.mode = %q, want off", cfg.Evidence.Mode)
+	}
+	for _, mode := range []string{"off", "suggest", "require"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		put(t, path, "evidence: {mode: "+mode+"}\n")
+		got, err := project.Load(project.Paths{ConfigFile: path}, nil)
+		if err != nil {
+			t.Fatalf("mode %q: %v", mode, err)
+		}
+		if got.Evidence.Mode != mode {
+			t.Fatalf("mode %q: got %q", mode, got.Evidence.Mode)
+		}
+	}
+	bad := filepath.Join(t.TempDir(), "bad.yaml")
+	put(t, bad, "evidence: {mode: strict}\n")
+	if _, err := project.Load(project.Paths{ConfigFile: bad}, nil); err == nil || !strings.Contains(err.Error(), "evidence.mode") {
+		t.Fatalf("invalid evidence.mode error = %v, want key name evidence.mode", err)
 	}
 }

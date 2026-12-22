@@ -519,6 +519,15 @@ Under [`tours.mode`](changes.md#tours) `suggest`, a done outcome carries
 without a tour for its head and the command that stores one. Under `require`,
 done is refused instead until each has one.
 
+Under [`evidence.mode`](proof.md#gate) `suggest`, a done outcome carries
+`evidenceRequest` (text mode: one line on stderr) naming each checked
+non-`Human:` criterion or definition-of-done entry whose evidence is missing or
+not `current`. Under `require`, any move into a done-category status (`bl done`
+or `bl set ID status=done`) is refused with `rejected` naming those entries,
+writing nothing and releasing no claim. `Human:` entries, items already done,
+and sources without criteria are exempt; an item with no linked change needs
+only non-empty evidence on each checked entry.
+
 ### `bl note ID TEXT|-` and `bl comment ID TEXT|- [--author A]`
 
 Append a paragraph to Notes, or a timestamped comment. `-` reads stdin. The
@@ -1149,6 +1158,9 @@ Guidance never needs a project. In one whose config sets
 asking agents to end each commit for an item with `KEY: ID`. Unset, it says
 nothing about commits. Under [`tours.mode`](changes.md#tours) `suggest` or
 `require`, `workflow` asks for a tour of each matching change before done.
+Under [`evidence.mode`](proof.md#gate) `suggest` or `require`, `workflow` asks
+for current evidence recorded after the final commit for every checked
+non-`Human:` entry.
 A config that fails to load is ignored here.
 
 ### `bl completion bash|zsh|fish|pwsh`

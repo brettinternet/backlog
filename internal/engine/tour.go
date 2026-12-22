@@ -361,10 +361,16 @@ func TourSuggestion(ctx context.Context, cfg project.Config, ref model.Ref) stri
 	return "Tours are suggested: " + TourRequest(ref.ID, pending) + "."
 }
 
-// requireTours refuses moving an item into a done status while tours.mode
-// require leaves one of its changes without a tour for its current head.
-func requireTours(ctx context.Context, cfg project.Config, backend source.Source, m model.Mutation) error {
-	if p, _ := cfg.SourceProject(m.Ref.Source); p.Tours.Mode != "require" {
+// checkDoneGates refuses moving an item into a done-category status while
+// tours.mode require leaves a matching change without a tour for its current
+// head (design.md D43) or evidence.mode require leaves a checked non-Human
+// entry's evidence missing or not current (design.md D49). An item already
+// done is never refused, and a source without criteria is never evidence-gated.
+func checkDoneGates(ctx context.Context, cfg project.Config, backend source.Source, m model.Mutation) error {
+	p, _ := cfg.SourceProject(m.Ref.Source)
+	needTours := p.Tours.Mode == "require"
+	needEvidence := p.Evidence.Mode == "require" && backend.Info().Capabilities.Allows(model.CheckCriterion)
+	if !needTours && !needEvidence {
 		return nil
 	}
 	target, _, ok := StatusTarget(cfg, m)
@@ -382,12 +388,23 @@ func requireTours(ctx context.Context, cfg project.Config, backend source.Source
 	if i := slices.IndexFunc(choices, func(c model.StatusChoice) bool { return c.Key == target }); i < 0 || choices[i].Category != model.Done {
 		return nil
 	}
-	_, pending, err := ToursPending(ctx, cfg, m.Ref)
-	if err != nil {
-		return err
+	if needTours {
+		_, pending, err := ToursPending(ctx, cfg, m.Ref)
+		if err != nil {
+			return err
+		}
+		if len(pending) > 0 {
+			return source.Refuse("rejected", "tours are required before done: "+TourRequest(m.Ref.ID, pending))
+		}
 	}
-	if len(pending) > 0 {
-		return source.Refuse("rejected", "tours are required before done: "+TourRequest(m.Ref.ID, pending))
+	if needEvidence {
+		_, pending, err := EvidencePending(ctx, cfg, item, true)
+		if err != nil {
+			return err
+		}
+		if len(pending) > 0 {
+			return source.Refuse("rejected", "current evidence is required before done: "+EvidenceRequest(m.Ref.ID, pending))
+		}
 	}
 	return nil
 }

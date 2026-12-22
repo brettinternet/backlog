@@ -1092,3 +1092,104 @@ func TestProductionEventSourceLinearSprintsAndReconcile(t *testing.T) {
 		t.Fatalf("Store active loads forced includeArchived=%d times, want 0", gotArchive)
 	}
 }
+
+type noCriteriaSource struct {
+	source.Source
+}
+
+func (s *noCriteriaSource) Prepare(ctx context.Context, m model.Mutation) (source.Prepared, error) {
+	return s.Source.(source.Preparer).Prepare(ctx, m)
+}
+
+func (s *noCriteriaSource) Info() source.Info {
+	info := s.Source.Info()
+	caps := model.Capabilities{}
+	for op, ok := range info.Capabilities {
+		if op == model.CheckCriterion || op == model.UncheckCriterion || op == model.AddCriterion || op == model.RemoveCriterion || op == model.SetCriterion {
+			continue
+		}
+		caps[op] = ok
+	}
+	info.Capabilities = caps
+	return info
+}
+
+// Catches the TUI worker (Store.Mutate / runStep) bypassing evidence.mode
+// require, or gating a source that does not support criteria.
+func TestEvidenceGateStoreAndNoCriteriaSource(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	dir := filepath.Join(root, "backlog")
+	base, err := native.New(native.Options{
+		ID:        "tasks",
+		Prefix:    "BL",
+		Path:      dir,
+		CommonDir: filepath.Join(root, "common"),
+		Statuses:  map[string]model.StatusCategory{"todo": model.Todo, "done": model.Done},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := base.Apply(context.Background(), model.Mutation{
+		Op: model.Create,
+		Item: &model.Item{
+			Title:    "Worker gate item",
+			Status:   "todo",
+			Criteria: []model.Criterion{{Text: "Verified check", Checked: true}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := storeConfig()
+	cfg.Project = project.ProjectConfig{ID: "test"}
+	cfg.Sources = []project.SourceConfig{{ID: "tasks", Type: "native", Path: dir, Prefix: "BL"}}
+	cfg.Evidence = project.EvidenceConfig{Mode: "require"}
+
+	// 1. Native source with criteria: Store.Mutate refuses done with rejected and writes nothing.
+	store := engine.OpenStore(context.Background(), cfg, source.Registry{"tasks": base})
+	defer store.Close()
+	awaitSnapshot(t, store, func(s *engine.Snapshot) bool { return s.Source("tasks").Coverage == source.Complete })
+
+	err = awaitResult(t, store.Mutate(model.Mutation{
+		Op:              model.Set,
+		Ref:             created.Ref,
+		ExpectedVersion: created.Version,
+		Field:           "status",
+		Value:           "done",
+	}))
+	if err == nil || engine.ErrorReason(err) != "rejected" || !strings.Contains(err.Error(), "criteria #1") {
+		t.Fatalf("Store.Mutate under require = %v, want rejected naming criteria #1", err)
+	}
+	after, err := base.Read(context.Background(), created.Ref.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != "todo" {
+		t.Fatalf("refused Store.Mutate mutated status to %q", after.Status)
+	}
+
+	// 2. Source without criteria capability: never gated even under require.
+	noCrit := &noCriteriaSource{Source: base}
+	store2 := engine.OpenStore(context.Background(), cfg, source.Registry{"tasks": noCrit})
+	defer store2.Close()
+	awaitSnapshot(t, store2, func(s *engine.Snapshot) bool { return s.Source("tasks").Coverage == source.Complete })
+
+	if err := awaitResult(t, store2.Mutate(model.Mutation{
+		Op:              model.Set,
+		Ref:             created.Ref,
+		ExpectedVersion: after.Version,
+		Field:           "status",
+		Value:           "done",
+	})); err != nil {
+		t.Fatalf("source without criteria was gated: %v", err)
+	}
+	doneItem, err := base.Read(context.Background(), created.Ref.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doneItem.Status != "done" {
+		t.Fatalf("source without criteria status = %q, want done", doneItem.Status)
+	}
+}
