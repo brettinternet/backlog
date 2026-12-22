@@ -43,11 +43,14 @@ Use the smallest check that covers your change.
 ## Repository backlog
 
 This repository's own tasks are native `backlog/BL-N.md` files. Agents follow
-the claim protocol in AGENTS.md. Commit in the worktree first, then record
-evidence with `-- COMMAND` through the wrapper (never bare `bl` from `PATH`; a
+the claim protocol in AGENTS.md. `backlog.yaml` sets `evidence.mode: require`,
+so `done` is refused without `current` evidence on every checked non-`Human:`
+criterion and DoD entry. Commit in the worktree first, then record evidence
+with `-- COMMAND` through the wrapper (never bare `bl` from `PATH`; a
 worktree-stamped head stays `current` after a local `--no-ff` merge via `M^2`),
-and read back with `proof`. A rebase rewrites the stamped commit, so rebase onto
-`main` first, record on the rebased tip, and merge it with `wt merge --no-rebase`:
+and read back with `proof`. A rebase rewrites the stamped commit, so both `ran`
+and `claimed` entries must be recorded on the rebased tip before merging with
+`wt merge --no-rebase`:
 
 ```sh
 task backlog:cli -- instructions workflow
