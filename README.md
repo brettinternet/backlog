@@ -66,6 +66,7 @@ Using `bl`:
 - [Query language](docs/query.md)
 - [Readiness and ranking](docs/readiness.md)
 - [Stats](docs/stats.md)
+- [Proof](docs/proof.md) (planned)
 - [MCP](docs/mcp.md)
 - [Hooks, actions, and agent handoff](docs/automation.md)
 - [Events](docs/events.md)
