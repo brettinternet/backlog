@@ -25,5 +25,5 @@ or unverifiable ownership refuses side effects; do not bypass this with a new
 session.
 
 Read the workflow, query, format, and json topics as needed, changes to set
-up and read linked branches and pull requests, and tours to walk a reviewer
-through a change.
+up and read linked branches and pull requests, tours to walk a reviewer
+through a change, and proof to watch proof arrive.

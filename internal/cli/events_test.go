@@ -483,4 +483,114 @@ func TestEventsSinceAndFollow(t *testing.T) {
 	if code := <-done; code != 0 {
 		t.Fatalf("follow exit = %d, want 0", code)
 	}
+
+	// Replacing evidence on an already checked entry appends one event matching
+	// changed:criteria carrying the entry before and after, and following from
+	// the last event ID repeats and loses nothing.
+	decodeCriteria := func(raw any) []model.Criterion {
+		t.Helper()
+		b, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var list []model.Criterion
+		if err := json.Unmarshal(b, &list); err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	assertEvidenceChange := func(ev hooks.Event, wantFrom, wantTo string) {
+		t.Helper()
+		ch, ok := ev.Changes["criteria"]
+		if !ok {
+			t.Fatalf("event %s missing changes.criteria: %+v", ev.ID, ev.Changes)
+		}
+		from := decodeCriteria(ch.From)
+		to := decodeCriteria(ch.To)
+		if len(from) < 2 || len(to) < 2 || !from[1].Checked || !to[1].Checked || from[1].Evidence != wantFrom || to[1].Evidence != wantTo {
+			t.Fatalf("criteria change = from:%+v to:%+v, want entry 2 checked %q -> %q", from, to, wantFrom, wantTo)
+		}
+	}
+
+	cursor := fourth.ID
+	writeOK(t, root, "", "ac", "12", "check", "2", "--evidence", "new proof")
+	code, out, stderr := writeRun(root, "", "events", "--since", cursor, "changed:criteria")
+	if code != 0 || stderr != "" {
+		t.Fatalf("events changed:criteria: %d %s %s", code, out, stderr)
+	}
+	var critResp struct {
+		Data struct {
+			Events []hooks.Event `json:"events"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &critResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(critResp.Data.Events) != 1 {
+		t.Fatalf("replacing evidence appended %d changed:criteria events, want 1: %+v", len(critResp.Data.Events), critResp.Data.Events)
+	}
+	assertEvidenceChange(critResp.Data.Events[0], "old proof", "new proof")
+
+	followFrom := func(sinceID string) (context.CancelFunc, func() hooks.Event, func()) {
+		t.Helper()
+		fctx, fcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		r, w := io.Pipe()
+		fdone := make(chan int, 1)
+		go func() {
+			fdone <- cli.Run(fctx, []string{"bl", "-C", root, "events", "--follow", "--json", "--since", sinceID, "changed:criteria,dod,status"}, cli.BuildInfo{}, strings.NewReader(""), w, io.Discard)
+			w.Close()
+		}()
+		sc := bufio.NewScanner(r)
+		next := func() hooks.Event {
+			t.Helper()
+			if !sc.Scan() {
+				t.Fatalf("follow(%s) ended early: %v", sinceID, sc.Err())
+			}
+			var env struct {
+				Data struct {
+					Event hooks.Event `json:"event"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &env); err != nil {
+				t.Fatalf("unmarshal follow line %q: %v", sc.Text(), err)
+			}
+			return env.Data.Event
+		}
+		stop := func() {
+			fcancel()
+			r.Close()
+			if code := <-fdone; code != 0 {
+				t.Fatalf("follow(%s) exit = %d, want 0", sinceID, code)
+			}
+		}
+		return fcancel, next, stop
+	}
+
+	_, nextWatch, stopWatch := followFrom(cursor)
+	ev1 := nextWatch()
+	if ev1.ID != critResp.Data.Events[0].ID {
+		t.Fatalf("follow ev1 = %s, want %s", ev1.ID, critResp.Data.Events[0].ID)
+	}
+	assertEvidenceChange(ev1, "old proof", "new proof")
+
+	writeOK(t, root, "", "ac", "12", "check", "2", "--evidence", "verified proof")
+	ev2 := nextWatch()
+	if ev2.ID <= ev1.ID {
+		t.Fatalf("follow ev2 = %s, want > %s", ev2.ID, ev1.ID)
+	}
+	assertEvidenceChange(ev2, "new proof", "verified proof")
+	stopWatch()
+
+	// Resume from the last event ID: neither ev1 nor ev2 repeats, and the next
+	// matching event is delivered without loss.
+	_, nextResumed, stopResumed := followFrom(ev2.ID)
+	writeOK(t, root, "", "done", "12")
+	ev3 := nextResumed()
+	if ev3.ID <= ev2.ID || ev3.Type != "item.updated" {
+		t.Fatalf("resumed follow ev3 = %+v, want item.updated after %s", ev3, ev2.ID)
+	}
+	if statusChange, ok := ev3.Changes["status"]; !ok || statusChange.To != "done" {
+		t.Fatalf("resumed follow ev3 missing status->done: %+v", ev3.Changes)
+	}
+	stopResumed()
 }

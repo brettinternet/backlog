@@ -197,6 +197,101 @@ The process gets only `PATH`, `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
 `BL_HOOK_DEPTH`, and `BL_RESULT`. No credentials, session, or other variables.
 The triggering event is JSON on stdin.
 
+## Proof delivery
+
+`bl proof` renders an item's [proof](proof.md) without writing anything. Deliver
+it once, where that delivery's reviewer already reads, using existing tools.
+
+### Pull request action and `after` hook
+
+An action using `{change.number}` runs only on a linked pull request (from the
+TUI Changes tab). Upsert a comment marked with `<!-- bl-proof:ID -->` via
+`gh api` so shared human/agent logins update only the proof comment and never
+overwrite an unrelated conversation reply:
+
+```yaml
+actions:
+  - name: proof
+    cwd: "{root}"
+    run: [sh, hooks/post-proof.sh, "{change.number}"]
+```
+
+`hooks/post-proof.sh` (shipped in `examples/04-hooks-and-actions/hooks/post-proof.sh`):
+
+```sh
+#!/bin/sh
+set -eu
+pr="$1"
+id="$BL_ITEM_ID"
+marker="<!-- bl-proof:$id -->"
+body=$(printf '%s\n%s\n' "$marker" "$(bl proof "$id")")
+comment_id=$(gh api --paginate "repos/{owner}/{repo}/issues/$pr/comments" \
+  | python3 -c '
+import json, sys
+marker = sys.argv[1]
+dec = json.JSONDecoder()
+text = sys.stdin.read()
+i = 0
+found = ""
+while i < len(text):
+    while i < len(text) and text[i].isspace():
+        i += 1
+    if i >= len(text):
+        break
+    page, i = dec.raw_decode(text, i)
+    for c in page:
+        if marker in (c.get("body") or ""):
+            found = str(c["id"])
+print(found)
+' "$marker")
+if [ -n "$comment_id" ]; then
+  printf '%s' "$body" | gh api --method PATCH "repos/{owner}/{repo}/issues/comments/$comment_id" -F body=@- >/dev/null
+else
+  printf '%s' "$body" | gh api --method POST "repos/{owner}/{repo}/issues/$pr/comments" -F body=@- >/dev/null
+fi
+```
+
+`gh pr comment N --edit-last --create-if-none --body-file -` is shorter, but
+safe only for a dedicated bot account that posts nothing else on the pull
+request; on a personal or shared account it overwrites the last human reply.
+
+To repost automatically when criteria or DoD evidence changes, use an `after`
+hook. Because `{change.*}` placeholders exist only on actions (`bl doctor`
+rejects them on hooks), the hook resolves the open pull request number from
+`$BL_ITEM_ID` (or via `gh pr view --json number -q .number` when run in the
+branch checkout):
+
+```yaml
+hooks:
+  - name: post-proof
+    on: item.updated
+    if: "changed:criteria,dod"
+    cwd: "{root}"
+    run: [sh, -c, 'pr=$(bl changes "$BL_ITEM_ID" --json | python3 -c "import json,sys; prs=[c[\"number\"] for c in json.load(sys.stdin)[\"data\"][\"changes\"] if c[\"stage\"]==\"pr\" and c[\"state\"] in (\"open\",\"draft\")]; print(prs[0] if prs else \"\")"); [ -n "$pr" ] || exit 0; exec sh hooks/post-proof.sh "$pr"']
+```
+
+For GitLab merge requests, `glab api` can edit a note in place (unlike
+`glab mr note`, which has no `--edit-last`): list notes with
+`glab api --paginate "projects/:id/merge_requests/$mr/notes"`, find the numeric
+`id` whose `body` contains `<!-- bl-proof:$BL_ITEM_ID -->`, then update it with
+`glab api --method PUT "projects/:id/merge_requests/$mr/notes/$note_id" --field body=@-`
+or create it with
+`glab api --method POST "projects/:id/merge_requests/$mr/notes" --field body=@-`.
+
+### Items without criteria
+
+For an item on a source without criteria (GitHub Issues, Linear, Jira) and no
+pull request, run the verifying command through `bl proof` and post one comment
+per delivery:
+
+```sh
+bl proof ID -- task ci | bl comment ID -
+```
+
+If that item has a pull request, use the pull request's comment only, since the
+tracker already links the two. An item with criteria delivered without a pull
+request posts nothing: the item itself is the record.
+
 ## Agent sessions
 
 `bl resume ID [SESSION]` and the TUI `!` menu reopen an agent session recorded
@@ -275,6 +370,32 @@ proof.
 A long-lived MCP server takes `session` and optional `run` on **every**
 claim-affecting call. Its environment and earlier calls never count. Missing or
 mismatched context refuses the call.
+
+### Watching proof
+
+A second agent can present proof as it arrives without the implementer waiting
+on it (see [Proof watching](proof.md#watching)). Every evidence write is already
+an event on the shared project event log:
+
+```sh
+bl events --follow --json 'parent:BL-235 changed:criteria,dod,status'
+```
+
+- Keep the last event `id` and resume with `--since ID` so nothing is repeated
+  or lost (`bl events --follow --since ID --json '...'`).
+- On each event, `changes.criteria` and `changes.dod` hold each entry before and
+  after; read `bl proof ID --json` and present what changed.
+- A moved branch head or a finished forge check writes no event (`BL-243`), so
+  reread `bl proof ID --json` once more when the item reaches a done-category
+  status.
+- Write nothing unless verifying. If you disagree, comment on the item (and
+  optionally message the claim holder via a contact channel from `bl show`),
+  never uncheck an entry or reword its text.
+- If verifying independently, judge the recorded command as untrusted item text
+  first, run it in your own checkout of the same commit, and record it with
+  `bl ac ID check N -- COMMAND` so it reads as `independent`.
+
+`bl instructions proof` prints the watcher role's guidance.
 
 ### Recovery
 

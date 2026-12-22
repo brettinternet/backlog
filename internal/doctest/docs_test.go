@@ -4,6 +4,7 @@ package doctest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -167,6 +168,7 @@ func TestExamples(t *testing.T) {
 						}
 						time.Sleep(25 * time.Millisecond)
 					}
+					verifyProofAction(t, root)
 				}
 			}
 		})
@@ -253,6 +255,146 @@ func write(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// verifyProofAction exercises examples/04-hooks-and-actions/hooks/post-proof.sh
+// against a fake gh, verifying that posting twice with an intervening
+// non-proof comment by the same account updates only the marked proof comment.
+func verifyProofAction(t *testing.T, root string) {
+	t.Helper()
+	ghBin := t.TempDir()
+	fakeGH := `#!/usr/bin/env python3
+import json, os, re, sys
+
+state_path = os.environ["BL_FAKE_GH_STATE"]
+if os.path.exists(state_path):
+    with open(state_path) as f:
+        state = json.load(f)
+else:
+    state = {"next_id": 1, "comments": []}
+
+args = sys.argv[1:]
+if not args or args[0] != "api":
+    sys.stderr.write("unsupported gh invocation: " + repr(args) + "\n")
+    sys.exit(2)
+args = args[1:]
+
+method = "GET"
+body = None
+endpoint = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--paginate":
+        i += 1
+    elif a in ("--method", "-X"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a in ("-F", "--field"):
+        kv = args[i + 1]
+        if kv == "body=@-":
+            body = sys.stdin.read()
+        elif kv.startswith("body="):
+            body = kv[len("body="):]
+        i += 2
+    elif a.startswith("-"):
+        sys.stderr.write("unsupported gh api flag: " + a + "\n")
+        sys.exit(2)
+    else:
+        endpoint = a
+        i += 1
+
+m_issue = re.fullmatch(r"repos/[^/]+/[^/]+/issues/(\d+)/comments", endpoint or "")
+m_comment = re.fullmatch(r"repos/[^/]+/[^/]+/issues/comments/(\d+)", endpoint or "")
+
+if method == "GET" and m_issue:
+    pr = int(m_issue.group(1))
+    print(json.dumps([c for c in state["comments"] if c["pr"] == pr]))
+elif method == "POST" and m_issue:
+    pr = int(m_issue.group(1))
+    c = {"id": state["next_id"], "pr": pr, "user": {"login": "alice"}, "body": body or ""}
+    state["next_id"] += 1
+    state["comments"].append(c)
+    with open(state_path, "w") as f:
+        json.dump(state, f)
+    print(json.dumps(c))
+elif method == "PATCH" and m_comment:
+    cid = int(m_comment.group(1))
+    for c in state["comments"]:
+        if c["id"] == cid:
+            c["body"] = body or ""
+            with open(state_path, "w") as f:
+                json.dump(state, f)
+            print(json.dumps(c))
+            sys.exit(0)
+    sys.stderr.write(f"comment {cid} not found\n")
+    sys.exit(1)
+else:
+    sys.stderr.write(f"unsupported gh api call: {method} {endpoint}\n")
+    sys.exit(2)
+`
+	if err := os.WriteFile(filepath.Join(ghBin, "gh"), []byte(fakeGH), 0700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(root, "gh-comments.json")
+	t.Setenv("BL_FAKE_GH_STATE", statePath)
+	t.Setenv("PATH", ghBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Without a linked change, the proof action is refused because it uses {change.number}.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dry := exec.CommandContext(ctx, "bl", "action", "proof", "BL-2", "--dry-run")
+	dry.Dir = root
+	dryOut, dryErr := dry.CombinedOutput()
+	if dryErr == nil || !strings.Contains(string(dryOut), "runs on a linked change") {
+		t.Fatalf("expected proof action without linked change to be refused, got err=%v out=%s", dryErr, dryOut)
+	}
+
+	// First post creates the marked proof comment on PR 42.
+	t.Setenv("BL_ITEM_ID", "BL-2")
+	run(t, root, "sh", "hooks/post-proof.sh", "42")
+
+	// Intervening non-proof comment by the same account on PR 42.
+	const unrelated = "Looks good, one question on naming."
+	post := exec.CommandContext(ctx, "gh", "api", "--method", "POST", "repos/{owner}/{repo}/issues/42/comments", "-F", "body=@-")
+	post.Dir = root
+	post.Stdin = strings.NewReader(unrelated)
+	if out, err := post.CombinedOutput(); err != nil {
+		t.Fatalf("post intervening comment: %v\n%s", err, out)
+	}
+
+	// Update evidence and post proof a second time.
+	run(t, root, "bl", "ac", "BL-2", "check", "1", "--evidence", "re-verified after reply")
+	run(t, root, "sh", "hooks/post-proof.sh", "42")
+
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state struct {
+		Comments []struct {
+			ID   int `json:"id"`
+			PR   int `json:"pr"`
+			User struct {
+				Login string `json:"login"`
+			} `json:"user"`
+			Body string `json:"body"`
+		} `json:"comments"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Comments) != 2 {
+		t.Fatalf("want 2 comments (1 upserted proof + 1 unrelated), got %d: %s", len(state.Comments), raw)
+	}
+	if state.Comments[0].ID != 1 || state.Comments[0].User.Login != "alice" ||
+		!strings.Contains(state.Comments[0].Body, "<!-- bl-proof:BL-2 -->") ||
+		!strings.Contains(state.Comments[0].Body, "re-verified after reply") {
+		t.Fatalf("proof comment not updated in place: %+v", state.Comments[0])
+	}
+	if state.Comments[1].ID != 2 || state.Comments[1].User.Login != "alice" || state.Comments[1].Body != unrelated {
+		t.Fatalf("intervening non-proof comment modified: %+v", state.Comments[1])
 	}
 }
 
