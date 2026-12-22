@@ -26,6 +26,7 @@ func instructionsCommand(directory *string, out io.Writer) *urfave.Command {
 			if cfg, err := loadConfig(cmd, *directory); err == nil {
 				markdown = instructions.WithCommitTrailer(topic, markdown, cfg.History.CommitTrailer)
 				markdown = instructions.WithTours(topic, markdown, cfg.Tours.Mode, cfg.Tours.Stages)
+				markdown = instructions.WithEvidence(topic, markdown, cfg.Evidence.Mode)
 			}
 			if cmd.Bool("json") {
 				return success(out, "instructions", struct {

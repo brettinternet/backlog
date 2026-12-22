@@ -92,6 +92,7 @@ ui: {highContrast: false}
 ready: {statuses: [todo], satisfiedBy: [done, canceled], skipContainers: true}
 changes: {git: true}
 tours: {mode: "off", stages: [worktree, branch, pr]}
+evidence: {mode: "off"}
 agents:
   claude:
     session: CLAUDE_CODE_SESSION_ID
@@ -605,6 +606,11 @@ func validateSettings(node *yaml.Node) error {
 					return fail(stage, fmt.Sprintf("tours.stages[%d]", i), "must be worktree, branch, or pr")
 				}
 			}
+		}
+	}
+	if evidence := field(node, "evidence"); evidence != nil {
+		if n := field(evidence, "mode"); n != nil && n.Value != "off" && n.Value != "suggest" && n.Value != "require" {
+			return fail(n, "evidence.mode", "must be off, suggest, or require")
 		}
 	}
 	for _, group := range []string{"hooks", "actions", "views", "workspaces"} {

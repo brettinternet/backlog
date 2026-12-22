@@ -188,6 +188,128 @@ func TestToursSetting(t *testing.T) {
 	}
 }
 
+// Catches evidence.mode off altering workflow/done, suggest omitting
+// evidenceRequest or workflow guidance, require letting missing/stale evidence
+// reach done or writing on refusal, and Human:/no-change/already-done
+// exemptions breaking.
+func TestEvidenceGateCLI(t *testing.T) {
+	root := writeFixture(t)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	git := func(args ...string) string {
+		t.Helper()
+		data, err := exec.Command("git", append([]string{"-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, data)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	git("init", "-q", "--initial-branch=main")
+	git("add", ".")
+	git("commit", "-q", "-m", "initial")
+
+	configPath := filepath.Join(root, "backlog.yaml")
+	base := get(t, configPath)
+	configure := func(extra string) {
+		t.Helper()
+		put(t, configPath, base+extra)
+	}
+	workflow := func() string {
+		t.Helper()
+		var result struct{ Data struct{ Markdown string } }
+		_, out, _ := writeRun(root, "", "instructions", "workflow")
+		if err := json.Unmarshal([]byte(out), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Data.Markdown
+	}
+
+	// writeFixture creates BL-012 with 2 criteria ("First" unchecked, "Second" checked with unstamped evidence).
+	// Uncheck #2 (unchecked entries are not evaluated), add a Human: criterion (#3), and check #1 and #3.
+	writeOK(t, root, "", "ac", "12", "uncheck", "2")
+	writeOK(t, root, "", "ac", "12", "add", "Human: verify release notes")
+	writeOK(t, root, "", "ac", "12", "check", "1")
+	writeOK(t, root, "", "ac", "12", "check", "3")
+	writeOK(t, root, "", "start", "12")
+
+	// With off (default), workflow is unchanged and done returns no evidenceRequest.
+	offWorkflow := workflow()
+	if strings.Contains(offWorkflow, "evidenceRequest") || strings.Contains(offWorkflow, "record current evidence after the final commit") {
+		t.Fatalf("workflow mentions evidence gate with mode off: %s", offWorkflow)
+	}
+	if out := writeOK(t, root, "", "done", "12"); strings.Contains(out, "evidenceRequest") {
+		t.Fatalf("done mentions evidenceRequest with mode off: %s", out)
+	}
+
+	// Exemption: an item already done is never refused under require.
+	configure("evidence: {mode: require}\n")
+	writeOK(t, root, "", "done", "12")
+	writeOK(t, root, "", "set", "12", "status=done")
+
+	// Move back to active to test no-linked-change and Human: exemptions.
+	writeOK(t, root, "", "set", "12", "status=doing")
+
+	// No linked change: missing evidence on non-Human checked criterion #1 is refused;
+	// Human: criterion #3 is exempt and not named.
+	code, out, _ := writeRun(root, "", "done", "12")
+	if code == 0 || !strings.Contains(out, `"reason":"rejected"`) || !strings.Contains(out, `criteria #1`) || strings.Contains(out, `criteria #3`) {
+		t.Fatalf("done under require without evidence: %d %s", code, out)
+	}
+	// Verify nothing was written on refusal.
+	if show := writeOK(t, root, "", "show", "12"); !strings.Contains(show, `"status":"doing"`) {
+		t.Fatalf("refused done mutated status: %s", show)
+	}
+	// bl set ID status=done is also refused.
+	code, out, _ = writeRun(root, "", "set", "12", "status=done")
+	if code == 0 || !strings.Contains(out, `"reason":"rejected"`) || !strings.Contains(out, `criteria #1`) {
+		t.Fatalf("set status=done under require without evidence: %d %s", code, out)
+	}
+
+	// No linked change: unstamped text evidence satisfies the gate; Human: #3 stays exempt.
+	// backlog.yaml is uncommitted, so ac writes unstamped evidence.
+	writeOK(t, root, "", "ac", "12", "check", "1", "--evidence", "verified offline")
+	writeOK(t, root, "", "done", "12")
+
+	// Now create a linked branch for BL-012 so evidence must be current against it.
+	writeOK(t, root, "", "set", "12", "status=doing")
+	git("checkout", "-q", "-b", "BL-012-evidence")
+	put(t, filepath.Join(root, "main.go"), "package main\n// v1\n")
+	git("add", "main.go", "backlog.yaml")
+	git("commit", "-q", "-m", "v1")
+
+	// Unstamped evidence is unknown (no-commit) against a linked change -> refused under require.
+	code, out, _ = writeRun(root, "", "done", "12")
+	if code == 0 || !strings.Contains(out, `"reason":"rejected"`) || !strings.Contains(out, `criteria #1`) || !strings.Contains(out, "unknown: no-commit") {
+		t.Fatalf("done under require with unstamped evidence on linked change: %d %s", code, out)
+	}
+
+	// Record stamped evidence at clean branch HEAD -> current -> done succeeds.
+	writeOK(t, root, "", "ac", "12", "check", "1", "--evidence", "verified at v1")
+	writeOK(t, root, "", "done", "12")
+
+	// Move branch HEAD forward -> evidence becomes stale -> refused under require, suggested under suggest.
+	writeOK(t, root, "", "set", "12", "status=doing")
+	put(t, filepath.Join(root, "main.go"), "package main\n// v2\n")
+	git("add", "main.go")
+	git("commit", "-q", "-m", "v2")
+
+	code, out, _ = writeRun(root, "", "done", "12")
+	if code == 0 || !strings.Contains(out, `"reason":"rejected"`) || !strings.Contains(out, `criteria #1`) || !strings.Contains(out, "(stale)") {
+		t.Fatalf("done under require with stale evidence: %d %s", code, out)
+	}
+
+	// Under suggest, workflow asks for evidence recorded after the final commit,
+	// and done succeeds with evidenceRequest naming the stale entry.
+	configure("evidence: {mode: suggest}\n")
+	suggestWorkflow := workflow()
+	if !strings.Contains(suggestWorkflow, "record current evidence after the final commit") || !strings.Contains(suggestWorkflow, "evidenceRequest") {
+		t.Fatalf("workflow under suggest: %s", suggestWorkflow)
+	}
+	if out := writeOK(t, root, "", "done", "12"); !strings.Contains(out, `"evidenceRequest":"Evidence is suggested: record current evidence for criteria #1`) || !strings.Contains(out, "(stale)") {
+		t.Fatalf("done under suggest: %s", out)
+	}
+}
+
 // Auto-commit must stay off by default, require trust for project-enabled Git
 // hooks, and commit a multi-item command exactly once through the real CLI.
 func TestAutoCommitCLI(t *testing.T) {

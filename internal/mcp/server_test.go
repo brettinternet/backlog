@@ -586,3 +586,119 @@ func TestQueryLimitShowSectionAndBuildVersion(t *testing.T) {
 		t.Fatalf("full show should call History and return all sections: calls=%d claims=%#v sections=%#v", spy.historyCalls, fullDetail.Claims, fullDetail.Sections)
 	}
 }
+
+// Catches MCP update(operation="done") omitting evidenceRequest under suggest
+// or allowing done / writing under require when checked evidence is missing.
+func TestEvidenceGateMCP(t *testing.T) {
+	home := testkit.Isolate(t)
+	root := filepath.Join(home, "repo")
+	common := filepath.Join(root, ".git")
+	for _, dir := range []string{common, filepath.Join(root, "items"), filepath.Join(home, "cache")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseCfg := func(mode string) project.Config {
+		return project.Config{
+			Settings: project.Settings{
+				Project:  project.ProjectConfig{ID: "test"},
+				Sources:  []project.SourceConfig{{ID: "tasks", Type: "native", Path: filepath.Join(root, "items"), Prefix: "BL"}},
+				Statuses: []project.StatusConfig{{Key: "todo", Category: "todo"}, {Key: "in-progress", Category: "active"}, {Key: "done", Category: "done"}},
+				Workflow: project.WorkflowConfig{Start: "in-progress", Done: "done"},
+				Ready:    project.ReadyConfig{Statuses: []string{"todo"}, SatisfiedBy: []string{"done"}, SkipContainers: true},
+				Evidence: project.EvidenceConfig{Mode: mode},
+			},
+			Discovery: project.Discovery{ControlRoot: root, CheckoutRoot: root, CommonDir: common},
+			Paths:     project.Paths{CacheDir: filepath.Join(home, "cache")},
+		}
+	}
+	connect := func(mode string) (*mcp.ClientSession, func()) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		server := New(baseCfg(mode))
+		st, ct := mcp.NewInMemoryTransports()
+		ss, err := server.server.Connect(ctx, st, nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "test"}, nil)
+		cs, err := client.Connect(ctx, ct, nil)
+		if err != nil {
+			_ = ss.Close()
+			cancel()
+			t.Fatal(err)
+		}
+		return cs, func() {
+			_ = cs.Close()
+			_ = ss.Close()
+			cancel()
+		}
+	}
+
+	// Create an item with a checked criterion lacking evidence.
+	cs, closeConn := connect("suggest")
+	call := func(s *mcp.ClientSession, name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res
+	}
+	created := call(cs, "create", map[string]any{"title": "Gate test", "criteria": []string{"Verify output"}})
+	if created.IsError {
+		t.Fatalf("create: %#v", created.Content)
+	}
+	var createdOut ItemResult
+	b, _ := json.Marshal(created.StructuredContent)
+	_ = json.Unmarshal(b, &createdOut)
+	id := createdOut.Item.ID
+
+	checked := call(cs, "criteria", map[string]any{"id": id, "operation": "check", "index": 1})
+	if checked.IsError {
+		t.Fatalf("criteria check: %#v", checked.Content)
+	}
+
+	// Under suggest, update(operation="done") succeeds and returns evidenceRequest.
+	doneRes := call(cs, "update", map[string]any{"id": id, "operation": "done"})
+	if doneRes.IsError {
+		t.Fatalf("done under suggest: %#v", doneRes.Content)
+	}
+	var doneOut ItemResult
+	b, _ = json.Marshal(doneRes.StructuredContent)
+	_ = json.Unmarshal(b, &doneOut)
+	if !strings.Contains(doneOut.EvidenceRequest, "criteria #1") || !strings.Contains(doneOut.EvidenceRequest, "(missing)") {
+		t.Fatalf("suggest evidenceRequest = %q, want criteria #1 (missing)", doneOut.EvidenceRequest)
+	}
+	// Reset to active for require test.
+	if res := call(cs, "update", map[string]any{"id": id, "fields": map[string]any{"status": "in-progress"}}); res.IsError {
+		t.Fatalf("reset to active: %#v", res.Content)
+	}
+	closeConn()
+
+	// Under require, update(operation="done") and fields.status="done" both refuse with rejected and write nothing.
+	cs, closeConn = connect("require")
+	defer closeConn()
+	for _, args := range []map[string]any{
+		{"id": id, "operation": "done"},
+		{"id": id, "fields": map[string]any{"status": "done"}},
+	} {
+		res := call(cs, "update", args)
+		if !res.IsError || len(res.Content) == 0 {
+			t.Fatalf("expected rejected for %v, got %#v", args, res)
+		}
+		text := res.Content[0].(*mcp.TextContent).Text
+		var errResp map[string]string
+		if err := json.Unmarshal([]byte(text), &errResp); err != nil || errResp["reason"] != "rejected" || !strings.Contains(errResp["message"], "criteria #1") {
+			t.Fatalf("unexpected error for %v: %s", args, text)
+		}
+	}
+	showRes := call(cs, "show", map[string]any{"id": id})
+	var detail itemjson.Detail
+	b, _ = json.Marshal(showRes.StructuredContent)
+	_ = json.Unmarshal(b, &detail)
+	if detail.Item.Status != "in-progress" {
+		t.Fatalf("refused MCP update wrote status %q, want in-progress", detail.Item.Status)
+	}
+}

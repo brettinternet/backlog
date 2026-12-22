@@ -29,10 +29,11 @@ type Settings struct {
 	Hooks        []HookConfig       `yaml:"hooks,omitempty" json:"hooks,omitempty"`
 	Actions      []ActionConfig     `yaml:"actions,omitempty" json:"actions,omitempty"`
 	// Agents is honored only from built-ins and user config (design.md D40).
-	Agents  map[string]AgentConfig `yaml:"agents,omitempty" json:"agents,omitempty"`
-	History HistoryConfig          `yaml:"history,omitempty" json:"history"`
-	Changes ChangesConfig          `yaml:"changes,omitempty" json:"changes"`
-	Tours   ToursConfig            `yaml:"tours,omitempty" json:"tours"`
+	Agents   map[string]AgentConfig `yaml:"agents,omitempty" json:"agents,omitempty"`
+	History  HistoryConfig          `yaml:"history,omitempty" json:"history"`
+	Changes  ChangesConfig          `yaml:"changes,omitempty" json:"changes"`
+	Tours    ToursConfig            `yaml:"tours,omitempty" json:"tours"`
+	Evidence EvidenceConfig         `yaml:"evidence,omitempty" json:"evidence"`
 	// Contact adds or disables contact resolvers by name; like Agents, it is
 	// honored only from user config (design.md D40).
 	Contact map[string]ContactResolver `yaml:"contact,omitempty" json:"contact,omitempty"`
@@ -90,6 +91,15 @@ type ChangesConfig struct {
 type ToursConfig struct {
 	Mode   string   `yaml:"mode,omitempty" json:"mode"`
 	Stages []string `yaml:"stages,omitempty" json:"stages"`
+}
+
+// EvidenceConfig opts a project in to suggesting or requiring current evidence
+// before done (design.md D49). Mode is off (the default), suggest, which asks
+// agents for current evidence and returns evidenceRequest on done, or require,
+// which also refuses moving into a done-category status while a checked
+// non-Human entry's evidence is missing or not current.
+type EvidenceConfig struct {
+	Mode string `yaml:"mode,omitempty" json:"mode"`
 }
 
 // ForgeConfig is a repository whose pull requests link to items. Account

@@ -100,6 +100,9 @@ type ItemResult struct {
 	// TourRequest asks for tours of the item's changes after done under
 	// tours.mode suggest (design.md D43).
 	TourRequest string `json:"tourRequest,omitempty"`
+	// EvidenceRequest asks for current evidence after done under
+	// evidence.mode suggest (design.md D49).
+	EvidenceRequest string `json:"evidenceRequest,omitempty"`
 }
 type ItemsResult struct {
 	Items []itemjson.Summary `json:"items"`
@@ -754,6 +757,7 @@ func (s *Server) update(ctx context.Context, _ *mcp.CallToolRequest, args Update
 	}
 	if done {
 		result.TourRequest = engine.TourSuggestion(ctx, s.cfg, updated.Ref)
+		result.EvidenceRequest = engine.EvidenceSuggestion(ctx, s.cfg, updated)
 	}
 	return nil, result, nil
 }

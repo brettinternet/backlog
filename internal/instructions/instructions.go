@@ -68,4 +68,20 @@ func WithTours(topic, markdown, mode string, stages []string) string {
 	return strings.Replace(markdown, finish, guidance+"\n\n"+finish, 1)
 }
 
+// WithEvidence adds evidence-gate guidance to the workflow topic under
+// evidence.mode suggest or require (design.md D49). Any other mode leaves the
+// topic unchanged.
+func WithEvidence(topic, markdown, mode string) string {
+	if topic != "workflow" || mode != "suggest" && mode != "require" {
+		return markdown
+	}
+	guidance := "Before done, record current evidence after the final commit for every checked criterion and definition-of-done entry (exempting `Human:` entries), using `-- COMMAND` wherever a command can verify the entry. "
+	if mode == "require" {
+		guidance += "Done refuses while any checked entry's evidence is missing or not current, naming the entries."
+	} else {
+		guidance += "The done response's evidenceRequest names any checked entry whose evidence is missing or not current."
+	}
+	return strings.Replace(markdown, finish, guidance+"\n\n"+finish, 1)
+}
+
 func List() string { return "Topics: " + strings.Join(Names(), ", ") }

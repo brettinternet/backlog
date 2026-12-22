@@ -282,7 +282,11 @@ bl tour BL-5 tour.json
 ```
 
 `tours: {mode: suggest}` in project config asks agents for one; `require`
-also refuses done without it. See [Linked changes](changes.md) and
+also refuses done without it. Similarly, `evidence: {mode: suggest}` asks for
+current evidence recorded after the final commit and returns `evidenceRequest`
+on done; `require` refuses moving into a done-category status while any checked
+non-`Human:` entry's evidence is missing or not current. See
+[Linked changes](changes.md), [Proof](proof.md#gate), and
 [GitHub](github.md#linked-changes).
 
 ## Proof

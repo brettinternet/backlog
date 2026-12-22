@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -741,4 +742,124 @@ func parseEventCriteria(raw any) []model.Criterion {
 	default:
 		return nil
 	}
+}
+
+// PendingEvidence is one checked non-Human criterion or definition-of-done
+// entry whose evidence is missing or not current against the item's linked
+// changes (design.md D49).
+type PendingEvidence struct {
+	List   string
+	Index  int
+	Text   string
+	State  model.EvidenceState // "" when missing, else stale or unknown
+	Reason string
+}
+
+// EvidencePending lists item's checked non-Human criteria and DoD entries
+// whose evidence does not satisfy the project's evidence.mode gate, along with
+// that mode. Sources without criteria (hasCriteria == false) and modes other
+// than suggest/require return no pending entries without reading Git or
+// changes. Items with no linked change require only non-empty evidence on each
+// checked entry.
+func EvidencePending(ctx context.Context, cfg project.Config, item model.Item, hasCriteria bool) (string, []PendingEvidence, error) {
+	p, _ := cfg.SourceProject(item.Ref.Source)
+	mode := p.Evidence.Mode
+	if !hasCriteria || mode != "suggest" && mode != "require" {
+		return mode, nil, nil
+	}
+	type candidate struct {
+		list     string
+		index    int
+		text     string
+		evidence string
+	}
+	var checked []candidate
+	for i, c := range item.Criteria {
+		if c.Checked && !model.IsHumanStep(c.Text) {
+			checked = append(checked, candidate{list: "criteria", index: i + 1, text: c.Text, evidence: c.Evidence})
+		}
+	}
+	for i, c := range item.DoD {
+		if c.Checked && !model.IsHumanStep(c.Text) {
+			checked = append(checked, candidate{list: "dod", index: i + 1, text: c.Text, evidence: c.Evidence})
+		}
+	}
+	if len(checked) == 0 {
+		return mode, nil, nil
+	}
+	res, d, projCfg, err := loadItemChangesWithData(ctx, cfg, item.Ref, false)
+	if err != nil {
+		return mode, nil, err
+	}
+	var deriver *evidenceStateDeriver
+	if len(res.Changes) > 0 {
+		deriver = newEvidenceStateDeriver(res.Changes, d.Landed, ProjectItemDirs(projCfg), git.Run)
+	}
+	var pending []PendingEvidence
+	for _, c := range checked {
+		proof, ok := model.ParseEvidence(c.evidence)
+		if !ok {
+			pending = append(pending, PendingEvidence{List: c.list, Index: c.index, Text: c.text})
+			continue
+		}
+		if deriver == nil {
+			continue
+		}
+		state, reason := deriver.derive(ctx, proof.Commit)
+		if state != model.EvidenceCurrent {
+			pending = append(pending, PendingEvidence{
+				List:   c.list,
+				Index:  c.index,
+				Text:   c.text,
+				State:  state,
+				Reason: reason,
+			})
+		}
+	}
+	return mode, pending, nil
+}
+
+// EvidenceRequest formats the pending entries for suggest and require gate
+// messages, naming each entry and the command to record evidence.
+func EvidenceRequest(id string, pending []PendingEvidence) string {
+	names := make([]string, len(pending))
+	for i, p := range pending {
+		status := "missing"
+		if p.State != "" {
+			status = string(p.State)
+			if p.Reason != "" {
+				status += ": " + p.Reason
+			}
+		}
+		names[i] = fmt.Sprintf("%s #%d %q (%s)", p.List, p.Index, clipEvidenceLabel(p.Text, 60), status)
+	}
+	return "record current evidence for " + strings.Join(names, ", ") + " with `bl ac " + id + " check N -- COMMAND` (or `--evidence TEXT`); `bl proof " + id + "` shows current state"
+}
+
+// EvidenceSuggestion is the done response's request for evidence under
+// evidence.mode suggest, or "" when nothing is pending. It never fails a write
+// that already applied, so a read error suggests nothing.
+func EvidenceSuggestion(ctx context.Context, cfg project.Config, item model.Item) string {
+	p, _ := cfg.SourceProject(item.Ref.Source)
+	if p.Evidence.Mode != "suggest" {
+		return ""
+	}
+	backend, err := writeBackend(ctx, cfg, item.Ref.Source)
+	if err != nil || !backend.Info().Capabilities.Allows(model.CheckCriterion) {
+		return ""
+	}
+	_, pending, err := EvidencePending(ctx, cfg, item, true)
+	if err != nil || len(pending) == 0 {
+		return ""
+	}
+	return "Evidence is suggested: " + EvidenceRequest(item.Ref.ID, pending) + "."
+}
+
+func clipEvidenceLabel(text string, maxRunes int) string {
+	text = strings.Join(strings.Fields(text), " ")
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }

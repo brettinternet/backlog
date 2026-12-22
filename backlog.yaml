@@ -34,6 +34,8 @@ statuses:
 workflow:
     start: in-progress
     done: done
+evidence:
+    mode: suggest
 milestones:
     - key: m-0
       name: Foundation
@@ -103,7 +105,6 @@ defaults:
     source: tasks
     dod:
         - task ci passes on the final commit
-        - Every checked acceptance criterion has evidence recorded with -- COMMAND where a command can verify the entry
         - Substantial changes had an independent verifier pass that returned PASS for every acceptance criterion
         - The diff stays within the task's modified-file list, or Implementation Notes justify the deviation
         - No test was deleted, skipped, or weakened (task check:tests-kept)
