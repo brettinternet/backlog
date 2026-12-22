@@ -208,9 +208,10 @@ showing, updating live as pages arrive.
 The Activity panel reads each repository's default branch on the worker with
 one bounded, incremental, head-cached `git log --no-merges --numstat` (never on
 the update loop and never delaying the first frame), naming the branch in its
-header, sorting mailmap-resolved authors by commits with `user.email` flagged
-`me`, reporting `partial` while loading or on truncation, and reporting
-`unavailable` without a Git repository.
+header, sorting mailmap-resolved authors by commits with `Days` and `user.email`
+flagged `me`, rendering the top-6 codebase `Areas` bar block, honoring
+`stats.activity.exclude` globs without re-running Git, reporting `partial` while
+loading or on truncation, and reporting `unavailable` without a Git repository.
 The Agents panel reads this host's event log once per request on that worker
 without starting Worklease, naming the host in its header and reporting sessions
 per item, handed-over count, and closed and claim-to-done metrics per agent kind

@@ -351,11 +351,21 @@ type RepoStats struct {
 	Added   []int         `json:"added"`
 	Removed []int         `json:"removed"`
 	Authors []CommitStats `json:"authors,omitempty"`
+	Areas   []AreaStats   `json:"areas,omitempty"`
 }
 
 type CommitStats struct {
-	Name    string `json:"name"`
-	Me      bool   `json:"me,omitempty"`
+	Name       string  `json:"name"`
+	Me         bool    `json:"me,omitempty"`
+	Commits    int     `json:"commits"`
+	ActiveDays int     `json:"activeDays"`
+	Share      float64 `json:"share"`
+	Added      int     `json:"added"`
+	Removed    int     `json:"removed"`
+}
+
+type AreaStats struct {
+	Path    string `json:"path"`
 	Commits int    `json:"commits"`
 	Added   int    `json:"added"`
 	Removed int    `json:"removed"`

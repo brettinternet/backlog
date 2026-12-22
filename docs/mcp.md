@@ -117,8 +117,10 @@ and write tools return `item`, each an item summary:
 including the demand-gated per-forge `reviews` panel (`openHealth`, merged
 `size`, `changesRequested` rework share, `bot` volume totals, and per-author
 `open` and `sizeP50` alongside reviewers and authors) and the cached,
-incremental default-branch `activity` panel (mailmap-resolved authors sorted by
-commits, binary files adding to neither line count). `agents` aggregates this
+incremental default-branch `activity` panel (mailmap-resolved authors with
+`activeDays` and `share` sorted by commits, top-6 codebase `areas` at depth ≤ 2,
+and binary files or `stats.activity.exclude` globs adding to neither line
+count). `agents` aggregates this
 host's event log without starting Worklease (`partial` without coordination,
 `unavailable` without an event log). `since` defaults to `4w`;
 malformed or non-positive durations return `usage`.

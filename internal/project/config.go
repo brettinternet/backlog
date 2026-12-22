@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -611,6 +612,27 @@ func validateSettings(node *yaml.Node) error {
 	if evidence := field(node, "evidence"); evidence != nil {
 		if n := field(evidence, "mode"); n != nil && n.Value != "off" && n.Value != "suggest" && n.Value != "require" {
 			return fail(n, "evidence.mode", "must be off, suggest, or require")
+		}
+	}
+	if statsNode := field(node, "stats"); statsNode != nil {
+		if act := field(statsNode, "activity"); act != nil {
+			if excl := field(act, "exclude"); excl != nil {
+				for i, entry := range excl.Content {
+					pat := strings.TrimSpace(entry.Value)
+					if pat == "" {
+						return fail(entry, fmt.Sprintf("stats.activity.exclude[%d]", i), "must not be empty")
+					}
+					norm := strings.ReplaceAll(pat, "\\", "/")
+					for seg := range strings.SplitSeq(norm, "/") {
+						if seg == "" || seg == "**" {
+							continue
+						}
+						if _, err := path.Match(seg, ""); err != nil {
+							return fail(entry, fmt.Sprintf("stats.activity.exclude[%d]", i), fmt.Sprintf("invalid glob pattern: %v", err))
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, group := range []string{"hooks", "actions", "views", "workspaces"} {

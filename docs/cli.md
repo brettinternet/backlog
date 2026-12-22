@@ -122,11 +122,16 @@ spaces.
 - `activity` reads each repository's default branch with one bounded
   `git log --no-merges --numstat` in the D43 Git environment (bounded to the
   window and 20,000 commits), cached in the disposable XDG cache by repository
-  and head commit, incremental (`OLD..NEW`) when the head advances, and rebuilt
-  on a non-descendant head. It reports per-bucket `commits`, `added`, and
-  `removed` by author time (binary files add to neither line count), and
-  mailmap-resolved `authors` keyed by email, shown by name, sorted by commits
-  descending (never by lines), with the viewer's `user.email` flagged `me`.
+  and head commit with per-file entries, incremental (`OLD..NEW`) when the head
+  advances, and rebuilt on a non-descendant head. It reports per-bucket
+  `commits`, `added`, and `removed` by author time (binary files and paths
+  matching `stats.activity.exclude` glob patterns add to neither line count
+  without dropping commit counts, applied during aggregation without re-running
+  Git), mailmap-resolved `authors` keyed by email, shown by name, with
+  `activeDays` (distinct local calendar days) and `share` (`commits / total`),
+  sorted by commits descending (never by lines), with the viewer's `user.email`
+  flagged `me`, and `areas` (top 6 directories at depth ≤ 2, normalizing
+  `--numstat` rename paths, sorted by commits descending then path ascending).
   Truncated reads report `partial`; projects without a Git repository or
   default branch report `unavailable`.
 - `agents` reads this host's event log once per request (`hooks.Log.VisitSince`,
@@ -176,7 +181,8 @@ method and omit `p50`/`p85`/`max` when `n` is 0):
       "commits": [41, 33, 53, 59],
       "added": [3210, 2087, 4932, 1831],
       "removed": [1104, 640, 2415, 751],
-      "authors": [{"name": "bob", "me": true, "commits": 97, "added": 6480, "removed": 2950}]
+      "authors": [{"name": "bob", "me": true, "commits": 97, "activeDays": 18, "share": 0.5215, "added": 6480, "removed": 2950}],
+      "areas": [{"path": "internal/tui", "commits": 58, "added": 4120, "removed": 1640}]
     }]
   },
   "agents": {

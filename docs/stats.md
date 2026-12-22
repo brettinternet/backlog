@@ -83,8 +83,9 @@ One block per repository, for the default branch (as `defaultBranch` in `interna
 | Metric | Definition |
 | --- | --- |
 | Commits | Non-merge commits by author time per bucket. |
-| Added, removed | Lines from `--numstat`. A binary file adds to neither. |
-| Per author | Commits, added, and removed per mailmap-resolved author, keyed by email and shown by name. Sorted by commits. |
+| Added, removed | Lines from `--numstat`. Binary files and paths matching `stats.activity.exclude` (slash-normalized glob patterns including `**` wildcards, configured in user, project, or local settings and applied during aggregation without re-running Git) add to neither line count while commits still count. |
+| Per author | Commits, active days (distinct local calendar days in the window's time zone), commit share (`commits / total`), added, and removed per mailmap-resolved author, keyed by email and shown by name. Sorted by commits descending. |
+| Areas | Top six directories at depth ≤ 2 (`.` for root files, `docs` for depth-1, `internal/tui` for deeper paths, normalizing `--numstat` rename notation to the destination path): distinct non-merge commits touching the area and non-excluded added/removed lines. Sorted by commits descending, then path ascending. |
 
 Lines are shown as a size signal and are never a sort key.
 
@@ -179,11 +180,16 @@ At 100 columns or wider, a panel puts its bucket chart beside its figures as bel
 
  Activity · main                                                                       186 commits
 
-   Week to     Commits               Added  Removed     Author        Commits   Added  Removed
-   Nov 30      ████████        41    3,210    1,104     bob  me            97   6,480    2,950
-   Dec  7      ██████▌         33    2,087      640     dana               61   4,120    1,310
-   Dec 14      ██████████▌     53    4,932    2,415     alice              28   1,460      650
+   Week to     Commits               Added  Removed     Author        Commits  Days   Added  Removed
+   Nov 30      ████████        41    3,210    1,104     bob  me            97    18   6,480    2,950
+   Dec  7      ██████▌         33    2,087      640     dana               61    14   4,120    1,310
+   Dec 14      ██████████▌     53    4,932    2,415     alice              28     9   1,460      650
    Dec 21      ████████████    59    1,831      751
+
+   Areas            Commits             Added  Removed
+   internal/tui     ████████████  58    4,120    1,640
+   internal/engine  █████████     44    2,890    1,120
+   docs             ████          19      820      290
 
  Agents · this host (studio)                                                 58 closed · 9 unknown
 
@@ -242,7 +248,8 @@ The frozen JSON shape is specified in [cli.md](cli.md#bl-stats-query---since-dur
     "status": "ok",
     "repos": [{"name": "acme/app", "branch": "main",
                "commits": [41, 33, 53, 59], "added": [3210, 2087, 4932, 1831], "removed": [1104, 640, 2415, 751],
-               "authors": [{"name": "bob", "me": true, "commits": 97, "added": 6480, "removed": 2950}]}]
+               "authors": [{"name": "bob", "me": true, "commits": 97, "activeDays": 18, "share": 0.5215, "added": 6480, "removed": 2950}],
+               "areas": [{"path": "internal/tui", "commits": 58, "added": 4120, "removed": 1640}]}]
   },
   "agents": {
     "status": "ok", "host": "studio", "closed": 58, "unknown": 9,
@@ -257,4 +264,4 @@ A panel that isn't `ok` carries `reason`. An `unavailable` panel carries only `s
 
 ## Not included
 
-Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: proof trends (`BL-244`), Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Activity depth including excluding generated paths from line counts (`BL-251`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.
+Rejected in D48: a composite productivity score, merging identities across sources, stored metric history, estimates and burndown, bulk provider activity reads for time in status on remote sources, and `worklease history` per item. Planned under `BL-246`: proof trends (`BL-244`), Flow workload and assignees (`BL-247`), inline sparklines and time-in-status range bars (`BL-248`), longer `26w`/`1y` horizons with 4-week buckets, period deltas, historical WIP, and calendar heatmap (`BL-249`), Agents verification and concurrency metrics (`BL-252`), and TUI panel navigation, folding, and drill-down (`BL-253`). Deferred, with no task yet: reviewer detail for GitLab and cross-host agent stats.

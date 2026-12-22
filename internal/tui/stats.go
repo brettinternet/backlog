@@ -689,6 +689,10 @@ func renderActivityPanel(w stats.Window, a stats.ActivityPanel, width int, wide 
 			lines = append(lines, "")
 			lines = append(lines, combineSections(bucketLines, authorLines, width, wide)...)
 		}
+		if areaLines := renderActivityAreas(repo.Areas, t); len(areaLines) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, areaLines...)
+		}
 	}
 	return lines
 }
@@ -721,17 +725,55 @@ func renderActivityAuthors(authors []stats.CommitStats, t theme) []string {
 		return nil
 	}
 	const nameW = 14
-	commitsW, addW, remW := 7, 7, 7
+	commitsW, daysW, addW, remW := 7, 4, 7, 7
 	for _, a := range authors {
 		commitsW = max(commitsW, len(formatInt(a.Commits)))
+		daysW = max(daysW, len(formatInt(a.ActiveDays)))
 		addW = max(addW, len(formatInt(a.Added)))
 		remW = max(remW, len(formatInt(a.Removed)))
 	}
 	out := make([]string, 0, len(authors)+1)
-	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Commits", commitsW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
+	out = append(out, "   "+t.muted.render(cell("Author", nameW)+"  "+padLeft("Commits", commitsW)+"  "+padLeft("Days", daysW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
 	for _, a := range authors {
 		name := formatPersonLabel(a.Name, a.Me, false, nameW, t)
-		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Commits), commitsW)+"  "+padLeft(formatInt(a.Added), addW)+"  "+padLeft(formatInt(a.Removed), remW))
+		out = append(out, "   "+name+"  "+padLeft(formatInt(a.Commits), commitsW)+"  "+padLeft(formatInt(a.ActiveDays), daysW)+"  "+padLeft(formatInt(a.Added), addW)+"  "+padLeft(formatInt(a.Removed), remW))
+	}
+	return out
+}
+
+func renderActivityAreas(areas []stats.AreaStats, t theme) []string {
+	if len(areas) == 0 {
+		return nil
+	}
+	pathW := len("Areas")
+	maxCommits := 0
+	maxAdded := 0
+	maxRemoved := 0
+	for _, a := range areas {
+		if w := ansi.StringWidth(textutil.Line(a.Path)); w > pathW {
+			pathW = w
+		}
+		if a.Commits > maxCommits {
+			maxCommits = a.Commits
+		}
+		if a.Added > maxAdded {
+			maxAdded = a.Added
+		}
+		if a.Removed > maxRemoved {
+			maxRemoved = a.Removed
+		}
+	}
+	pathW = min(pathW, 22)
+	const barWidth = 12
+	numW := max(2, len(formatInt(maxCommits)))
+	addW := max(7, len(formatInt(maxAdded)))
+	remW := max(7, len(formatInt(maxRemoved)))
+
+	out := make([]string, 0, len(areas)+1)
+	out = append(out, "   "+t.muted.render(cell("Areas", pathW)+"  "+cell("Commits", barWidth+2+numW)+"  "+padLeft("Added", addW)+"  "+padLeft("Removed", remW)))
+	for _, a := range areas {
+		bar := padBar(renderBar(a.Commits, maxCommits, barWidth, t.accent), barWidth)
+		out = append(out, "   "+cell(a.Path, pathW)+"  "+bar+"  "+padLeft(formatInt(a.Commits), numW)+"  "+padLeft(formatInt(a.Added), addW)+"  "+padLeft(formatInt(a.Removed), remW))
 	}
 	return out
 }

@@ -34,6 +34,7 @@ type Settings struct {
 	Changes  ChangesConfig          `yaml:"changes,omitempty" json:"changes"`
 	Tours    ToursConfig            `yaml:"tours,omitempty" json:"tours"`
 	Evidence EvidenceConfig         `yaml:"evidence,omitempty" json:"evidence"`
+	Stats    StatsConfig            `yaml:"stats,omitempty" json:"stats"`
 	// Contact adds or disables contact resolvers by name; like Agents, it is
 	// honored only from user config (design.md D40).
 	Contact map[string]ContactResolver `yaml:"contact,omitempty" json:"contact,omitempty"`
@@ -100,6 +101,18 @@ type ToursConfig struct {
 // non-Human entry's evidence is missing or not current.
 type EvidenceConfig struct {
 	Mode string `yaml:"mode,omitempty" json:"mode"`
+}
+
+// StatsConfig configures read-only stats reporting (design.md D48).
+type StatsConfig struct {
+	Activity StatsActivityConfig `yaml:"activity,omitempty" json:"activity"`
+}
+
+// StatsActivityConfig configures the Git Activity stats panel.
+// Exclude lists slash-normalized glob patterns (including ** wildcards)
+// excluded from added/removed line counts without dropping commit counts.
+type StatsActivityConfig struct {
+	Exclude []string `yaml:"exclude,omitempty" json:"exclude,omitempty"`
 }
 
 // ForgeConfig is a repository whose pull requests link to items. Account

@@ -363,3 +363,75 @@ func sumSlice(xs []int) int {
 	}
 	return total
 }
+
+// Catches stats.activity.exclude re-running git log instead of applying on the
+// cached per-file snapshot, and verifies rename/area extraction through real git.
+func TestActivityExcludeWithoutRerunningGitAndAreas(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	root, cfg := makeActivityRepo(t, now)
+	w, err := stats.NewWindow(now, 4*7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a commit with a generated file (go.sum) and a nested file in internal/stats.
+	if err := os.MkdirAll(filepath.Join(root, "internal", "stats"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.sum"), []byte("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "internal", "stats", "gen.go"), []byte("package stats\n// one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitActivity(t, root, now.Add(-6*time.Hour), "Bob", "bob@example.com", "add", "go.sum", "internal/stats/gen.go")
+	runGitActivity(t, root, now.Add(-6*time.Hour), "Bob", "bob@example.com", "commit", "-m", "add generated and stats")
+
+	// Rename internal/stats/gen.go -> internal/tui/view.go to exercise git --numstat rename output.
+	if err := os.MkdirAll(filepath.Join(root, "internal", "tui"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitActivity(t, root, now.Add(-5*time.Hour), "Bob", "bob@example.com", "mv", "internal/stats/gen.go", "internal/tui/view.go")
+	runGitActivity(t, root, now.Add(-5*time.Hour), "Bob", "bob@example.com", "commit", "-m", "rename into internal/tui")
+
+	streamCalls := 0
+	opts := activityOptions{
+		stream: func(ctx context.Context, dir string, consume func(io.Reader) error, args ...string) error {
+			streamCalls++
+			return git.Stream(ctx, dir, consume, args...)
+		},
+	}
+
+	// First load populates schema-2 cache (1 git log call).
+	p1 := loadActivityPanel(context.Background(), cfg, w, opts)
+	if p1.Status != stats.StatusOK || streamCalls != 1 {
+		t.Fatalf("first load: status=%q calls=%d", p1.Status, streamCalls)
+	}
+	beforeAdded := sumSlice(p1.Repos[0].Added)
+	beforeCommits := sumSlice(p1.Repos[0].Commits)
+
+	// Verify areas include "." and "internal/tui" (from the rename destination).
+	areaPaths := map[string]int{}
+	for _, a := range p1.Repos[0].Areas {
+		areaPaths[a.Path] = a.Commits
+	}
+	if areaPaths["."] < 1 || areaPaths["internal/tui"] != 1 {
+		t.Errorf("areas = %+v, want '.' >= 1 and 'internal/tui' == 1", p1.Repos[0].Areas)
+	}
+
+	// Apply stats.activity.exclude without changing HEAD: MUST NOT re-run git log!
+	cfg.Settings.Stats.Activity.Exclude = []string{"go.sum"}
+	p2 := loadActivityPanel(context.Background(), cfg, w, opts)
+	if p2.Status != stats.StatusOK {
+		t.Fatalf("second load status=%q", p2.Status)
+	}
+	if streamCalls != 1 {
+		t.Fatalf("changing stats.activity.exclude re-ran git log: calls=%d, want 1", streamCalls)
+	}
+	if got := sumSlice(p2.Repos[0].Commits); got != beforeCommits {
+		t.Errorf("commits changed after exclude: got %d, want %d", got, beforeCommits)
+	}
+	if got := sumSlice(p2.Repos[0].Added); got != beforeAdded-10 {
+		t.Errorf("added after excluding 10-line go.sum = %d, want %d", got, beforeAdded-10)
+	}
+}
