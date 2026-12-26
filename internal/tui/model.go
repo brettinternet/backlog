@@ -91,6 +91,7 @@ type prepared struct {
 	pending, failed int
 	items           int
 	widths          widths
+	board           bool
 }
 
 type snapshotMsg struct {

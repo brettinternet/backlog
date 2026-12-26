@@ -127,7 +127,7 @@ func (m Model) listPane(width, rows int) []string {
 		return out
 	}
 	message, replaced := m.listMessage()
-	if m.isBoard() && !replaced && len(m.data.starts) > 0 {
+	if m.hasBoard() && !replaced {
 		return m.boardPane(width, rows)
 	}
 	l := m.layout(width)

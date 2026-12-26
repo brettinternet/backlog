@@ -408,6 +408,11 @@ func TestGroupsAndCompletion(t *testing.T) {
 			t.Fatalf("%s: %v want %v", tc.key, values, tc.want)
 		}
 	}
+	for _, key := range []string{"", "none", "status"} {
+		if groups := s.Group(nil, key); len(groups) != 0 {
+			t.Fatalf("empty group %q: %+v", key, groups)
+		}
+	}
 	if got := s.Complete("milestone", "", query.Options{}); !reflect.DeepEqual(got, []query.Candidate{{Value: "m-2", Name: "Release two"}, {Value: "m-1", Name: "Release one"}, {Value: "a"}, {Value: "z"}}) {
 		t.Fatal(got)
 	}

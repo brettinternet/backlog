@@ -56,6 +56,7 @@ func (m Model) prepare() tea.Cmd {
 		if tree {
 			data = prepareTree(groups, snapshot, folded, foldAll)
 		}
+		data.board = board
 		data.widths = measure(data.rows, statusNames(statuses))
 		selected, moved := -1, -1
 		for i, r := range data.rows {
@@ -95,7 +96,11 @@ func prepareGroupedRows(groups []engine.RowGroup, folded map[string]bool, groupe
 	for _, s := range statuses {
 		categories[s.Key] = model.StatusCategory(s.Category)
 	}
-	for g, group := range groups {
+	for _, group := range groups {
+		if !grouped && len(group.Rows) == 0 {
+			continue
+		}
+		g := len(p.starts)
 		p.starts = append(p.starts, len(p.rows))
 		if grouped {
 			label := textutil.Line(group.Value)

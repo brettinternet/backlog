@@ -246,6 +246,9 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case right && y == 0:
 		return m, nil
 	case m.isBoard():
+		if !m.hasBoard() {
+			return m, nil
+		}
 		widths := m.boardColumns(m.board.left)
 		column := m.boardColumnAt(p.X)
 		switch {
@@ -346,6 +349,9 @@ func (m Model) boardColumnAt(x int) int {
 // edge it scrolls a column per motion, as a text selection scrolls detail.
 // Hit-testing touches only the visible columns (D14).
 func (m *Model) dragCard(x, y int) {
+	if !m.hasBoard() {
+		return
+	}
 	d := &m.mouse.card
 	if !d.active && x == d.x && y == d.y {
 		return
@@ -379,7 +385,7 @@ func (m *Model) dragCard(x, y int) {
 func (m *Model) dropCard() tea.Cmd {
 	d := m.mouse.card
 	m.mouse.card = cardDrag{}
-	if !d.active || d.column < 0 || d.column >= len(m.data.starts) || !m.isBoard() {
+	if !d.active || !m.hasBoard() || d.column < 0 || d.column >= len(m.data.starts) {
 		return nil
 	}
 	if !m.boardStatusGroup() {

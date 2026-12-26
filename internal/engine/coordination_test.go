@@ -514,7 +514,7 @@ func TestProjectionClaimExpiryWithoutPolling(t *testing.T) {
 		t.Fatalf("after expiry: %+v", result)
 	}
 	result = project("is:open is:claimed")
-	if len(result.Groups) != 1 || len(result.Groups[0].Rows) != 0 {
+	if len(result.Groups) != 0 {
 		t.Fatalf("expired query still matches: %+v", result)
 	}
 	c.mu.Lock()

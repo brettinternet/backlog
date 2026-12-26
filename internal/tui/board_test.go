@@ -388,3 +388,44 @@ func TestBoardCardDrag(t *testing.T) {
 		t.Fatalf("marked drop: %s; %q", statuses(backend), m.notice)
 	}
 }
+
+// Catches switching from an empty ungrouped list (e.g. Next with no ready
+// items) to Board via g+T or B before Board's projection prepares, when
+// unhandled Bubble Tea messages (such as tea.RawMsg from the resume report) or
+// a resize arrive against stale list data.
+func TestBoardSwitchFromEmptyUngroupedList(t *testing.T) {
+	t.Parallel()
+	if got := prepareGroupedRows([]engine.RowGroup{{}}, nil, false, "", nil); len(got.starts) != 0 || len(got.rows) != 0 {
+		t.Fatalf("empty ungrouped prepare produced dangling starts: %+v", got)
+	}
+
+	m := New(Options{Statuses: []project.StatusConfig{{Key: "todo", Category: "todo"}, {Key: "in-progress", Category: "active"}}})
+	m.loading = false
+	m.ungrouped = true
+	// Simulate stale empty ungrouped list data before switching to Board.
+	m.data = prepared{starts: []int{0}}
+	m = send(m, "g", "T")
+	if !m.isBoard() {
+		t.Fatalf("expected Board view after g+T, got %s", m.views[m.view].Config.Name)
+	}
+	for _, msg := range []tea.Msg{
+		tea.RawMsg{Msg: "\x1b]9999;test\x07"},
+		tea.WindowSizeMsg{Width: 100, Height: 30},
+		viewDue(m.inputSerial),
+	} {
+		next, _ := m.Update(msg)
+		m = next.(Model)
+	}
+	// Also verify toggling Board layout directly on a non-empty ungrouped list
+	// before its board prepare completes.
+	m = shellFixture(3)
+	m.ungrouped = true
+	m.data = prepareGroupedRows(m.groups, nil, false, "", nil)
+	m = send(m, "B")
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+	if len(m.board.positions) != 0 {
+		t.Fatalf("board state mutated against stale list rows: %+v", m.board.positions)
+	}
+	_ = m.View()
+}

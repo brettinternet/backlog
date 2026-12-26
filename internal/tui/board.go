@@ -31,6 +31,9 @@ type boardState struct {
 }
 
 func (m Model) isBoard() bool { return m.views[m.view].Config.Layout == "board" }
+func (m Model) hasBoard() bool {
+	return m.isBoard() && m.data.board && !m.loading && len(m.data.starts) > 0 && len(m.data.rows) > 0
+}
 func (m Model) boardStatusGroup() bool {
 	text := m.query
 	if m.editor.open {
@@ -146,7 +149,7 @@ func (m Model) boardColumns(left int) []int {
 // boardPage is the number of cards visible in one column.
 func (m Model) boardPage() int { return max(1, m.page()/cardHeight) }
 func (m *Model) keepBoardVisible() {
-	if !m.isBoard() || len(m.data.starts) == 0 {
+	if !m.hasBoard() {
 		return
 	}
 	column := m.boardColumn()
@@ -179,7 +182,7 @@ func (m *Model) keepBoardVisible() {
 	}
 }
 func (m *Model) navigateBoard(key string, n int, counted bool, prefix string) bool {
-	if len(m.data.starts) == 0 {
+	if !m.hasBoard() {
 		return false
 	}
 	column := m.boardColumn()

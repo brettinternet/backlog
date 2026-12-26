@@ -245,6 +245,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.switchView(m.count - 1)
 			m.count = 0
 		}
+		return m, nil
 	case detailDue:
 		if !m.detailOpen || m.detailSubmitted == m.detailGeneration {
 			m.detailPending = false
@@ -414,6 +415,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateDiagramKey(s)
 		}
 		return m.dispatchKey(s)
+	default:
+		return m, nil
 	}
 	m.keepBoardVisible()
 	m.keepSelectionVisible()

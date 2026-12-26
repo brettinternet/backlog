@@ -409,7 +409,7 @@ func (m *Model) expandCapture(untitled bool) {
 	}
 	if item.Status == "" {
 		item.Status = m.opts.CreateStatus
-		if m.isBoard() && m.boardStatusGroup() && len(m.data.starts) > 0 {
+		if m.hasBoard() && m.boardStatusGroup() {
 			item.Status = m.data.rows[m.data.starts[m.boardColumn()]].value
 		}
 		if item.Status == "" {

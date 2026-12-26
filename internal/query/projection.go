@@ -141,6 +141,9 @@ func (s Snapshot) Group(items []model.Item, key string) []Group {
 	return s.groupContext(context.Background(), items, key)
 }
 func (s Snapshot) groupContext(ctx context.Context, items []model.Item, key string) []Group {
+	if len(items) == 0 {
+		return nil
+	}
 	if key == "" || key == "none" {
 		return []Group{{Items: slices.Clone(items)}}
 	}
