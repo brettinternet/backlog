@@ -263,7 +263,12 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 		emit(map[string]any{"team": team})
 	case detailQuery:
 		id, _ := v["id"].(string)
-		n, _ := strconv.Atoi(strings.TrimPrefix(id, "TEST-"))
+		if id == "WRONG-1" {
+			// Simulates a mismatched identifier returned by Linear.
+			emit(map[string]any{"issue": f.row(1)})
+			return
+		}
+		n, _ := strconv.Atoi(strings.TrimPrefix(strings.ToUpper(id), "TEST-"))
 		if n == 0 && len(id) == 36 {
 			n, _ = strconv.Atoi(id[24:])
 		}
@@ -1096,5 +1101,24 @@ func TestFlowTimestampsExcludedFromVersion(t *testing.T) {
 	}
 	if !inc.Items[0].Started.Equal(started) || !inc.Items[0].Closed.Equal(canceled) {
 		t.Fatalf("incremental canceled times: started=%v closed=%v, want %v %v", inc.Items[0].Started, inc.Items[0].Closed, started, canceled)
+	}
+}
+
+// Catches lowercase branch-derived Linear keys failing Read with unavailable
+// while ensuring mismatched identifiers are still refused.
+func TestReadCaseInsensitiveIdentifier(t *testing.T) {
+	s, _ := fixtureSource(t)
+	ctx := context.Background()
+	item, err := s.Read(ctx, "test-1")
+	if err != nil || item.Ref.ID != "TEST-1" {
+		t.Fatalf("Read(test-1): %+v %v", item, err)
+	}
+	if _, err := s.Read(ctx, "WRONG-1"); err == nil {
+		t.Fatal("mismatched Linear identifier accepted")
+	} else {
+		var refusal *source.Error
+		if !errors.As(err, &refusal) || refusal.Reason != "unavailable" {
+			t.Fatalf("mismatched identifier err = %v, want unavailable", err)
+		}
 	}
 }

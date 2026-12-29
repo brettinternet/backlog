@@ -39,10 +39,12 @@ type fixture struct {
 	// each page's startAt.
 	changelog              int
 	changelogStarts        []int
+	changelogPath          string
 	cloudID                string
 	wrongSite              bool
 	writes, searches       int
 	lastPath               string
+	writePaths             []string
 	now                    time.Time
 	last                   map[string]any
 	sprints, boardSprints  []any
@@ -73,7 +75,11 @@ func (f *fixture) row(id string) map[string]any {
 	if id == "10001" && f.sprints != nil {
 		fields["customfield_10020"] = f.sprints
 	}
-	return map[string]any{"id": id, "key": f.key, "fields": fields}
+	key := f.key
+	if id == "10002" {
+		key = "KAN-2"
+	}
+	return map[string]any{"id": id, "key": key, "fields": fields}
 }
 func setup(t *testing.T, cloudIDs ...string) (*jira.Source, *fixture, *remote.Secrets) {
 	t.Helper()
@@ -152,6 +158,7 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": "customfield_10020", "name": "Iteration", "schema": map[string]string{"custom": "com.pyxis.greenhopper.jira:gh-sprint"}},
 		}
 	case strings.HasSuffix(path, "/changelog"):
+		f.changelogPath = path
 		start, _ := strconv.Atoi(r.URL.Query().Get("startAt"))
 		f.changelogStarts = append(f.changelogStarts, start)
 		values := []any{}
@@ -209,9 +216,21 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
-		result = f.row(strings.TrimPrefix(path, "issue/"))
+		target := strings.TrimPrefix(path, "issue/")
+		switch {
+		case target == "10001" || strings.EqualFold(target, "KAN-1") || strings.EqualFold(target, f.key):
+			result = f.row("10001")
+		case target == "10002" || strings.EqualFold(target, "KAN-2"):
+			result = f.row("10002")
+		case target == "99999":
+			// Simulates a mismatched numeric identity returned by Jira.
+			result = f.row("10001")
+		default:
+			result = f.row(target)
+		}
 	default:
 		f.writes++
+		f.writePaths = append(f.writePaths, path)
 		if json.NewDecoder(r.Body).Decode(&f.last) != nil {
 			f.t.Error("invalid write body")
 		}
@@ -260,9 +279,12 @@ func reason(err error) string {
 func TestActivityChangelog(t *testing.T) {
 	s, f, _ := setup(t)
 	f.changelog = source.ActivityLimit + 2
-	activity, truncated, err := s.Activity(context.Background(), model.Item{Ref: model.Ref{Source: "jira", ID: "10001"}})
+	activity, truncated, err := s.Activity(context.Background(), model.Item{Ref: model.Ref{Source: "jira", ID: "KAN-1"}, Fields: map[string]any{"id": "10001"}})
 	if err != nil || !truncated || len(activity) != source.ActivityLimit {
 		t.Fatalf("activity: %d entries truncated=%v: %v", len(activity), truncated, err)
+	}
+	if f.changelogPath != "issue/10001/changelog" {
+		t.Fatalf("changelog path = %q, want issue/10001/changelog", f.changelogPath)
 	}
 	if f.changelogStarts[0] != 0 || f.changelogStarts[1] != 2 || activity[0].ID != "2" {
 		t.Fatalf("starts %v, first %s", f.changelogStarts[:2], activity[0].ID)
@@ -296,7 +318,7 @@ func TestPagingCoveragePermissionAndRetry(t *testing.T) {
 	if err != nil || delta.Coverage != source.Partial || len(delta.Items) != 2 || len(f.tokens) != 3 || f.tokens[1] != "opaque/one+=" {
 		t.Fatalf("paging: %+v %v tokens=%v", delta, err, f.tokens)
 	}
-	if len(delta.Findings) == 0 || len(delta.Items[0].BlockedBy) != 1 || delta.Items[0].BlockedBy[0].ID != "10002" {
+	if len(delta.Findings) == 0 || delta.Items[0].Ref.ID != "KAN-1" || delta.Items[1].Ref.ID != "KAN-2" || delta.Items[0].Fields["id"] != "10001" || len(delta.Items[0].BlockedBy) != 1 || delta.Items[0].BlockedBy[0].ID != "OTHER-2" {
 		t.Fatalf("missing partial evidence or hard edge: %+v", delta)
 	}
 	f.empty = true
@@ -314,8 +336,11 @@ func TestPagingCoveragePermissionAndRetry(t *testing.T) {
 	if err != nil || delta.Coverage != source.Unknown || len(delta.Items) != 2 || !delta.Stale[delta.Items[0].Ref] {
 		t.Fatalf("permission loss erased cache: %+v %v", delta, err)
 	}
-	if _, err = s.Read(ctx, "10001"); err == nil {
-		t.Fatal("404 treated as valid issue")
+	if _, err = s.Read(ctx, "10001"); reason(err) != "not-found" {
+		t.Fatalf("404 read: reason=%q err=%v, want not-found", reason(err), err)
+	}
+	if _, err = wrapped.Read(ctx, "BL-1"); reason(err) != "not-found" {
+		t.Fatalf("404 unqualified key through remote wrapper: reason=%q err=%v, want not-found", reason(err), err)
 	}
 	f.denied = false
 	f.limited = true
@@ -338,24 +363,79 @@ func TestPagingCoveragePermissionAndRetry(t *testing.T) {
 	}
 }
 
-// A cross-project display-key change must not rekey a claim. Resolution and
-// dependency changes remain visible even if Jira's updated timestamp is unchanged.
+// A cross-project display-key change must not rekey a claim, and cache merge
+// and observation must replace the superseded key without leaving a stale row.
+// Resolution and dependency changes remain visible even if Jira's updated
+// timestamp is unchanged.
 func TestMoveIdentityAndUnsuccessfulResolution(t *testing.T) {
-	s, f, _ := setup(t)
+	s, f, secrets := setup(t)
+	ctx := context.Background()
 	before := read(t, s)
+	if before.Ref.ID != "KAN-1" || before.Fields["id"] != "10001" || before.Fields["key"] != "KAN-1" {
+		t.Fatalf("initial identity: %+v", before)
+	}
+	for _, lookup := range []string{"kan-1", "KAN-1", "10001"} {
+		got, err := s.Read(ctx, lookup)
+		if err != nil || got.Ref.ID != "KAN-1" || got.Fields["id"] != "10001" {
+			t.Fatalf("Read(%q): %+v %v", lookup, got, err)
+		}
+	}
+	for _, bad := range []string{"", "0123", "KAN-0", "1ABC-1", "../10001", "KAN-1?x=1", "not a key"} {
+		if _, err := s.Read(ctx, bad); reason(err) != "invalid-id" {
+			t.Fatalf("Read(%q) reason=%q err=%v, want invalid-id", bad, reason(err), err)
+		}
+	}
+	if _, err := s.Read(ctx, "99999"); reason(err) != "unavailable" {
+		t.Fatalf("mismatched numeric ID: reason=%q err=%v, want unavailable", reason(err), err)
+	}
 	cfg := project.Config{Settings: project.Settings{Sources: []project.SourceConfig{{ID: "jira", Type: "jira", Site: "https://EXAMPLE.atlassian.net/", Project: "KAN"}}}}
 	first, err := worklease.New(cfg).Resource(before)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Populate cache before the move so we verify both RemoteObserve and Merge.
+	store := cache.New(filepath.Join(t.TempDir(), "cache"), "project", "jira", "scope")
+	wrapped := remote.New(s, store, secrets)
+	if delta, err := wrapped.Load(ctx, source.Cursor{}); err != nil || len(delta.Items) != 2 || delta.Items[0].Ref.ID != "KAN-1" {
+		t.Fatalf("pre-move load: %+v %v", delta, err)
+	}
+
 	f.key = "MOVED-72"
 	f.status, f.category, f.resolution = "Closed", "done", "Won't Do"
+	for _, lookup := range []string{"kan-1", "KAN-1", "10001", "MOVED-72", "moved-72"} {
+		got, err := s.Read(ctx, lookup)
+		if err != nil || got.Ref.ID != "MOVED-72" || got.Fields["id"] != "10001" || got.Fields["key"] != "MOVED-72" {
+			t.Fatalf("post-move Read(%q): %+v %v", lookup, got, err)
+		}
+	}
 	after := read(t, s)
 	cfg.Sources[0].Project = "MOVED"
 	second, err := worklease.New(cfg).Resource(after)
 	want, _ := worklease.Key("generic", "https://example.atlassian.net", "10001")
-	if err != nil || first != second || second != want || after.Category != model.Canceled || after.Status != "Closed" || after.Fields["key"] != "MOVED-72" || before.Version == after.Version {
+	if err != nil || first != second || second != want || after.Ref.ID != "MOVED-72" || after.Category != model.Canceled || after.Status != "Closed" || after.Fields["key"] != "MOVED-72" || before.Version == after.Version {
 		t.Fatalf("move/resolution: %s %s %s %+v %v", first, second, want, after, err)
+	}
+
+	// Single-item read of the old key through remote wrapper replaces the cached row.
+	if observed, err := wrapped.Read(ctx, "KAN-1"); err != nil || observed.Ref.ID != "MOVED-72" {
+		t.Fatalf("wrapped.Read(KAN-1): %+v %v", observed, err)
+	}
+	cached, err := store.RemoteCached(ctx)
+	if err != nil || len(cached.Items) != 2 || cached.Items[0].Ref.ID != "MOVED-72" || cached.Items[1].Ref.ID != "KAN-2" || len(cached.Stale) != 0 {
+		t.Fatalf("cache after RemoteObserve move: items=%v stale=%v err=%v", []model.Ref{cached.Items[0].Ref, cached.Items[1].Ref}, cached.Stale, err)
+	}
+
+	// Fresh cache with KAN-1 followed by Load + source.Merge replaces KAN-1 with MOVED-72.
+	f.key = "KAN-1"
+	store2 := cache.New(filepath.Join(t.TempDir(), "cache2"), "project", "jira", "scope")
+	wrapped2 := remote.New(s, store2, secrets)
+	if _, err := wrapped2.Load(ctx, source.Cursor{}); err != nil {
+		t.Fatal(err)
+	}
+	f.key = "MOVED-72"
+	merged, err := wrapped2.Load(ctx, source.Cursor{})
+	if err != nil || len(merged.Items) != 2 || merged.Items[0].Ref.ID != "MOVED-72" || merged.Items[1].Ref.ID != "KAN-2" || len(merged.Stale) != 0 {
+		t.Fatalf("merged after move: len=%d stale=%v err=%v", len(merged.Items), merged.Stale, err)
 	}
 }
 
@@ -402,6 +482,9 @@ func TestDiscoveredTransitionsAndVersionedWrites(t *testing.T) {
 	}
 	if _, err = s.Apply(ctx, mutation); reason(err) != "conflict" || f.writes != 3 {
 		t.Fatalf("comment state not versioned: %v", err)
+	}
+	if want := []string{"issue/10001/transitions", "issue/10001/assignee", "issue/10001/comment"}; !slices.Equal(f.writePaths, want) {
+		t.Fatalf("write paths = %v, want %v (numeric ID)", f.writePaths, want)
 	}
 	f.failWrite = true
 	mutation.ExpectedVersion = updated.Version

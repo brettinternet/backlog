@@ -137,7 +137,7 @@ Writing an entry (`status=in-progress`, a board move, quick-add, or `workflow`) 
 Other keys are kept byte-for-byte, shown raw in detail, and queryable as `field.NAME:VALUE` (query.md).
 Native items have no sprint: `sprint:` filters and `group:sprint` read Linear and Jira sources (design.md D31), and a `sprint` key here is an ordinary raw field.
 
-References are local by default, and a local reference must be a native ID. `source:ID` names another source in the same project, using that source's own ID: `api:API-1`, `issues:128`, `jira:10001`. In a [workspace](design.md#5-projects-configuration-and-trust), `source:ID` resolves only when one loaded item matches; to name another project, qualify the source with its escaped project ID:
+References are local by default, and a local reference must be a native ID. `source:ID` names another source in the same project, using that source's own ID: `api:API-1`, `issues:128`, `jira:KAN-1`. In a [workspace](design.md#5-projects-configuration-and-trust), `source:ID` resolves only when one loaded item matches; to name another project, qualify the source with its escaped project ID:
 
 ```yaml
 blocked_by: [BL-3, docs:DOC-1, "github.com%2Facme%2Fapp/tasks:BL-1"]

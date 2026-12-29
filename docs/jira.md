@@ -41,8 +41,8 @@ sources:
 ```
 
 Use `jql: 'filter = 12345 ORDER BY id ASC'` for a saved filter. JQL controls
-search enumeration; explicit numeric-ID reads continue to work after an issue
-moves outside that query. Hard link types accept exact type names or IDs;
+search enumeration; explicit issue-key or numeric-ID reads continue to work
+after an issue moves outside that query. Hard link types accept exact type names or IDs;
 `inwardIssue` is a blocker and `outwardIssue` is blocked by this issue. Other
 link types are preserved as raw fields, not hard dependencies. Missing linked
 issues remain unknown, not satisfied. Only configure types with this direction.
@@ -78,10 +78,16 @@ See [eligibility and reopening gates](oauth.md#jira-and-external-adapter-boundar
 
 ## Reads and coverage
 
-Use numeric IDs (`bl show jira:10001`), not movable keys such as `KAN-1`.
-`fields.key` retains the display key; the URL follows it after a project move.
-Claims use Worklease `generic` with the canonical HTTPS site origin and numeric
-issue ID. Project, account, query and display-key changes never rekey a claim.
+Items use the Jira issue key as `Ref.ID` (`bl show KAN-1` or `bl show jira:KAN-1`),
+so branches, PRs, and handoffs link by ticket key. Explicit reads accept issue
+keys (case-insensitive, including old keys resolved by Jira across a project
+move) and numeric issue IDs (`bl show jira:10001`), returning the canonical key.
+`fields.id` keeps the immutable numeric issue ID and `fields.key` keeps the
+issue key; the URL follows the key after a project move, and cache merges and
+observations replace superseded keys sharing the same numeric ID.
+Claims and write/activity API calls use the immutable numeric issue ID
+(Worklease `generic` with the canonical HTTPS site origin and `fields.id`).
+Project, account, query and display-key changes never rekey a claim.
 A site-domain migration needs explicit reconciliation; it is not an alias.
 
 Search follows opaque `nextPageToken` values until `isLast: true`, including an
@@ -150,12 +156,15 @@ transition, one single-assignee replacement, one sprint move, or one plain-text
 ADF comment per request. Multi-field atomic batches are refused before any write.
 
 ```sh
-bl set jira:10001 'status=In Progress' --if-version VERSION
-bl set jira:10001 assignees=ACCOUNT-ID --yes --if-version VERSION
-bl set jira:10001 assignees= --yes --if-version VERSION
-bl set jira:10001 sprint=current --if-version VERSION
-bl comment jira:10001 'Checked the reproduction' --if-version VERSION
+bl set jira:KAN-1 'status=In Progress' --if-version VERSION
+bl set jira:KAN-1 assignees=ACCOUNT-ID --yes --if-version VERSION
+bl set jira:KAN-1 assignees= --yes --if-version VERSION
+bl set jira:KAN-1 sprint=current --if-version VERSION
+bl comment jira:KAN-1 'Checked the reproduction' --if-version VERSION
 ```
+
+Writes accept either an issue key or numeric issue ID and dispatch Jira REST
+mutations using the immutable numeric `fields.id` from the preflight read.
 
 Jira attributes a comment to the account's `user`, so `bl` needs no
 `me.default` and refuses any other `--author` with `rejected`.

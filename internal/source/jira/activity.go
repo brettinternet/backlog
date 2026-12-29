@@ -27,9 +27,12 @@ type changelogPage struct {
 // Activity reads an issue's changelog, oldest first. Past ActivityLimit it
 // skips ahead so the newest entries are kept.
 func (s *Source) Activity(ctx context.Context, item model.Item) ([]model.Activity, bool, error) {
-	id := item.Ref.ID
+	id, _ := item.Fields["id"].(string)
 	if !numeric(id) {
-		return nil, false, source.Refuse("invalid-id", "use the numeric Jira issue ID")
+		id = item.Ref.ID
+		if !numeric(id) && !validKey(id) {
+			return nil, false, source.Refuse("invalid-id", "use a Jira issue key or numeric issue ID")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

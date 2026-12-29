@@ -29,7 +29,7 @@ or ask for it in chat. Reuse the account helper/redaction boundary in
 | Search pagination and order | `POST /rest/api/3/search/jql`, `maxResults: 1`, explicit `ORDER BY id ASC`, returned ascending numeric IDs through opaque `nextPageToken` values. The final nonempty page still had `isLast: false`; a third, empty page had `isLast: true`. | Follow tokens through the terminal page, not a guessed total or page length. Concurrent edits, token expiry, and snapshot isolation are unknown. |
 | Link addition | `POST /rest/api/3/issueLink` with type `Blocks` returned 201. Both issues' `updated` timestamps advanced. | Fetch directional links, not only linked issue keys. One workflow/site does not prove all link mutations always advance timestamps. |
 | Link removal | `DELETE /rest/api/3/issueLink/{id}` returned 204. Both timestamps advanced again, and both `issuelinks` arrays became empty. | Include links in version fingerprints; do not assume `updated` alone captures every relation change. |
-| Project move | **Unknown**: no cross-project move was performed; discovery returned only one project. No second project or workflow was created or reconfigured. | Use the numeric issue ID, never the movable display key. BL-41 must exercise this policy with a move vector; this probe does not establish live move/alias behavior. |
+| Project move | **Unknown**: no cross-project move was performed; discovery returned only one project. No second project or workflow was created or reconfigured. | Use the numeric issue ID for claims and API mutations, never the movable display key. BL-41 must exercise this policy with a move vector; this probe does not establish live move/alias behavior. |
 | Deletion | Issue DELETE returned 204; subsequent authenticated numeric-ID GET returned 404 with `Issue does not exist or you do not have permission to see it.` Reconciled search returned an empty terminal result. | A 404 alone does not distinguish deletion from lost visibility. |
 | Visibility / permission loss | Before deletion, anonymous GET of an existing issue returned the same 404 message, while anonymous search returned 200, `issues: []`, `isLast: true`. | Permission revocation for the *same authenticated principal* was not performed and remains **unknown**. Empty results prove only visible scope, not global deletion. |
 | Transition discovery | `GET /rest/api/3/issue/{id}/transitions?expand=transitions.fields` returned To Do (11), In Progress (21), In Review (31), Done (41), each with `fields: {}` and `hasScreen: false`. | Discover per issue; these IDs are not portable workflow constants. Required-field workflows remain **unknown**. |
@@ -84,11 +84,13 @@ both configured type and direction.
   `https://brettinternet.atlassian.net` (lowercase host, no trailing slash).
   Do not include a project key, JQL, saved filter, account, or display name.
   Site-domain migration is not proven stable and requires explicit handling.
-- Stable item key: the decimal numeric issue `id`, e.g. `10000`. `KAN-1` is
-  display/navigation metadata only. Derive claims using Worklease's `generic`
-  policy with that site as source and numeric ID as item, and expose the result
-  from `bl show`; clients must not reconstruct it. A project move must not
-  rekey the source or item.
+- Stable item key: the decimal numeric issue `id`, e.g. `10000`. The adapter
+  uses the issue key (`KAN-1`) as `Ref.ID` (and `fields.key`) for display,
+  linking, and navigation, while keeping `fields.id` as the immutable numeric
+  identity for API writes/activity and Worklease claims (`generic` policy with
+  that site as source and numeric ID as item, exposed from `bl show`; clients
+  must not reconstruct it). A project move updates `Ref.ID` and replaces the
+  cached row without rekeying the source or claim.
 - Version policy: use a deterministic composite fingerprint of the fresh
   adapter-visible content, including directional link IDs/targets, raw status,
   resolution, assignee, and comment state used by edits. `updated` is useful

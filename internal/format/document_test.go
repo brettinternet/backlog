@@ -197,8 +197,8 @@ func TestQualifiedReferences(t *testing.T) {
 	with := func(refs string) []byte {
 		return bytes.Replace(item, []byte("priority: high"), []byte("priority: high\nblocked_by: "+refs), 1)
 	}
-	got := parse(t, with("[issues:128, jira:10001, eng:ENG-431, BL-2]")).Item().BlockedBy
-	want := []model.Ref{{Source: "issues", ID: "128"}, {Source: "jira", ID: "10001"}, {Source: "eng", ID: "ENG-431"}, {ID: "BL-2"}}
+	got := parse(t, with("[issues:128, jira:KAN-1, eng:ENG-431, BL-2]")).Item().BlockedBy
+	want := []model.Ref{{Source: "issues", ID: "128"}, {Source: "jira", ID: "KAN-1"}, {Source: "eng", ID: "ENG-431"}, {ID: "BL-2"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("blocked_by = %+v", got)
 	}

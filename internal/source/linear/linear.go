@@ -568,7 +568,7 @@ func (s *Source) detail(ctx context.Context, c remote.Credential, id string) (is
 	if r.Issue == nil {
 		return issue{}, source.Refuse("not-found", "Linear issue unavailable")
 	}
-	if !s.within(*r.Issue) || (r.Issue.Identifier != id && r.Issue.ID != id) {
+	if !s.within(*r.Issue) || (!strings.EqualFold(r.Issue.Identifier, id) && r.Issue.ID != id) {
 		return issue{}, source.Refuse("unavailable", "Linear issue outside source")
 	}
 	return *r.Issue, nil

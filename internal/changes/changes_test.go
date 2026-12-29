@@ -635,3 +635,47 @@ func TestRefreshPullsPartialFetched(t *testing.T) {
 		t.Fatalf("kept: %v %+v", err, kept)
 	}
 }
+
+// Catches Jira key items failing to link from lowercase branches or PR titles
+// and bodies (D43).
+func TestJiraKeyBranchAndPRLinking(t *testing.T) {
+	ref := model.Ref{Source: "jira", ID: "SMART-1234"}
+	if got := BranchItems([]model.Ref{ref}, "feat/smart-1234-fix"); !reflect.DeepEqual(got, []model.Ref{ref}) {
+		t.Fatalf("BranchItems = %+v, want [%+v]", got, ref)
+	}
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	linked := Link([]Item{{Ref: ref}}, Data{
+		Repo:     "acme/app",
+		Branches: []Branch{{Name: "feat/smart-1234-fix"}},
+		PullRequests: []PullRequest{{
+			Repo:    "acme/app",
+			Number:  42,
+			Title:   "SMART-1234: fix sync",
+			Body:    "Fixes SMART-1234",
+			Head:    "feat/smart-1234-fix",
+			URL:     "https://github.com/acme/app/pull/42",
+			State:   StateOpen,
+			Created: now,
+		}, {
+			Repo:    "acme/app",
+			Number:  43,
+			Title:   "Follow-up for SMART-1234",
+			Head:    "misc/follow-up",
+			URL:     "https://github.com/acme/app/pull/43",
+			State:   StateOpen,
+			Created: now.Add(time.Minute),
+		}, {
+			Repo:    "acme/app",
+			Number:  44,
+			Title:   "Cleanup",
+			Body:    "Closes SMART-1234",
+			Head:    "misc/cleanup",
+			URL:     "https://github.com/acme/app/pull/44",
+			State:   StateOpen,
+			Created: now.Add(2 * time.Minute),
+		}},
+	})
+	if cs := linked[ref]; len(cs) != 3 || cs[0].Number != 44 || cs[0].Link != "closes" || cs[1].Number != 43 || cs[1].Link != "title" || cs[2].Number != 42 {
+		t.Fatalf("Link(jira key) = %+v", cs)
+	}
+}

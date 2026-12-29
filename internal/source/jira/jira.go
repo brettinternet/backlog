@@ -94,9 +94,17 @@ func (s *Source) request(ctx context.Context, c remote.Credential, method, path 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-cache") // Every preflight must observe fresh content.
-	r, err := s.client.Do(ctx, req, c)
+	client := s.client
+	client.Refusals = true
+	r, err := client.Do(ctx, req, c)
 	if err != nil {
 		return err
+	}
+	if method == http.MethodGet && strings.HasPrefix(path, "/rest/api/3/issue/") && r.Status == http.StatusNotFound {
+		return source.Refuse("not-found", "Jira issue unavailable")
+	}
+	if r.Status >= 300 && r.Status != http.StatusNotModified {
+		return client.Refusal(r.Status, r.Body)
 	}
 	if out != nil && json.Unmarshal(r.Body, out) != nil {
 		return source.Refuse("unavailable", "invalid Jira response")
@@ -142,6 +150,26 @@ func numeric(id string) bool {
 		}
 	}
 	return id[0] != '0'
+}
+func validKey(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	project, num, ok := strings.Cut(id, "-")
+	if !ok || project == "" || !numeric(num) {
+		return false
+	}
+	for i, c := range project {
+		letter := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+		digit := c >= '0' && c <= '9'
+		if i == 0 && !letter {
+			return false
+		}
+		if !letter && !digit && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 type named struct{ ID, Name string }
@@ -432,7 +460,11 @@ func (s *Source) ReadSprints() {
 func (s *Source) StatusChoices(ctx context.Context, item model.Item) ([]model.StatusChoice, bool, error) {
 	transitions, ok := item.Fields["jiraTransitions"].(map[string]any)
 	if !ok {
-		fresh, err := s.Read(ctx, item.Ref.ID)
+		id := item.Ref.ID
+		if stable, ok := item.Fields["id"].(string); ok && numeric(stable) {
+			id = stable
+		}
+		fresh, err := s.Read(ctx, id)
 		if err != nil {
 			return nil, false, err
 		}
@@ -461,8 +493,9 @@ func (s *Source) Read(ctx context.Context, id string) (model.Item, error) {
 	return s.read(ctx, c, id)
 }
 func (s *Source) read(ctx context.Context, c remote.Credential, id string) (model.Item, error) {
-	if !numeric(id) {
-		return model.Item{}, source.Refuse("invalid-id", "use the numeric Jira issue ID")
+	byNumeric := numeric(id)
+	if !byNumeric && !validKey(id) {
+		return model.Item{}, source.Refuse("invalid-id", "use a Jira issue key or numeric issue ID")
 	}
 	var raw json.RawMessage
 	if err := s.request(ctx, c, http.MethodGet, "issue/"+id+"?fields="+s.fields(), nil, &raw); err != nil {
@@ -472,8 +505,12 @@ func (s *Source) read(ctx context.Context, c remote.Credential, id string) (mode
 	if err != nil {
 		return model.Item{}, source.Refuse("unavailable", "invalid Jira response")
 	}
-	if row.ID != id {
-		return model.Item{}, source.Refuse("unavailable", "Jira identity changed")
+	if byNumeric {
+		if row.ID != id {
+			return model.Item{}, source.Refuse("unavailable", "Jira identity changed")
+		}
+	} else if !numeric(row.ID) || !validKey(row.Key) {
+		return model.Item{}, source.Refuse("unavailable", "invalid Jira issue identity")
 	}
 	return s.item(ctx, c, row)
 }
@@ -544,11 +581,11 @@ func (s *Source) transitions(ctx context.Context, c remote.Credential, id string
 	return choices, nil
 }
 func (s *Source) item(ctx context.Context, c remote.Credential, row issue) (model.Item, error) {
-	if !numeric(row.ID) || row.Key == "" || row.Fields.Status == nil || row.Fields.Status.Name == "" || row.Fields.Updated == "" {
+	if !numeric(row.ID) || !validKey(row.Key) || row.Fields.Status == nil || row.Fields.Status.Name == "" || row.Fields.Updated == "" {
 		return model.Item{}, source.Refuse("unavailable", "incomplete Jira issue")
 	}
 	f := row.Fields
-	item := model.Item{Ref: model.Ref{Source: s.o.ID, ID: row.ID}, Title: f.Summary, Type: "issue", Status: f.Status.Name, Description: strings.TrimSpace(adfText(f.Description)), URL: s.o.Site + "/browse/" + url.PathEscape(row.Key), Labels: slices.Clone(f.Labels), Fields: map[string]any{"id": row.ID, "key": row.Key, "site": s.o.Site, "status": f.Status, "resolution": f.Resolution, "descriptionADF": f.Description}}
+	item := model.Item{Ref: model.Ref{Source: s.o.ID, ID: row.Key}, Title: f.Summary, Type: "issue", Status: f.Status.Name, Description: strings.TrimSpace(adfText(f.Description)), URL: s.o.Site + "/browse/" + url.PathEscape(row.Key), Labels: slices.Clone(f.Labels), Fields: map[string]any{"id": row.ID, "key": row.Key, "site": s.o.Site, "status": f.Status, "resolution": f.Resolution, "descriptionADF": f.Description}}
 	switch f.Status.StatusCategory.Key {
 	case "new":
 		item.Category = model.Todo
@@ -598,18 +635,18 @@ func (s *Source) item(ctx context.Context, c remote.Credential, row issue) (mode
 			continue
 		}
 		if link.InwardIssue != nil {
-			if !numeric(link.InwardIssue.ID) {
+			if !numeric(link.InwardIssue.ID) || !validKey(link.InwardIssue.Key) {
 				return model.Item{}, source.Refuse("unavailable", "missing Jira link identity")
 			}
-			ref := model.Ref{Source: s.o.ID, ID: link.InwardIssue.ID}
+			ref := model.Ref{Source: s.o.ID, ID: link.InwardIssue.Key}
 			item.BlockedBy = append(item.BlockedBy, ref)
 			item.Edges = append(item.Edges, model.Edge{Kind: model.BlockedBy, Target: ref})
 		}
 		if link.OutwardIssue != nil {
-			if !numeric(link.OutwardIssue.ID) {
+			if !numeric(link.OutwardIssue.ID) || !validKey(link.OutwardIssue.Key) {
 				return model.Item{}, source.Refuse("unavailable", "missing Jira link identity")
 			}
-			item.Blocks = append(item.Blocks, model.Ref{Source: s.o.ID, ID: link.OutwardIssue.ID})
+			item.Blocks = append(item.Blocks, model.Ref{Source: s.o.ID, ID: link.OutwardIssue.Key})
 		}
 	}
 	// Include complete comment state in versions, not a possibly truncated embedded page.

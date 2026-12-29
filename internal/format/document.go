@@ -397,7 +397,7 @@ func PathLikeRef(ref string) bool {
 }
 
 // validRef requires the native grammar for local refs. A qualified ref keeps
-// the named source's own ID (issues:128, jira:10001), which may be any
+// the named source's own ID (issues:128, jira:KAN-1), which may be any
 // provider's format, so it only has to be a non-empty single-line token.
 func validRef(r model.Ref) bool {
 	if r.Source == "" {

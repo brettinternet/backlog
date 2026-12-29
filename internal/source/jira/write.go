@@ -46,7 +46,7 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 		change.Confirmed = m.Confirmed
 		m = change
 	}
-	if m.Ref.Source != s.o.ID || !s.o.AllowWrites || !numeric(m.Ref.ID) || (m.Op != model.Set && m.Op != model.AppendComment) {
+	if m.Ref.Source != s.o.ID || !s.o.AllowWrites || (!validKey(m.Ref.ID) && !numeric(m.Ref.ID)) || (m.Op != model.Set && m.Op != model.AppendComment) {
 		return model.Item{}, source.Refuse("rejected", "Jira write unavailable")
 	}
 	if m.Op == model.Set && m.Field != "status" && m.Field != "assignees" && m.Field != "sprint" {
@@ -96,13 +96,17 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 	if err != nil {
 		return model.Item{}, err
 	}
+	issueID, _ := current.Fields["id"].(string)
+	if !numeric(issueID) {
+		return model.Item{}, source.Refuse("unavailable", "missing Jira numeric issue ID")
+	}
 	if m.ExpectedVersion == "" || m.ExpectedVersion != current.Version {
 		return model.Item{}, source.Refuse("conflict", "Jira issue, links, comments or transitions changed")
 	}
 	if m.Field == "sprint" && current.Sprint != *m.ExpectedSprint {
 		return model.Item{}, source.Refuse("conflict", "Jira sprint changed")
 	}
-	method, path := http.MethodPost, "issue/"+m.Ref.ID+"/comment"
+	method, path := http.MethodPost, "issue/"+issueID+"/comment"
 	var body any
 	if m.Op == model.AppendComment {
 		paragraphs := []any{}
@@ -115,7 +119,7 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 		}
 		body = map[string]any{"body": map[string]any{"type": "doc", "version": 1, "content": paragraphs}}
 	} else if m.Field == "assignees" {
-		method, path = http.MethodPut, "issue/"+m.Ref.ID+"/assignee"
+		method, path = http.MethodPut, "issue/"+issueID+"/assignee"
 		var id any
 		if len(replacement) == 1 {
 			id = replacement[0]
@@ -127,7 +131,7 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 		if sprintID != "" {
 			path = "/rest/agile/1.0/sprint/" + sprintID + "/issue"
 		}
-		body = map[string]any{"issues": []string{m.Ref.ID}}
+		body = map[string]any{"issues": []string{issueID}}
 	} else {
 		target, ok := m.Value.(string)
 		choices, _ := current.Fields["jiraTransitions"].(map[string]any)
@@ -135,7 +139,7 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 		if !ok || !found {
 			return model.Item{}, source.Refuse("rejected", "status has no discovered field-free transition for this issue")
 		}
-		path = "issue/" + m.Ref.ID + "/transitions"
+		path = "issue/" + issueID + "/transitions"
 		details, _ := transition.(map[string]any)
 		body = map[string]any{"transition": map[string]any{"id": details["id"]}}
 	}
@@ -148,7 +152,7 @@ func (s *Source) Apply(ctx context.Context, m model.Mutation) (model.Item, error
 		}
 		return model.Item{}, source.Refuse("unknown-outcome", "Jira write unconfirmed; refresh before further edits")
 	}
-	result, err := s.read(ctx, c, m.Ref.ID)
+	result, err := s.read(ctx, c, issueID)
 	if err != nil {
 		return model.Item{}, source.Refuse("unknown-outcome", "Jira write accepted but refresh failed")
 	}

@@ -13,8 +13,9 @@ import (
 )
 
 // remoteRowVersion bumps the remote row cache build key when adapters populate
-// new item fields so existing caches refetch once through normal sync.
-const remoteRowVersion = "v2"
+// new item fields or change Ref.ID format so existing caches refetch once
+// through normal sync.
+const remoteRowVersion = "v3"
 
 func remoteBuildKey() string { return build + ":" + remoteRowVersion }
 
@@ -169,11 +170,21 @@ func (s Store) RemoteObserve(ctx context.Context, ref model.Ref, item *model.Ite
 	if err != nil {
 		return false, err
 	}
-	index, found := 0, false
-	var batch source.Delta
-	for !found && rows.Next() {
+	var stable string
+	var hasStable bool
+	if item != nil {
+		stable, hasStable = source.StableID(*item)
+	}
+	type batchUpdate struct {
+		index int
+		batch source.Delta
+	}
+	var updates []batchUpdate
+	found := false
+	for rows.Next() {
+		var index int
 		var data []byte
-		batch = source.Delta{}
+		var batch source.Delta
 		if err = rows.Scan(&index, &data); err == nil {
 			err = gob.NewDecoder(bytes.NewReader(data)).Decode(&batch)
 		}
@@ -181,18 +192,35 @@ func (s Store) RemoteObserve(ctx context.Context, ref model.Ref, item *model.Ite
 			_ = rows.Close()
 			return false, err
 		}
-		for n := range batch.Items {
-			if batch.Items[n].Ref != ref {
+		dirty := false
+		kept := batch.Items[:0]
+		for _, cur := range batch.Items {
+			match := cur.Ref == ref
+			if !match && item != nil && hasStable && cur.Ref.Source == ref.Source {
+				curStable, ok := source.StableID(cur)
+				match = ok && curStable == stable
+			}
+			if !match {
+				kept = append(kept, cur)
 				continue
 			}
-			found = true
+			dirty = true
 			if batch.Stale == nil {
 				batch.Stale = map[model.Ref]bool{}
 			}
 			if item == nil {
+				found = true
 				batch.Stale[ref] = true
-			} else {
-				batch.Items[n] = *item
+				kept = append(kept, cur)
+				continue
+			}
+			if !found {
+				found = true
+				if cur.Ref != ref {
+					delete(batch.Stale, cur.Ref)
+					delete(batch.Archived, cur.Ref)
+				}
+				kept = append(kept, *item)
 				delete(batch.Stale, ref)
 				if archived, ok := item.Fields["archived"].(bool); ok {
 					if batch.Archived == nil {
@@ -200,18 +228,30 @@ func (s Store) RemoteObserve(ctx context.Context, ref model.Ref, item *model.Ite
 					}
 					batch.Archived[ref] = archived
 				}
+			} else {
+				delete(batch.Stale, cur.Ref)
+				delete(batch.Archived, cur.Ref)
 			}
+		}
+		if dirty {
+			batch.Items = kept
+			updates = append(updates, batchUpdate{index: index, batch: batch})
+		}
+		if found && (item == nil || !hasStable) {
+			break
 		}
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil || !found {
 		return false, err
 	}
-	var data bytes.Buffer
-	if err = gob.NewEncoder(&data).Encode(batch); err != nil {
-		return false, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE remote_rows SET data=? WHERE batch=?`, data.Bytes(), index); err != nil {
-		return false, err
+	for _, u := range updates {
+		var data bytes.Buffer
+		if err = gob.NewEncoder(&data).Encode(u.batch); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE remote_rows SET data=? WHERE batch=?`, data.Bytes(), u.index); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
 }
